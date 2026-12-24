@@ -427,7 +427,27 @@ export default function Sidebar({ isOpen, onClose, isCollapsed, toggleCollapse, 
             {!(isCollapsed && !isMobile) && <span>{t.logout}</span>}
           </button>
         </div>
-      </aside>
+      {/* 🚨 TEST INDICATOR - නිවැරදි Sidebar එකදැයි බැලීමට 🚨 */}
+<div style={{
+  background: '#ff0055',
+  color: '#ffffff',
+  padding: '12px',
+  margin: '10px',
+  borderRadius: '10px',
+  textAlign: 'center',
+  fontWeight: '900',
+  fontSize: '13px',
+  border: '3px solid #ffff00',
+  boxShadow: '0 0 20px #ff0055',
+  animation: 'pulse 1s infinite'
+}}>
+  🚨 THIS IS ACTIVE SIDEBAR! 🚨
+  <br />
+  <span style={{ fontSize: '10px', color: '#ffff00' }}>
+    (ඔබ වෙනස් කරන්නේ නිවැරදි File එකයි)
+  </span>
+</div>
+{/* 🚨 END TEST INDICATOR 🚨 */}</aside>
     </>
   );
 }
