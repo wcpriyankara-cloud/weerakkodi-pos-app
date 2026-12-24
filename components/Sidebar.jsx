@@ -2,11 +2,7 @@
 
 // components/Sidebar.jsx
 // ═══════════════════════════════════════════════════════════
-// v28.8 — Added Direct Desktop App (.exe) Download Link
-//        + Promoted settings to primary navigation block
-//        + Added Bank Loan Management Navigation Link
-//        + Fixed App-Wide Real-Time Language Broadcasting Sync
-//        + Production/Catalog Submenus + Mobile Responsive Controls
+// v28.9 — Promoted Direct Desktop App Download Link to Top
 // ═══════════════════════════════════════════════════════════
 
 import React, { useEffect, useMemo, useState } from 'react';
@@ -298,7 +294,6 @@ export default function Sidebar({ isOpen, onClose, isCollapsed, toggleCollapse, 
     return () => window.removeEventListener('resize', check);
   }, []);
 
-  // Listen to external language broadcasts (App-Wide Broadcasting Sync)
   useEffect(() => {
     const handleBroadcastLang = (e) => {
       if (e.detail && setLang) {
@@ -381,7 +376,7 @@ export default function Sidebar({ isOpen, onClose, isCollapsed, toggleCollapse, 
           </div>
         </div>
 
-        {/* Menu */}
+        {/* Menu (Scrollable) */}
         <div style={{ flex: 1, overflowY: 'auto', padding: 12 }}>
           {menu.map((group) => (
             <div key={group.section} style={{ marginBottom: 16 }}>
@@ -427,27 +422,7 @@ export default function Sidebar({ isOpen, onClose, isCollapsed, toggleCollapse, 
             {!(isCollapsed && !isMobile) && <span>{t.logout}</span>}
           </button>
         </div>
-      {/* 🚨 TEST INDICATOR - නිවැරදි Sidebar එකදැයි බැලීමට 🚨 */}
-<div style={{
-  background: '#ff0055',
-  color: '#ffffff',
-  padding: '12px',
-  margin: '10px',
-  borderRadius: '10px',
-  textAlign: 'center',
-  fontWeight: '900',
-  fontSize: '13px',
-  border: '3px solid #ffff00',
-  boxShadow: '0 0 20px #ff0055',
-  animation: 'pulse 1s infinite'
-}}>
-  🚨 THIS IS ACTIVE SIDEBAR! 🚨
-  <br />
-  <span style={{ fontSize: '10px', color: '#ffff00' }}>
-    (ඔබ වෙනස් කරන්නේ නිවැරදි File එකයි)
-  </span>
-</div>
-{/* 🚨 END TEST INDICATOR 🚨 */}</aside>
+      </aside>
     </>
   );
 }
