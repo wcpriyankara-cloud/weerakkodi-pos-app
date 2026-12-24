@@ -2,7 +2,8 @@
 
 // components/Sidebar.jsx
 // ═══════════════════════════════════════════════════════════
-// v28.7 — Promoted settings to primary navigation block
+// v28.8 — Added Direct Desktop App (.exe) Download Link
+//        + Promoted settings to primary navigation block
 //        + Added Bank Loan Management Navigation Link
 //        + Fixed App-Wide Real-Time Language Broadcasting Sync
 //        + Production/Catalog Submenus + Mobile Responsive Controls
@@ -18,6 +19,7 @@ const TEXT = {
   si: {
     appName:         'Weerakkodi POS',
     dashboard:       'Dashboard',
+    downloadApp:     'Desktop App (.exe)',
     sales:           'විකුණුම්',
     operations:      'මෙහෙයුම්',
     management:      'කළමනාකරණය',
@@ -54,6 +56,7 @@ const TEXT = {
   en: {
     appName:         'Weerakkodi POS',
     dashboard:       'Dashboard',
+    downloadApp:     'Desktop App (.exe)',
     sales:           'Sales',
     operations:      'Operations',
     management:      'Management',
@@ -95,6 +98,13 @@ function getMenu(t) {
       section: t.dashboard,
       items: [
         { href: '/dashboard', label: t.dashboard, icon: '🏠' },
+        { 
+          href: '/download',  
+          label: t.downloadApp, 
+          icon: '💻', 
+          badge: 'EXE', 
+          badgeColor: '#2563eb' 
+        },
         { href: '/settings',  label: t.settings,  icon: '⚙️' },
       ],
     },
