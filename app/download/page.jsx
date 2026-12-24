@@ -4,9 +4,10 @@ import React from 'react';
 import Link from 'next/link';
 
 export default function DownloadAppPage() {
-  // 🔗 ඔබේ GitHub Release එකේ ඇති .exe Direct Download Link එක හෝ Cloud Drive Direct Link එක මෙතැනට යොදන්න:
-  const DOWNLOAD_URL = "https://github.com/wcpriyankara-cloud/weerakkodi-pos-app/releases/download/v1.0.0/Weerakkodi.POS.Setup.1.0.0.exe.blockmap"; 
-  const WHATSAPP_NUMBER = "+94787666999";
+  // 🔗 GitHub Release එකේ ඇති .exe Direct Download Link එක:
+  const DOWNLOAD_URL = "https://github.com/wcpriyankara-cloud/weerakkodi-pos-app/releases/download/v1.0.0/Weerakkodi.POS.Setup.1.0.0.exe"; 
+  const WHATSAPP_RAW = "94787666999";
+  const WHATSAPP_DISPLAY = "+94 78 766 6999";
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-between selection:bg-blue-500 selection:text-white">
@@ -40,7 +41,7 @@ export default function DownloadAppPage() {
         {/* Badge */}
         <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-blue-500/10 border border-blue-500/20 text-blue-400 text-xs font-bold mb-6">
           <span className="w-2 h-2 rounded-full bg-blue-400 animate-ping" />
-          Windows 10 / 11 සදහා සූදානම් (v5.5 Dual-Storage Edition)
+          Windows 10 / 11 සඳහා සූදානම් (v5.5 Dual-Storage Edition)
         </div>
 
         {/* Title */}
@@ -56,8 +57,7 @@ export default function DownloadAppPage() {
         <div className="w-full max-w-md bg-slate-900/80 border border-slate-800 p-6 rounded-3xl shadow-2xl backdrop-blur-xl mb-10 flex flex-col items-center">
           <a
             href={DOWNLOAD_URL}
-            download
-            className="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-blue-600 via-blue-500 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-extrabold text-lg shadow-xl shadow-blue-600/30 flex items-center justify-center gap-3 transition-all transform hover:-translate-y-0.5 active:translate-y-0"
+            className="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-blue-600 via-blue-500 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-extrabold text-lg shadow-xl shadow-blue-600/30 flex items-center justify-center gap-3 transition-all transform hover:-translate-y-0.5 active:translate-y-0 cursor-pointer"
           >
             <span className="text-2xl">⬇️</span>
             <span>Download for Windows (.exe)</span>
@@ -96,11 +96,11 @@ export default function DownloadAppPage() {
           </h2>
           <ol className="text-xs text-slate-400 space-y-2.5 list-decimal list-inside leading-relaxed">
             <li>ඉහත <b className="text-slate-200">Download for Windows</b> බොත්තම ඔබා Setup ගොනුව බාගත කරන්න.</li>
-            <li>බාගත වූ <b className="text-slate-200">Weerakkodi-POS-Setup.exe</b> ගොනුව Open කරන්න.</li>
+            <li>බාගත වූ <b className="text-slate-200">Weerakkodi.POS.Setup.1.0.0.exe</b> ගොනුව විවෘත (Open) කරන්න.</li>
             <li>
-              Windows Defender නිවේදනයක් (<span className="text-amber-400">"Windows protected your PC"</span>) පැමිණියහොත්:
+              Windows Defender නිවේදනයක් (<span className="text-amber-400">&quot;Windows protected your PC&quot;</span>) පැමිණියහොත්:
               <br />
-              👉 <b className="text-blue-400">"More info"</b> ක්ලික් කර <b className="text-green-400">"Run anyway"</b> යන්න තෝරන්න.
+              👉 <b className="text-blue-400">&quot;More info&quot;</b> ක්ලික් කර <b className="text-green-400">&quot;Run anyway&quot;</b> යන්න තෝරන්න.
             </li>
             <li>මෘදුකාංගය ස්වයංක්‍රීයව ඔබගේ Desktop එක මත Icon එකක් සාදමින් විවෘත වේ.</li>
           </ol>
@@ -110,7 +110,15 @@ export default function DownloadAppPage() {
       {/* Footer */}
       <footer className="border-t border-slate-800 bg-slate-900/40 py-6 text-center text-xs text-slate-500">
         <p>
-          සහාය හෝ Pro සක්‍රීය කරගැනීමට: <strong className="text-slate-300">WhatsApp {WHATSAPP_NUMBER}</strong>
+          සහාය හෝ Pro සක්‍රීය කරගැනීමට:{' '}
+          <a
+            href={`https://wa.me/${WHATSAPP_RAW}?text=Hello%20Weerakkodi%20POS,%20I%20need%20assistance`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-emerald-400 hover:text-emerald-300 font-bold underline transition-colors"
+          >
+            WhatsApp {WHATSAPP_DISPLAY}
+          </a>
         </p>
         <p className="mt-1">© {new Date().getFullYear()} Weerakkodi POS. All rights reserved.</p>
       </footer>
