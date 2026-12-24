@@ -5,7 +5,7 @@ import Link from 'next/link';
 
 export default function DownloadAppPage() {
   // 🔗 ඔබේ GitHub Release එකේ ඇති .exe Direct Download Link එක හෝ Cloud Drive Direct Link එක මෙතැනට යොදන්න:
-  const DOWNLOAD_URL = "https://github.com/wcpriyankara/weerakkodi-pos/releases/latest/download/Weerakkodi-POS-Setup.exe"; 
+  const DOWNLOAD_URL = "https://github.com/wcpriyankara-cloud/weerakkodi-pos-app/releases/download/v1.0.0/Weerakkodi.POS.Setup.1.0.0.exe.blockmap"; 
   const WHATSAPP_NUMBER = "+94787666999";
 
   return (
