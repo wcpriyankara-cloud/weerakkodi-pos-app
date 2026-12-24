@@ -1,23 +1,20 @@
 'use client';
 
 // components/DashboardShell.jsx
-// ★ v7 (Latest - Mobile Fixed) — Bilingual Switchable Session vs Today's Transactions Dashboard
-// 🚀 BULLETPROOF MULTI-SOURCE SYNC & ACCURATE OPERATING PROFIT
-// - Directly listens to `cashTransactions`, root-level `customerTransactions` AND `productionEntries`
-// - Synchronizes 100% with Cash page for Cash Inflow/Outflow tracking
-// - FIXED: Excludes customer debt collections (ණය පියවීම්) from "Net Profit" to prevent artificial profit inflation.
-// - FIXED: Profit/Loss Card is now fully visible and beautifully responsive on both Desktop & Mobile screens.
-// - Net Profit accurately calculates as: (Direct Operational Sales) - (Operational Expenses & Purchases)
-// - Multilingual support
+// ★ v8 — Header Integrated Desktop App Download (.exe) Button
+// - Added Prominent Desktop App Download link in the Top Navigation Bar
+// - Full multi-source real-time sync with Cash Management
+// - Responsive & Multilingual support
 
 import React, { useState, useEffect, useMemo } from 'react';
+import Link from 'next/link'; // ★ Link Import කරන ලදී
 import Sidebar from './Sidebar';
 import { db } from '@/firebaseConfig';
 import { useUserAuth } from '@/context/UserContext';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 
 /* ═══════════════════════════════════════
-   HELPERS
+   HELPERS & FALLBACK METAS
 ═══════════════════════════════════════ */
 const toNum = (v) => {
   const n = parseFloat(v);
@@ -87,10 +84,10 @@ const isTodayTx = (tx) => {
   return getDisplayDate(tx) === todayStr();
 };
 
-const isOpeningTx = tx => tx && tx.category === 'openingBalance';
-const isBalanceTx = tx => tx && (tx.source === 'balance' || tx.category === 'openingBalance' || tx.category === 'closingBalance');
+const isBalanceTx = (tx) =>
+  tx && (tx.source === 'balance' || tx.category === 'openingBalance' || tx.category === 'closingBalance');
 
-const isAnyBankTx = tx => {
+const isAnyBankTx = (tx) => {
   const src = tx?.source || '';
   const cat = tx?.category || '';
   return (
@@ -109,7 +106,7 @@ const isInternalTransfer = (tx) => {
   return isBalanceTx(tx) || isAnyBankTx(tx);
 };
 
-const isCustomerCredit = tx => {
+const isCustomerCredit = (tx) => {
   if (!tx) return false;
   const src = String(tx.source || '').toLowerCase();
   const cat = String(tx.category || '').toLowerCase();
@@ -122,7 +119,7 @@ const isCustomerCredit = tx => {
   );
 };
 
-const isCustomerPayment = tx => {
+const isCustomerPayment = (tx) => {
   if (!tx) return false;
   const src = String(tx.source || '').toLowerCase();
   const cat = String(tx.category || '').toLowerCase();
@@ -137,27 +134,6 @@ const isCustomerPayment = tx => {
   );
 };
 
-const isProductionTx = tx => {
-  if (!tx) return false;
-  const src = String(tx.source || '').toLowerCase();
-  const cat = String(tx.category || '').toLowerCase();
-  return (
-    src === 'production' ||
-    src.startsWith('custom_') ||
-    src === 'quarry' ||
-    src === 'cropfarm' ||
-    src === 'vehiclerepair' ||
-    src === 'tyreshop' ||
-    src === 'vehiclewash' ||
-    cat === 'productionsales' ||
-    cat === 'productionexpense' ||
-    cat === 'quarry' ||
-    cat === 'cropfarm' ||
-    cat.startsWith('custom_')
-  );
-};
-
-// 🎯 Profit-generating revenue detector (Direct operational sales only)
 const isProfitRevenue = (tx) => {
   const src = String(tx?.source || '').toLowerCase();
   const cat = String(tx?.category || '').toLowerCase();
@@ -173,9 +149,8 @@ const isProfitRevenue = (tx) => {
   );
 };
 
-// 🎯 Operational cost detector (Operational expenses & purchases)
 const isProfitExpense = (tx) => {
-  if (isCustomerCredit(tx)) return false; // Issuing a credit/loan is an asset shift, not an operational expense
+  if (isCustomerCredit(tx)) return false;
   const src = String(tx?.source || '').toLowerCase();
   const cat = String(tx?.category || '').toLowerCase();
   return (
@@ -191,6 +166,25 @@ const isProfitExpense = (tx) => {
     cat === 'vehicleother' ||
     tx?.type === 'out'
   );
+};
+
+const SOURCE_META = {
+  manual: { icon: '📝', si: 'සාමාන්‍ය', en: 'Manual', color: '#64748b' },
+  invoice: { icon: '🧾', si: 'ඉන්වොයිස්', en: 'Invoice', color: '#2563eb' },
+  pos: { icon: '🖥️', si: 'POS', en: 'POS', color: '#059669' },
+  expense: { icon: '💸', si: 'වියදම්', en: 'Expense', color: '#dc2626' },
+  purchase: { icon: '📥', si: 'ගැනුම්', en: 'Purchase', color: '#ea580c' },
+  production: { icon: '🏭', si: 'නිෂ්පාදන', en: 'Production', color: '#7c3aed' },
+  supplier: { icon: '🏭', si: 'සැපයුම්කරු', en: 'Supplier', color: '#d97706' },
+};
+
+const getSrcMeta = (tx) => {
+  const src = tx?.source || 'manual';
+  return SOURCE_META[src] || SOURCE_META.manual;
+};
+
+const getCatLabel = (tx, lang) => {
+  return tx?.category || '';
 };
 
 /* ═══════════════════════════════════════
@@ -218,8 +212,8 @@ function TransactionsDetailModal({ isOpen, onClose, type, transactions, lang, sc
       scopeLabel: 'වත්මන් පරාසය',
     },
     en: {
-      titleInSession: "💰 Session Income Details",
-      titleOutSession: "💸 Session Expense Details",
+      titleInSession: '💰 Session Income Details',
+      titleOutSession: '💸 Session Expense Details',
       titleInToday: "💰 Today's Income Details",
       titleOutToday: "💸 Today's Expense Details",
       search: '🔍 Search...',
@@ -265,10 +259,17 @@ function TransactionsDetailModal({ isOpen, onClose, type, transactions, lang, sc
         if (filterSource !== 'all' && tx.source !== filterSource) return false;
         if (q) {
           const hay = [
-            tx.description, tx.notes, tx.customerName, tx.supplierName,
-            tx.category, tx.source, String(tx.amount),
+            tx.description,
+            tx.notes,
+            tx.customerName,
+            tx.supplierName,
+            tx.category,
+            tx.source,
+            String(tx.amount),
           ]
-            .filter(Boolean).join(' ').toLowerCase();
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -311,27 +312,19 @@ function TransactionsDetailModal({ isOpen, onClose, type, transactions, lang, sc
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* HEADER */}
         <div style={{ background: gradient, padding: '18px 22px', color: 'white', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
             <h2 style={{ margin: 0, fontSize: 18, fontWeight: 900 }}>
-              {scope === 'session'
-                ? (isIncome ? t.titleInSession : t.titleOutSession)
-                : (isIncome ? t.titleInToday : t.titleOutToday)
-              }
+              {scope === 'session' ? (isIncome ? t.titleInSession : t.titleOutSession) : isIncome ? t.titleInToday : t.titleOutToday}
             </h2>
             <div style={{ fontSize: 11, opacity: 0.9, marginTop: 4 }}>
-              {scope === 'session' && sessionInfo.exists
-                ? `🕒 ${t.sessionStart}: ${sessionInfo.label}`
-                : `📅 ${t.scopeLabel}: ${todayStr()}`
-              }
+              {scope === 'session' && sessionInfo.exists ? `🕒 ${t.sessionStart}: ${sessionInfo.label}` : `📅 ${t.scopeLabel}: ${todayStr()}`}
             </div>
           </div>
           <button onClick={onClose} style={{ background: 'rgba(255,255,255,0.2)', border: 'none', color: 'white', borderRadius: '50%', width: 36, height: 36, fontSize: 18, cursor: 'pointer' }}>✕</button>
         </div>
 
         <div style={{ padding: 20 }}>
-          {/* SUMMARY BAR */}
           <div style={{ background: bgLight, border: `2px solid ${border}`, borderRadius: 14, padding: '14px 18px', marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <div style={{ fontSize: 11, fontWeight: 700, color: '#64748b' }}>{t.total}</div>
@@ -342,7 +335,6 @@ function TransactionsDetailModal({ isOpen, onClose, type, transactions, lang, sc
             </div>
           </div>
 
-          {/* CHIPS */}
           {Object.keys(bySource).length > 0 && (
             <div style={{ display: 'flex', gap: 6, marginBottom: 14, flexWrap: 'wrap' }}>
               <button
@@ -369,7 +361,6 @@ function TransactionsDetailModal({ isOpen, onClose, type, transactions, lang, sc
             </div>
           )}
 
-          {/* SEARCH */}
           <input
             type="text"
             placeholder={t.search}
@@ -378,7 +369,6 @@ function TransactionsDetailModal({ isOpen, onClose, type, transactions, lang, sc
             style={{ width: '100%', padding: '10px 14px', borderRadius: 10, border: '1px solid #cbd5e1', fontSize: 13, boxSizing: 'border-box', marginBottom: 12, outline: 'none' }}
           />
 
-          {/* LIST */}
           <div style={{ maxHeight: 400, overflowY: 'auto', display: 'grid', gap: 8 }}>
             {filtered.map((tx, idx) => {
               const meta = getSrcMeta(tx);
@@ -420,7 +410,6 @@ function TodaysSummary({ cashTxs, lang, compact, onCardClick, session, scope }) 
       const txMs = resolveMs(tx);
       let include = false;
 
-      // Scope-wise logic selection
       if (scope === 'session' && session.exists) {
         if (txMs >= session.startMs) include = true;
       } else {
@@ -428,45 +417,37 @@ function TodaysSummary({ cashTxs, lang, compact, onCardClick, session, scope }) 
       }
 
       if (!include) return;
-      if (isInternalTransfer(tx)) return; // Exclude non-revenue movements
+      if (isInternalTransfer(tx)) return;
 
       const amt = toNum(tx.amount);
       if (tx.type === 'in') {
         totalIn += amt;
         incomeTxs.push(tx);
-
-        if (isProfitRevenue(tx)) {
-          profitRevenue += amt;
-        }
+        if (isProfitRevenue(tx)) profitRevenue += amt;
       } else if (tx.type === 'out') {
         totalOut += amt;
         expenseTxs.push(tx);
-
-        if (isProfitExpense(tx)) {
-          profitExpense += amt;
-        }
+        if (isProfitExpense(tx)) profitExpense += amt;
       }
     });
 
     return {
       totalIn,
       totalOut,
-      netBalance: profitRevenue - profitExpense, // Real Profit = True Sales - Operational Expenses
+      netBalance: profitRevenue - profitExpense,
       incomeTxs,
       expenseTxs,
     };
   }, [cashTxs, session, scope]);
 
-  // ★ Dynamic Opening Balance Extraction based on selected Scope
   const openingAmount = useMemo(() => {
     if (scope === 'session' && session.exists) {
       return session.openingAmount;
     }
-    const todayOpening = cashTxs.find(tx => tx.category === 'openingBalance' && isTodayTx(tx));
+    const todayOpening = cashTxs.find((tx) => tx.category === 'openingBalance' && isTodayTx(tx));
     return todayOpening ? toNum(todayOpening.amount) : 0;
   }, [scope, session, cashTxs]);
 
-  // ★ Calculate Expected Amount (🎯 ආරම්භක + ලැබීම් - වියදම් = අපේක්ශිත මුදල)
   const expectedAmount = useMemo(() => {
     return openingAmount + summary.totalIn - summary.totalOut;
   }, [openingAmount, summary.totalIn, summary.totalOut]);
@@ -507,7 +488,7 @@ function TodaysSummary({ cashTxs, lang, compact, onCardClick, session, scope }) 
         alignItems: 'center',
         gap: 8,
         minWidth: compact ? '110px' : 135,
-        flex: compact ? '1 1 calc(50% - 6px)' : '1 1 auto', // Responsive wrap neatly on mobile screen (2x2 grid)
+        flex: compact ? '1 1 calc(50% - 6px)' : '1 1 auto',
         boxSizing: 'border-box',
         cursor: onClick ? 'pointer' : 'default',
         transition: 'all 0.15s ease',
@@ -532,7 +513,6 @@ function TodaysSummary({ cashTxs, lang, compact, onCardClick, session, scope }) 
 
   return (
     <div style={{ display: 'flex', gap: compact ? 6 : 8, alignItems: 'stretch', flexWrap: 'wrap', width: compact ? '100%' : 'auto' }}>
-      {/* Income (All Cash Inflows) */}
       <CardBase
         bg="linear-gradient(135deg, #dcfce7, #bbf7d0)"
         border="#86efac"
@@ -544,7 +524,6 @@ function TodaysSummary({ cashTxs, lang, compact, onCardClick, session, scope }) 
         onClick={() => onCardClick('in', summary.incomeTxs)}
       />
 
-      {/* Expense (All Cash Outflows) */}
       <CardBase
         bg="linear-gradient(135deg, #fee2e2, #fecaca)"
         border="#fca5a5"
@@ -556,7 +535,6 @@ function TodaysSummary({ cashTxs, lang, compact, onCardClick, session, scope }) 
         onClick={() => onCardClick('out', summary.expenseTxs)}
       />
 
-      {/* 🎯 Expected Cash Amount (Reconciliation) */}
       <CardBase
         bg="linear-gradient(135deg, #eff6ff, #dbeafe)"
         border="#93c5fd"
@@ -566,7 +544,6 @@ function TodaysSummary({ cashTxs, lang, compact, onCardClick, session, scope }) 
         value={expectedAmount}
       />
 
-      {/* 📈 Operating Net Profit (Accrual Sales - Expenses) */}
       <CardBase
         bg={isProfit ? 'linear-gradient(135deg, #f0fdf4, #ccfbf1)' : 'linear-gradient(135deg, #fef3c7, #fde68a)'}
         border={isProfit ? '#5eead4' : '#fcd34d'}
@@ -605,23 +582,19 @@ export default function DashboardShell({ children }) {
   const [lang, setLang] = useState('si');
   const [isMobile, setIsMobile] = useState(false);
   const [mounted, setMounted] = useState(false);
-  
-  // Real-time listener states
+
   const [cashTxs, setCashTxs] = useState([]);
   const [customerTxs, setCustomerTxs] = useState([]);
   const [productionEntries, setProductionEntries] = useState([]);
 
-  // Scope Switcher state: "session" or "today"
   const [scope, setScope] = useState('session');
 
-  // Detail Modal State
   const [detailModal, setDetailModal] = useState({
     isOpen: false,
     type: 'in',
     transactions: [],
   });
 
-  // Load saved settings
   useEffect(() => {
     setMounted(true);
     try {
@@ -640,7 +613,6 @@ export default function DashboardShell({ children }) {
     } catch {}
   }, []);
 
-  // Save language preference
   useEffect(() => {
     if (!mounted) return;
     try {
@@ -649,7 +621,6 @@ export default function DashboardShell({ children }) {
     window.dispatchEvent(new CustomEvent('app-language-change', { detail: lang }));
   }, [lang, mounted]);
 
-  // Save collapse state
   useEffect(() => {
     if (!mounted || isMobile) return;
     try {
@@ -657,7 +628,6 @@ export default function DashboardShell({ children }) {
     } catch {}
   }, [collapsed, isMobile, mounted]);
 
-  // Save active scope state
   useEffect(() => {
     if (!mounted) return;
     try {
@@ -665,7 +635,6 @@ export default function DashboardShell({ children }) {
     } catch {}
   }, [scope, mounted]);
 
-  // Responsive check
   useEffect(() => {
     const check = () => {
       const mobile = window.innerWidth <= 900;
@@ -677,9 +646,6 @@ export default function DashboardShell({ children }) {
     return () => window.removeEventListener('resize', check);
   }, []);
 
-  // ══════════════════════════════════════════════════════
-  // FIRESTORE REAL-TIME MULTI-SOURCE LISTENERS
-  // ══════════════════════════════════════════════════════
   useEffect(() => {
     if (!user?.uid) {
       setCashTxs([]);
@@ -688,17 +654,14 @@ export default function DashboardShell({ children }) {
       return;
     }
 
-    // A: users/{uid}/cashTransactions
     const unsubCash = onSnapshot(collection(db, `users/${user.uid}/cashTransactions`), (snap) => {
       setCashTxs(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
     }, () => setCashTxs([]));
 
-    // B: customerTransactions (Root level)
     const unsubCust = onSnapshot(query(collection(db, 'customerTransactions'), where('uid', '==', user.uid)), (snap) => {
       setCustomerTxs(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
     }, () => setCustomerTxs([]));
 
-    // C: productionEntries (Root level)
     const unsubProd = onSnapshot(query(collection(db, 'productionEntries'), where('uid', '==', user.uid)), (snap) => {
       setProductionEntries(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
     }, () => setProductionEntries([]));
@@ -710,17 +673,13 @@ export default function DashboardShell({ children }) {
     };
   }, [user?.uid]);
 
-  // ══════════════════════════════════════════════════════
-  // BULLETPROOF MULTI-SOURCE IN-MEMORY MERGING (Matches CashManagement v61)
-  // ══════════════════════════════════════════════════════
   const mergedTransactions = useMemo(() => {
     const all = [...cashTxs];
-
     const trackedCustTxnIds = new Set();
     const trackedProdIds = new Set();
     const trackedBatches = new Set();
 
-    cashTxs.forEach(tx => {
+    cashTxs.forEach((tx) => {
       if (tx.customerTxnId) trackedCustTxnIds.add(tx.customerTxnId);
       if (tx.linkedCustTxnId) trackedCustTxnIds.add(tx.linkedCustTxnId);
       if (tx.entryId) trackedProdIds.add(tx.entryId);
@@ -732,8 +691,7 @@ export default function DashboardShell({ children }) {
       }
     });
 
-    // Merge untracked records from root customerTransactions collection
-    customerTxs.forEach(ct => {
+    customerTxs.forEach((ct) => {
       const fingerprint = `${ct.customerId}_${ct.amount}_${ct.date}`;
       if (trackedCustTxnIds.has(ct.id) || trackedCustTxnIds.has(fingerprint)) return;
 
@@ -748,9 +706,7 @@ export default function DashboardShell({ children }) {
         source: isPay ? 'invoicePayment' : 'customerCredit',
         category: isPay ? 'invoicePayment' : 'customerCredit',
         amount: toNum(ct.amount),
-        description: isPay 
-          ? `💵 පාරිභෝගික ගෙවීම් ලැබීම [${ct.customerName || 'පාරිභෝගිකයා'}]` 
-          : `👤 පාරිභෝගික ණය ලබාදීම [${ct.customerName || 'පාරිභෝගිකයා'}]`,
+        description: isPay ? `💵 පාරිභෝගික ගෙවීම් ලැබීම [${ct.customerName || 'පාරිභෝගිකයා'}]` : `👤 පාරිභෝගික ණය ලබාදීම [${ct.customerName || 'පාරිභෝගිකයා'}]`,
         paymentMethod: ct.method || ct.paymentMethod || 'cash',
         customerId: ct.customerId,
         customerName: ct.customerName || '',
@@ -763,14 +719,12 @@ export default function DashboardShell({ children }) {
       });
     });
 
-    // Merge untracked records from productionEntries (Direct Bypass)
-    productionEntries.forEach(pe => {
+    productionEntries.forEach((pe) => {
       if (trackedProdIds.has(pe.id)) return;
       if (pe.batchNumber && trackedBatches.has(pe.batchNumber)) return;
 
       const ts = resolveMs(pe);
 
-      // Income record
       if (!pe.isStandaloneExpense) {
         const paidAmt = toNum(pe.totalPaid || pe.grandTotal);
         if (paidAmt > 0) {
@@ -792,15 +746,10 @@ export default function DashboardShell({ children }) {
             timestamp: ts,
             createdAt: pe.createdAt,
             batchNumber: pe.batchNumber,
-            outputs: pe.outputs || [],
-            harvests: pe.harvests || [],
-            serviceItems: pe.serviceItems || [],
-            partsUsed: pe.partsUsed || [],
           });
         }
       }
 
-      // Expense record
       if (pe.isStandaloneExpense || (Array.isArray(pe.expenseItems) && pe.expenseItems.length > 0)) {
         const costAmt = toNum(pe.totalCost || pe.amount);
         if (costAmt > 0) {
@@ -819,7 +768,6 @@ export default function DashboardShell({ children }) {
             timestamp: ts,
             createdAt: pe.createdAt,
             batchNumber: pe.batchNumber,
-            expenseItems: pe.expenseItems || [],
           });
         }
       }
@@ -828,7 +776,6 @@ export default function DashboardShell({ children }) {
     return all;
   }, [cashTxs, customerTxs, productionEntries]);
 
-  // Current Session Extractor with openingAmount parse
   const currentSession = useMemo(() => {
     const openings = cashTxs
       .filter((tx) => tx.category === 'openingBalance')
@@ -918,10 +865,8 @@ export default function DashboardShell({ children }) {
             )}
           </div>
 
-          {/* Scope Switcher Tabs & Cards Wrapper */}
+          {/* Scope Switcher Tabs & Cards */}
           <div style={{ flex: isMobile ? '1 1 100%' : 1, display: 'flex', flexDirection: isMobile ? 'column' : 'row', alignItems: 'center', justifyContent: 'center', gap: 10, order: isMobile ? 3 : 2 }}>
-            
-            {/* Range Toggle Tabs */}
             <div style={{ display: 'flex', background: '#f1f5f9', padding: 4, borderRadius: 10, border: '1px solid #e2e8f0', flexShrink: 0 }}>
               <button
                 onClick={() => setScope('session')}
@@ -966,7 +911,6 @@ export default function DashboardShell({ children }) {
               </button>
             </div>
 
-            {/* Cards Display (Uses mergedTransactions to ensure 100% sync consistency) */}
             <div style={{ overflowX: 'auto', width: isMobile ? '100%' : 'auto', display: 'flex', justifyContent: 'center' }}>
               <TodaysSummary
                 cashTxs={mergedTransactions}
@@ -979,13 +923,48 @@ export default function DashboardShell({ children }) {
             </div>
           </div>
 
-          {/* Lang Toggle */}
-          <button
-            onClick={() => setLang((prev) => (prev === 'si' ? 'en' : 'si'))}
-            style={{ fontSize: 12, color: '#334155', fontWeight: 800, background: '#f1f5f9', padding: '8px 12px', borderRadius: 10, border: '1px solid #e2e8f0', cursor: 'pointer', flexShrink: 0, order: isMobile ? 2 : 3 }}
-          >
-            🌐 {lang === 'si' ? 'සිං' : 'EN'}
-          </button>
+          {/* ★ RIGHT SECTION: DESKTOP APP DOWNLOAD BUTTON + LANG TOGGLE ★ */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, order: isMobile ? 2 : 3, flexShrink: 0 }}>
+            <Link
+              href="/download"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                background: 'linear-gradient(135deg, #2563eb, #1d4ed8)',
+                color: 'white',
+                padding: '8px 14px',
+                borderRadius: 10,
+                textDecoration: 'none',
+                fontSize: 12,
+                fontWeight: 800,
+                boxShadow: '0 4px 12px rgba(37,99,235,0.25)',
+                transition: 'all 0.2s ease',
+              }}
+              title="Download Desktop App (.exe)"
+            >
+              <span style={{ fontSize: 16 }}>💻</span>
+              <span style={{ whiteSpace: 'nowrap' }}>
+                {lang === 'si' ? 'Desktop App' : 'Get App'}
+              </span>
+            </Link>
+
+            <button
+              onClick={() => setLang((prev) => (prev === 'si' ? 'en' : 'si'))}
+              style={{
+                fontSize: 12,
+                color: '#334155',
+                fontWeight: 800,
+                background: '#f1f5f9',
+                padding: '8px 12px',
+                borderRadius: 10,
+                border: '1px solid #e2e8f0',
+                cursor: 'pointer',
+              }}
+            >
+              🌐 {lang === 'si' ? 'සිං' : 'EN'}
+            </button>
+          </div>
         </header>
 
         {/* MAIN CONTENT */}
