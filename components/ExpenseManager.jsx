@@ -1,6 +1,4 @@
-// weerakkodi_pos_app/components/ExpenseManager.jsx
 "use client";
-
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import { db } from "@/firebaseConfig";
@@ -16,8 +14,55 @@ import {
   where,
   serverTimestamp,
   getDocs,
-  Timestamp
+  Timestamp,
+  increment,
 } from "firebase/firestore";
+import dexieDb from "@/lib/dexieDb";
+
+/* ═══════════════════════════════════════════════════════════════
+   PRO USER & DEXIE SYNC HELPERS
+   ═══════════════════════════════════════════════════════════════ */
+const checkIsProUser = (user, userProfile) => {
+  if (!user) return false;
+  if (user.email === "wcpriyankara@gmail.com") return true;
+  if (userProfile?.role === "super_admin") return true;
+  if (userProfile?.isPro === true) return true;
+  if (userProfile?.subscriptionPlan === "pro") return true;
+  return false;
+};
+
+const getDexieTable = (tableName) => {
+  try {
+    if (dexieDb && dexieDb[tableName]) return dexieDb[tableName];
+    if (typeof window !== "undefined" && window.dexieDb && window.dexieDb[tableName]) {
+      return window.dexieDb[tableName];
+    }
+  } catch (err) {
+    console.warn(`Dexie table [${tableName}] error:`, err);
+  }
+  return null;
+};
+
+const notifyDexieMutated = (table, action, data, id) => {
+  if (typeof window !== "undefined") {
+    try {
+      window.dispatchEvent(
+        new CustomEvent("dexie-data-mutated", {
+          detail: { table, action, data, id, timestamp: Date.now() },
+        })
+      );
+    } catch (e) {
+      console.warn("Failed to dispatch dexie-data-mutated event:", e);
+    }
+  }
+};
+
+const filterByUid = (items, uid) => {
+  if (!uid || !Array.isArray(items)) return [];
+  return items.filter(
+    (item) => !item.uid || item.uid === uid || item.userId === uid
+  );
+};
 
 /* ═══════════════════════════════════════════════════════════════
    HELPERS
@@ -26,27 +71,23 @@ const toNum = (v) => {
   const n = parseFloat(v);
   return isNaN(n) ? 0 : n;
 };
-
 const fmtC = (v) =>
   toNum(v).toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-
 const todayISO = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
     d.getDate()
   ).padStart(2, "0")}`;
 };
-
 const nowHHMM = () => {
   const d = new Date();
   return `${String(d.getHours()).padStart(2, "0")}:${String(
     d.getMinutes()
   ).padStart(2, "0")}`;
 };
-
 const normalizeHHMM = (val) => {
   if (!val) return "";
   if (typeof val === "string") {
@@ -63,7 +104,6 @@ const normalizeHHMM = (val) => {
   } catch {}
   return "";
 };
-
 const buildLocalDateTime = (dateStr, timeStr) => {
   try {
     const sd = dateStr || todayISO();
@@ -76,7 +116,6 @@ const buildLocalDateTime = (dateStr, timeStr) => {
     return new Date();
   }
 };
-
 const localTimestampFromInputs = (dateStr, timeStr) =>
   Timestamp.fromDate(buildLocalDateTime(dateStr, timeStr));
 
@@ -91,7 +130,6 @@ const tsMs = (ts) => {
     return 0;
   }
 };
-
 const getExpenseEventDate = (exp) => {
   if (exp?.date) return exp.date;
   const src = exp?.expenseTimestamp || exp?.timestamp || exp?.createdAt;
@@ -110,7 +148,6 @@ const getExpenseEventDate = (exp) => {
     return todayISO();
   }
 };
-
 const getExpenseEventTime = (exp) => {
   if (exp?.time) return normalizeHHMM(exp.time) || nowHHMM();
   return (
@@ -118,7 +155,6 @@ const getExpenseEventTime = (exp) => {
     nowHHMM()
   );
 };
-
 const getExpenseEventMs = (exp) => {
   if (!exp) return 0;
   if (exp.expenseTimestamp) return tsMs(exp.expenseTimestamp);
@@ -127,7 +163,6 @@ const getExpenseEventMs = (exp) => {
     getExpenseEventTime(exp)
   ).getTime();
 };
-
 const rangeStart = (f) => {
   const d = new Date();
   switch (f) {
@@ -159,7 +194,6 @@ const rangeStart = (f) => {
       return 0;
   }
 };
-
 const rangeEnd = (f) => {
   const d = new Date();
   if (f === "yesterday")
@@ -168,7 +202,6 @@ const rangeEnd = (f) => {
     return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
   return Date.now() + 86400000;
 };
-
 const compressImage = (file, maxW = 400, quality = 0.6) =>
   new Promise((resolve) => {
     const reader = new FileReader();
@@ -196,7 +229,6 @@ const compressImage = (file, maxW = 400, quality = 0.6) =>
     reader.onerror = () => resolve(null);
     reader.readAsDataURL(file);
   });
-
 const mapExpenseToCashCategory = (cat) => {
   if (!cat) return "other";
   const l = cat.toLowerCase();
@@ -240,7 +272,6 @@ const mapExpenseToCashCategory = (cat) => {
     return "purchase";
   return "other";
 };
-
 const getItemImageUrl = (item) => {
   if (!item) return null;
   if (item.itemImage) return item.itemImage;
@@ -260,7 +291,6 @@ const getItemImageUrl = (item) => {
   if (item.photoURL) return item.photoURL;
   return null;
 };
-
 const summarizeExpenseItems = (items = [], limit = 3) => {
   if (!Array.isArray(items) || !items.length) return "";
   const parts = items
@@ -270,7 +300,6 @@ const summarizeExpenseItems = (items = [], limit = 3) => {
   const extra = items.length > limit ? ` +${items.length - limit}` : "";
   return `${parts.join(", ")}${extra}`;
 };
-
 const buildCashTxFromExpense = (expData, expId, email, bankInfo = null) => {
   const catLabel = (expData.category || "Expense").split("/")[0].trim();
   const itemSum = summarizeExpenseItems(expData.expenseItems || []);
@@ -486,8 +515,7 @@ const T = {
     fixedCount: "records fix විය",
     noFixNeeded: "Fix කළ යුතු records නැත",
     expenseItems: "වියදම් භාණ්ඩ",
-    expenseItemsDesc:
-      "භාණ්ඩ එකතු කළොත් මුළු මුදල ස්වයංක්‍රීයව ගණනය වේ.",
+    expenseItemsDesc: "භාණ්ඩ එකතු කළොත් මුළු මුදල ස්වයංක්‍රීයව ගණනය වේ.",
     addItem: "භාණ්ඩයක් එක් කරන්න",
     removeItem: "ඉවත් කරන්න",
     itemName: "භාණ්ඩ නම",
@@ -520,6 +548,8 @@ const T = {
     noItemsInInventory: "භාණ්ඩ ලියාපදිංචි නොමැත",
     buyingPrice: "ගැනුම් මිල",
     stock: "තොග",
+    freeMode: "Free මාදිලිය (0% Cloud Quota - Local DB & Hard Disk Sync)",
+    proMode: "Pro මාදිලිය (Cloud Sync සක්‍රීයයි)",
   },
   en: {
     title: "Expense Manager",
@@ -637,6 +667,8 @@ const T = {
     noItemsInInventory: "No items registered",
     buyingPrice: "Buying Price",
     stock: "Stock",
+    freeMode: "Free Mode (0% Cloud Quota - Local DB & Hard Disk Sync)",
+    proMode: "Pro Mode (Cloud Sync Active)",
   },
 };
 
@@ -765,7 +797,6 @@ function ItemSearchDropdown({
           )}
         </div>
       )}
-
       {open && !selectedItem && (
         <div style={S.itemDropdown}>
           <div style={S.itemDropdownSearch}>
@@ -890,9 +921,10 @@ function ItemSearchDropdown({
    ═══════════════════════════════════════════════════════════════ */
 function ExpenseManager({ lang = "si" }) {
   const t = T[lang] || T.si;
-  const { user } = useUserAuth();
-  // ── Next.js: useRouter replaces useNavigate ──
+  const { user, userProfile } = useUserAuth();
   const router = useRouter();
+
+  const isProUser = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
 
   const [expenses, setExpenses] = useState([]);
   const [categories, setCategories] = useState([...defaultCategories]);
@@ -902,7 +934,6 @@ function ExpenseManager({ lang = "si" }) {
   const [bankAccounts, setBankAccounts] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
   const [inventoryItems, setInventoryItems] = useState([]);
-
   const [mainTab, setMainTab] = useState("list");
   const [dateFilter, setDateFilter] = useState("thisMonth");
   const [categoryFilter, setCategoryFilter] = useState("all");
@@ -913,7 +944,6 @@ function ExpenseManager({ lang = "si" }) {
   const [customTo, setCustomTo] = useState("");
   const [page, setPage] = useState(1);
   const perPage = 20;
-
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [formData, setFormData] = useState(createInitialFormData());
@@ -922,7 +952,6 @@ function ExpenseManager({ lang = "si" }) {
   const [newCatName, setNewCatName] = useState("");
   const [expandedId, setExpandedId] = useState(null);
   const [fixing, setFixing] = useState(false);
-
   const [showSupplierModal, setShowSupplierModal] = useState(false);
   const [supplierSearch, setSupplierSearch] = useState("");
   const [showNewSupplierBox, setShowNewSupplierBox] = useState(false);
@@ -941,9 +970,7 @@ function ExpenseManager({ lang = "si" }) {
     setTimeout(() => setToast(""), 3500);
   }, []);
 
-  const cashTxCollection = user
-    ? `users/${user.uid}/cashTransactions`
-    : null;
+  const cashTxCollection = user ? `users/${user.uid}/cashTransactions` : null;
 
   const selectedPaymentMethod = paymentMethods.find(
     (p) => p.value === formData.paymentMethod
@@ -1001,7 +1028,9 @@ function ExpenseManager({ lang = "si" }) {
     );
   }, [suppliers, supplierSearch]);
 
-  // ═══════ LOAD DATA ═══════
+  // ═══════════════════════════════════════════════════════════
+  // LOAD DATA (Dual-Tier Architecture)
+  // ═══════════════════════════════════════════════════════════
   useEffect(() => {
     if (!user) {
       setExpenses([]);
@@ -1012,32 +1041,115 @@ function ExpenseManager({ lang = "si" }) {
       return;
     }
 
+    if (!isProUser) {
+      // ───────────────────────────────────────────────────────────
+      // FREE TIER: 0% FIREBASE QUOTA (Dexie IndexedDB only)
+      // ───────────────────────────────────────────────────────────
+      const loadDexieData = async () => {
+        try {
+          const expTable = getDexieTable("expenses");
+          if (expTable) {
+            const all = await expTable.toArray();
+            const userExp = filterByUid(all, user.uid);
+            userExp.sort((a, b) => getExpenseEventMs(b) - getExpenseEventMs(a));
+            setExpenses(userExp);
+          }
+
+          const catTable = getDexieTable("expenseCategories");
+          if (catTable) {
+            const allCats = await catTable.toArray();
+            const userCats = filterByUid(allCats, user.uid);
+            setCategories([
+              ...defaultCategories,
+              ...userCats.map((c) => ({
+                name: c.name,
+                icon: c.icon || "📋",
+                color: c.color || "#64748b",
+                id: c.id,
+                isCustom: true,
+              })),
+            ]);
+          }
+
+          const bankTable = getDexieTable("bankAccounts");
+          if (bankTable) {
+            const allBanks = await bankTable.toArray();
+            const userBanks = filterByUid(allBanks, user.uid);
+            setBankAccounts(userBanks);
+          }
+
+          const supTable = getDexieTable("suppliers");
+          if (supTable) {
+            const allSup = await supTable.toArray();
+            const userSup = filterByUid(allSup, user.uid);
+            userSup.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+            setSuppliers(userSup);
+          }
+
+          const itemTable = getDexieTable("items");
+          if (itemTable) {
+            const allItems = await itemTable.toArray();
+            const userItems = filterByUid(allItems, user.uid);
+            userItems.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+            setInventoryItems(userItems);
+          }
+        } catch (err) {
+          console.warn("Free mode Dexie load error:", err);
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      loadDexieData();
+
+      const handleMutated = (ev) => {
+        const tbl = ev?.detail?.table;
+        if (
+          [
+            "expenses",
+            "expenseCategories",
+            "bankAccounts",
+            "suppliers",
+            "items",
+            "cashTransactions",
+          ].includes(tbl)
+        ) {
+          loadDexieData();
+        }
+      };
+
+      window.addEventListener("dexie-data-mutated", handleMutated);
+      return () => {
+        window.removeEventListener("dexie-data-mutated", handleMutated);
+      };
+    }
+
+    // ───────────────────────────────────────────────────────────
+    // PRO TIER & SUPER ADMIN: FIREBASE CLOUD SYNC + DEXIE CACHE
+    // ───────────────────────────────────────────────────────────
     const unsubExp = onSnapshot(
-      query(
-        collection(db, "expenses"),
-        where("uid", "==", user.uid)
-      ),
+      query(collection(db, "expenses"), where("uid", "==", user.uid)),
       (snap) => {
         const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-        data.sort(
-          (a, b) => getExpenseEventMs(b) - getExpenseEventMs(a)
-        );
+        data.sort((a, b) => getExpenseEventMs(b) - getExpenseEventMs(a));
         setExpenses(data);
         setLoading(false);
+
+        const expTable = getDexieTable("expenses");
+        if (expTable && data.length) {
+          expTable.bulkPut(data).catch(() => {});
+        }
       },
-      () => setLoading(false)
+      (error) => {
+        console.warn("⚠️ Expenses onSnapshot error:", error?.code, error?.message);
+        setLoading(false);
+      }
     );
 
     const unsubCats = onSnapshot(
-      query(
-        collection(db, "expenseCategories"),
-        where("uid", "==", user.uid)
-      ),
+      query(collection(db, "expenseCategories"), where("uid", "==", user.uid)),
       (snap) => {
-        const custom = snap.docs.map((d) => ({
-          id: d.id,
-          ...d.data(),
-        }));
+        const custom = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setCategories([
           ...defaultCategories,
           ...custom.map((c) => ({
@@ -1048,30 +1160,32 @@ function ExpenseManager({ lang = "si" }) {
             isCustom: true,
           })),
         ]);
+
+        const catTable = getDexieTable("expenseCategories");
+        if (catTable && custom.length) {
+          catTable.bulkPut(custom).catch(() => {});
+        }
+      },
+      (error) => {
+        console.warn("⚠️ ExpenseCategories onSnapshot error:", error?.code, error?.message);
       }
-    ,
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
-      }
-    }
-  );
+    );
 
     const unsubBanks = onSnapshot(
       collection(db, `users/${user.uid}/bankAccounts`),
-      (snap) =>
-        setBankAccounts(
-          snap.docs.map((d) => ({ id: d.id, ...d.data() }))
-        )
-    ,
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setBankAccounts(list);
+
+        const bankTable = getDexieTable("bankAccounts");
+        if (bankTable && list.length) {
+          bankTable.bulkPut(list).catch(() => {});
+        }
+      },
+      (error) => {
+        console.warn("⚠️ BankAccounts onSnapshot error:", error?.code, error?.message);
       }
-    }
-  );
+    );
 
     const unsubSup = onSnapshot(
       query(collection(db, "suppliers"), where("uid", "==", user.uid)),
@@ -1079,15 +1193,16 @@ function ExpenseManager({ lang = "si" }) {
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         list.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
         setSuppliers(list);
+
+        const supTable = getDexieTable("suppliers");
+        if (supTable && list.length) {
+          supTable.bulkPut(list).catch(() => {});
+        }
+      },
+      (error) => {
+        console.warn("⚠️ Suppliers onSnapshot error:", error?.code, error?.message);
       }
-    ,
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
-      }
-    }
-  );
+    );
 
     const unsubItems = onSnapshot(
       query(collection(db, "items"), where("uid", "==", user.uid)),
@@ -1095,15 +1210,16 @@ function ExpenseManager({ lang = "si" }) {
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         list.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
         setInventoryItems(list);
+
+        const itemTable = getDexieTable("items");
+        if (itemTable && list.length) {
+          itemTable.bulkPut(list).catch(() => {});
+        }
+      },
+      (error) => {
+        console.warn("⚠️ Items onSnapshot error:", error?.code, error?.message);
       }
-    ,
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
-      }
-    }
-  );
+    );
 
     return () => {
       unsubExp();
@@ -1112,11 +1228,231 @@ function ExpenseManager({ lang = "si" }) {
       unsubSup();
       unsubItems();
     };
-  }, [user]);
+  }, [user, isProUser]);
 
-  // ═══════ FIX OLD TIMES ═══════
+  // ═══════════════════════════════════════════════════════════
+  // BANK BALANCE ADJUSTMENT HELPERS
+  // ═══════════════════════════════════════════════════════════
+  const adjustBankBalanceFree = async (bankId, delta) => {
+    if (!bankId || !delta) return;
+    try {
+      const bankTable = getDexieTable("bankAccounts");
+      if (!bankTable) return;
+      const acc = await bankTable.get(bankId);
+      if (acc) {
+        const newBal = Math.max(0, toNum(acc.currentBalance) + delta);
+        const updated = { ...acc, currentBalance: newBal, updatedAt: new Date().toISOString() };
+        await bankTable.put(updated);
+        notifyDexieMutated("bankAccounts", "update", updated, bankId);
+      }
+    } catch (e) {
+      console.warn("adjustBankBalanceFree error:", e);
+    }
+  };
+
+  const adjustBankBalancePro = async (bankId, delta) => {
+    if (!bankId || !delta || !user) return;
+    try {
+      const bankRef = doc(db, `users/${user.uid}/bankAccounts`, bankId);
+      await updateDoc(bankRef, {
+        currentBalance: increment(delta),
+        updatedAt: serverTimestamp(),
+      });
+      const bankTable = getDexieTable("bankAccounts");
+      if (bankTable) {
+        const acc = await bankTable.get(bankId);
+        if (acc) {
+          const newBal = toNum(acc.currentBalance) + delta;
+          const updated = { ...acc, currentBalance: newBal, updatedAt: new Date().toISOString() };
+          await bankTable.put(updated).catch(() => {});
+          notifyDexieMutated("bankAccounts", "update", updated, bankId);
+        }
+      }
+    } catch (e) {
+      console.warn("adjustBankBalancePro error:", e);
+    }
+  };
+
+  // ═══════════════════════════════════════════════════════════
+  // CASH SYNC HELPERS (Free vs Pro)
+  // ═══════════════════════════════════════════════════════════
+  const syncExpenseToCashFree = async (expData, expId, action = "add", oldExp = null) => {
+    if (!user) return;
+    const cashTable = getDexieTable("cashTransactions");
+    const bankInfo = expData?.bankAccountId
+      ? bankAccounts.find((a) => a.id === expData.bankAccountId) || null
+      : null;
+
+    try {
+      if (action === "add") {
+        const txData = buildCashTxFromExpense(expData, expId, user.email, bankInfo);
+        txData.uid = user.uid;
+        txData.userId = user.uid;
+        const txId = `ctx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const newTx = { ...txData, id: txId, createdAt: new Date().toISOString() };
+        if (cashTable) {
+          await cashTable.put(newTx);
+        }
+        notifyDexieMutated("cashTransactions", "add", newTx, txId);
+
+        if (expData?.bankAccountId) {
+          await adjustBankBalanceFree(expData.bankAccountId, -toNum(expData.amount));
+        }
+      } else if (action === "update") {
+        if (cashTable) {
+          const allTx = await cashTable.toArray();
+          const existingTx = allTx.find(
+            (tx) => tx.expenseId === expId && tx.source === "expense"
+          );
+          const txData = buildCashTxFromExpense(expData, expId, user.email, bankInfo);
+          txData.uid = user.uid;
+          txData.userId = user.uid;
+          const txId = existingTx ? existingTx.id : `ctx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const updatedTx = {
+            ...existingTx,
+            ...txData,
+            id: txId,
+            updatedAt: new Date().toISOString(),
+          };
+          await cashTable.put(updatedTx);
+          notifyDexieMutated("cashTransactions", existingTx ? "update" : "add", updatedTx, txId);
+        }
+
+        const oldBankId = oldExp?.bankAccountId;
+        const newBankId = expData?.bankAccountId;
+        const oldAmount = toNum(oldExp?.amount);
+        const newAmount = toNum(expData?.amount);
+
+        if (oldBankId === newBankId && newBankId) {
+          const diff = newAmount - oldAmount;
+          if (diff !== 0) {
+            await adjustBankBalanceFree(newBankId, -diff);
+          }
+        } else {
+          if (oldBankId) await adjustBankBalanceFree(oldBankId, oldAmount);
+          if (newBankId) await adjustBankBalanceFree(newBankId, -newAmount);
+        }
+      } else if (action === "delete") {
+        if (cashTable) {
+          const allTx = await cashTable.toArray();
+          const existingTxList = allTx.filter(
+            (tx) => tx.expenseId === expId && tx.source === "expense"
+          );
+          for (const tx of existingTxList) {
+            await cashTable.delete(tx.id);
+            notifyDexieMutated("cashTransactions", "delete", null, tx.id);
+          }
+        }
+
+        if (oldExp?.bankAccountId) {
+          await adjustBankBalanceFree(oldExp.bankAccountId, toNum(oldExp.amount));
+        }
+      }
+    } catch (err) {
+      console.warn(`Free Cash sync [${action}]:`, err.message);
+    }
+  };
+
+  const syncExpenseToCashPro = async (expData, expId, action = "add", oldExp = null) => {
+    if (!cashTxCollection || !user) return;
+    const bankInfo = expData?.bankAccountId
+      ? bankAccounts.find((a) => a.id === expData.bankAccountId) || null
+      : null;
+    const cashTable = getDexieTable("cashTransactions");
+
+    try {
+      if (action === "add") {
+        const txPayload = buildCashTxFromExpense(expData, expId, user.email, bankInfo);
+        txPayload.uid = user.uid;
+        txPayload.userId = user.uid;
+        const docRef = await addDoc(collection(db, cashTxCollection), txPayload);
+
+        if (cashTable) {
+          const localTx = { ...txPayload, id: docRef.id, createdAt: new Date().toISOString() };
+          await cashTable.put(localTx).catch(() => {});
+          notifyDexieMutated("cashTransactions", "add", localTx, docRef.id);
+        }
+
+        if (expData?.bankAccountId) {
+          await adjustBankBalancePro(expData.bankAccountId, -toNum(expData.amount));
+        }
+      } else if (action === "update") {
+        const q = query(
+          collection(db, cashTxCollection),
+          where("expenseId", "==", expId),
+          where("source", "==", "expense")
+        );
+        const snap = await getDocs(q);
+        const txData = buildCashTxFromExpense(expData, expId, user.email, bankInfo);
+        txData.uid = user.uid;
+        txData.userId = user.uid;
+        delete txData.createdAt;
+        txData.updatedAt = Timestamp.now();
+
+        let targetId = null;
+        if (!snap.empty) {
+          targetId = snap.docs[0].id;
+          await updateDoc(doc(db, cashTxCollection, targetId), txData);
+        } else {
+          const ref = await addDoc(collection(db, cashTxCollection), {
+            ...txData,
+            createdAt: Timestamp.now(),
+          });
+          targetId = ref.id;
+        }
+
+        if (cashTable && targetId) {
+          const localTx = { ...txData, id: targetId, updatedAt: new Date().toISOString() };
+          await cashTable.put(localTx).catch(() => {});
+          notifyDexieMutated("cashTransactions", "update", localTx, targetId);
+        }
+
+        const oldBankId = oldExp?.bankAccountId;
+        const newBankId = expData?.bankAccountId;
+        const oldAmount = toNum(oldExp?.amount);
+        const newAmount = toNum(expData?.amount);
+
+        if (oldBankId === newBankId && newBankId) {
+          const diff = newAmount - oldAmount;
+          if (diff !== 0) {
+            await adjustBankBalancePro(newBankId, -diff);
+          }
+        } else {
+          if (oldBankId) await adjustBankBalancePro(oldBankId, oldAmount);
+          if (newBankId) await adjustBankBalancePro(newBankId, -newAmount);
+        }
+      } else if (action === "delete") {
+        const q = query(
+          collection(db, cashTxCollection),
+          where("expenseId", "==", expId),
+          where("source", "==", "expense")
+        );
+        const snap = await getDocs(q);
+        await Promise.all(
+          snap.docs.map((d) => deleteDoc(doc(db, cashTxCollection, d.id)))
+        );
+
+        if (cashTable) {
+          snap.docs.forEach((d) => {
+            cashTable.delete(d.id).catch(() => {});
+            notifyDexieMutated("cashTransactions", "delete", null, d.id);
+          });
+        }
+
+        if (oldExp?.bankAccountId) {
+          await adjustBankBalancePro(oldExp.bankAccountId, toNum(oldExp.amount));
+        }
+      }
+    } catch (err) {
+      console.warn(`Pro Cash sync [${action}]:`, err.message);
+    }
+  };
+
+  // ═══════════════════════════════════════════════════════════
+  // FIX OLD TIMES
+  // ═══════════════════════════════════════════════════════════
   const handleFixOldTimes = async () => {
-    if (!user || !cashTxCollection) return;
+    if (!user) return;
     if (
       !window.confirm(
         lang === "si"
@@ -1128,54 +1464,89 @@ function ExpenseManager({ lang = "si" }) {
     setFixing(true);
     let fixedCount = 0;
     try {
-      const expSnap = await getDocs(
-        query(
-          collection(db, "expenses"),
-          where("uid", "==", user.uid)
-        )
-      );
-      const expMap = {};
-      expSnap.docs.forEach((d) => {
-        const e = d.data();
-        const cd = e.date || todayISO();
-        const ct = normalizeHHMM(e.time) || nowHHMM();
-        expMap[d.id] = {
-          date: cd,
-          time: ct,
-          timestamp:
-            e.expenseTimestamp || localTimestampFromInputs(cd, ct),
-        };
-      });
+      if (!isProUser) {
+        const expTable = getDexieTable("expenses");
+        const cashTable = getDexieTable("cashTransactions");
+        if (!expTable || !cashTable) {
+          showToast(`ℹ️ ${t.noFixNeeded}`);
+          setFixing(false);
+          return;
+        }
 
-      const cashSnap = await getDocs(
-        query(
-          collection(db, cashTxCollection),
-          where("source", "==", "expense")
-        )
-      );
-
-      if (cashSnap.empty) {
-        showToast(`ℹ️ ${t.noFixNeeded}`);
-        setFixing(false);
-        return;
-      }
-
-      for (const cd of cashSnap.docs) {
-        const data = cd.data();
-        const eid = data.expenseId;
-        if (!eid || !expMap[eid]) continue;
-        if (
-          data.date === expMap[eid].date &&
-          data.time === expMap[eid].time
-        )
-          continue;
-        await updateDoc(doc(db, cashTxCollection, cd.id), {
-          date: expMap[eid].date,
-          time: expMap[eid].time,
-          timestamp: expMap[eid].timestamp,
-          updatedAt: Timestamp.now(),
+        const expList = filterByUid(await expTable.toArray(), user.uid);
+        const expMap = {};
+        expList.forEach((e) => {
+          const cd = e.date || todayISO();
+          const ct = normalizeHHMM(e.time) || nowHHMM();
+          expMap[e.id] = {
+            date: cd,
+            time: ct,
+            timestamp: e.expenseTimestamp || localTimestampFromInputs(cd, ct),
+          };
         });
-        fixedCount++;
+
+        const cashList = filterByUid(await cashTable.toArray(), user.uid).filter(
+          (c) => c.source === "expense"
+        );
+
+        if (!cashList.length) {
+          showToast(`ℹ️ ${t.noFixNeeded}`);
+          setFixing(false);
+          return;
+        }
+
+        for (const c of cashList) {
+          const eid = c.expenseId;
+          if (!eid || !expMap[eid]) continue;
+          if (c.date === expMap[eid].date && c.time === expMap[eid].time) continue;
+          const updated = {
+            ...c,
+            date: expMap[eid].date,
+            time: expMap[eid].time,
+            timestamp: expMap[eid].timestamp,
+            updatedAt: new Date().toISOString(),
+          };
+          await cashTable.put(updated);
+          notifyDexieMutated("cashTransactions", "update", updated, c.id);
+          fixedCount++;
+        }
+      } else {
+        const expSnap = await getDocs(
+          query(collection(db, "expenses"), where("uid", "==", user.uid))
+        );
+        const expMap = {};
+        expSnap.docs.forEach((d) => {
+          const e = d.data();
+          const cd = e.date || todayISO();
+          const ct = normalizeHHMM(e.time) || nowHHMM();
+          expMap[d.id] = {
+            date: cd,
+            time: ct,
+            timestamp: e.expenseTimestamp || localTimestampFromInputs(cd, ct),
+          };
+        });
+
+        const cashSnap = await getDocs(
+          query(collection(db, cashTxCollection), where("source", "==", "expense"))
+        );
+        if (cashSnap.empty) {
+          showToast(`ℹ️ ${t.noFixNeeded}`);
+          setFixing(false);
+          return;
+        }
+        for (const cd of cashSnap.docs) {
+          const data = cd.data();
+          const eid = data.expenseId;
+          if (!eid || !expMap[eid]) continue;
+          if (data.date === expMap[eid].date && data.time === expMap[eid].time) continue;
+          await updateDoc(doc(db, cashTxCollection, cd.id), {
+            date: expMap[eid].date,
+            time: expMap[eid].time,
+            timestamp: expMap[eid].timestamp,
+            updatedAt: Timestamp.now(),
+          });
+          fixedCount++;
+        }
       }
 
       showToast(
@@ -1189,7 +1560,9 @@ function ExpenseManager({ lang = "si" }) {
     setFixing(false);
   };
 
-  // ═══════ HELPERS ═══════
+  // ═══════════════════════════════════════════════════════════
+  // HELPERS
+  // ═══════════════════════════════════════════════════════════
   const getCatInfo = useCallback(
     (n) =>
       categories.find((c) => c.name === n) || {
@@ -1213,17 +1586,51 @@ function ExpenseManager({ lang = "si" }) {
     [bankAccounts]
   );
 
-  // ═══════ CATEGORY CRUD ═══════
+  // ═══════════════════════════════════════════════════════════
+  // CATEGORY CRUD
+  // ═══════════════════════════════════════════════════════════
   const handleAddCategory = async () => {
     if (!newCatName.trim() || !user) return;
     try {
-      await addDoc(collection(db, "expenseCategories"), {
-        uid: user.uid,
-        name: newCatName.trim(),
-        icon: "📋",
-        color: "#64748b",
-        createdAt: serverTimestamp(),
-      });
+      if (!isProUser) {
+        const catTable = getDexieTable("expenseCategories");
+        const newCatId = `cat_${Date.now()}`;
+        const newCat = {
+          id: newCatId,
+          uid: user.uid,
+          userId: user.uid,
+          name: newCatName.trim(),
+          icon: "📋",
+          color: "#64748b",
+          createdAt: new Date().toISOString(),
+        };
+        if (catTable) await catTable.put(newCat);
+        notifyDexieMutated("expenseCategories", "add", newCat, newCatId);
+        setCategories((p) => [...p, { ...newCat, isCustom: true }]);
+      } else {
+        const ref = await addDoc(collection(db, "expenseCategories"), {
+          uid: user.uid,
+          userId: user.uid,
+          name: newCatName.trim(),
+          icon: "📋",
+          color: "#64748b",
+          createdAt: serverTimestamp(),
+        });
+        const catTable = getDexieTable("expenseCategories");
+        if (catTable) {
+          const localCat = {
+            id: ref.id,
+            uid: user.uid,
+            userId: user.uid,
+            name: newCatName.trim(),
+            icon: "📋",
+            color: "#64748b",
+            createdAt: new Date().toISOString(),
+          };
+          await catTable.put(localCat).catch(() => {});
+          notifyDexieMutated("expenseCategories", "add", localCat, ref.id);
+        }
+      }
       setNewCatName("");
       showToast(`✅ ${t.catAdded}`);
     } catch (e) {
@@ -1234,14 +1641,26 @@ function ExpenseManager({ lang = "si" }) {
   const handleDeleteCategory = async (id) => {
     if (!window.confirm(t.confirmDeleteCat)) return;
     try {
-      await deleteDoc(doc(db, "expenseCategories", id));
+      if (!isProUser) {
+        const catTable = getDexieTable("expenseCategories");
+        if (catTable) await catTable.delete(id);
+        notifyDexieMutated("expenseCategories", "delete", null, id);
+        setCategories((p) => p.filter((c) => c.id !== id));
+      } else {
+        await deleteDoc(doc(db, "expenseCategories", id));
+        const catTable = getDexieTable("expenseCategories");
+        if (catTable) await catTable.delete(id).catch(() => {});
+        notifyDexieMutated("expenseCategories", "delete", null, id);
+      }
       showToast(`✅ ${t.catDeleted}`);
     } catch (e) {
       showToast(`❌ ${e.message}`);
     }
   };
 
-  // ═══════ RECEIPT ═══════
+  // ═══════════════════════════════════════════════════════════
+  // RECEIPT
+  // ═══════════════════════════════════════════════════════════
   const handleReceipt = async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
@@ -1255,7 +1674,9 @@ function ExpenseManager({ lang = "si" }) {
     if (fileRef.current) fileRef.current.value = "";
   };
 
-  // ═══════ SUPPLIER PICKER ═══════
+  // ═══════════════════════════════════════════════════════════
+  // SUPPLIER PICKER
+  // ═══════════════════════════════════════════════════════════
   const openSupplierPicker = () => {
     setSupplierSearch("");
     setShowNewSupplierBox(false);
@@ -1287,26 +1708,72 @@ function ExpenseManager({ lang = "si" }) {
     }
     setCreatingSupplier(true);
     try {
-      const payload = {
-        uid: user.uid,
-        name: newSupplier.name.trim(),
-        companyName: newSupplier.companyName.trim(),
-        phone: newSupplier.phone.trim(),
-        email: "",
-        city: "",
-        address: "",
-        openingBalance: 0,
-        balance: 0,
-        currentBalance: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      const ref = await addDoc(collection(db, "suppliers"), payload);
-      setFormData((p) => ({
-        ...p,
-        expenseBy: payload.name,
-        expenseBySupplierId: ref.id,
-      }));
+      if (!isProUser) {
+        const supTable = getDexieTable("suppliers");
+        const newSupId = `sup_${Date.now()}`;
+        const payload = {
+          id: newSupId,
+          uid: user.uid,
+          userId: user.uid,
+          name: newSupplier.name.trim(),
+          companyName: newSupplier.companyName.trim(),
+          phone: newSupplier.phone.trim(),
+          email: "",
+          city: "",
+          address: "",
+          openingBalance: 0,
+          balance: 0,
+          currentBalance: 0,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        if (supTable) await supTable.put(payload);
+        notifyDexieMutated("suppliers", "add", payload, newSupId);
+        setSuppliers((prev) =>
+          [...prev, payload].sort((a, b) =>
+            (a.name || "").localeCompare(b.name || "")
+          )
+        );
+        setFormData((p) => ({
+          ...p,
+          expenseBy: payload.name,
+          expenseBySupplierId: newSupId,
+        }));
+      } else {
+        const payload = {
+          uid: user.uid,
+          userId: user.uid,
+          name: newSupplier.name.trim(),
+          companyName: newSupplier.companyName.trim(),
+          phone: newSupplier.phone.trim(),
+          email: "",
+          city: "",
+          address: "",
+          openingBalance: 0,
+          balance: 0,
+          currentBalance: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        const ref = await addDoc(collection(db, "suppliers"), payload);
+        const supTable = getDexieTable("suppliers");
+        if (supTable) {
+          const localSup = {
+            ...payload,
+            id: ref.id,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          await supTable.put(localSup).catch(() => {});
+          notifyDexieMutated("suppliers", "add", localSup, ref.id);
+        }
+        setFormData((p) => ({
+          ...p,
+          expenseBy: payload.name,
+          expenseBySupplierId: ref.id,
+        }));
+      }
+
       setShowSupplierModal(false);
       setShowNewSupplierBox(false);
       setNewSupplier({ name: "", companyName: "", phone: "" });
@@ -1318,7 +1785,9 @@ function ExpenseManager({ lang = "si" }) {
     }
   };
 
-  // ═══════ EXPENSE ITEMS ═══════
+  // ═══════════════════════════════════════════════════════════
+  // EXPENSE ITEMS
+  // ═══════════════════════════════════════════════════════════
   const addExpenseItemRow = () =>
     setFormData((p) => ({
       ...p,
@@ -1365,62 +1834,9 @@ function ExpenseManager({ lang = "si" }) {
     });
   };
 
-  // ═══════ CASH SYNC ═══════
-  const syncExpenseToCash = async (expData, expId, action = "add") => {
-    if (!cashTxCollection || !user) return;
-    const bankInfo = expData?.bankAccountId
-      ? bankAccounts.find((a) => a.id === expData.bankAccountId) || null
-      : null;
-    try {
-      if (action === "add") {
-        await addDoc(
-          collection(db, cashTxCollection),
-          buildCashTxFromExpense(expData, expId, user.email, bankInfo)
-        );
-      } else if (action === "update") {
-        const q = query(
-          collection(db, cashTxCollection),
-          where("expenseId", "==", expId),
-          where("source", "==", "expense")
-        );
-        const snap = await getDocs(q);
-        const txData = buildCashTxFromExpense(
-          expData,
-          expId,
-          user.email,
-          bankInfo
-        );
-        delete txData.createdAt;
-        txData.updatedAt = Timestamp.now();
-        if (!snap.empty)
-          await updateDoc(
-            doc(db, cashTxCollection, snap.docs[0].id),
-            txData
-          );
-        else
-          await addDoc(collection(db, cashTxCollection), {
-            ...txData,
-            createdAt: Timestamp.now(),
-          });
-      } else if (action === "delete") {
-        const q = query(
-          collection(db, cashTxCollection),
-          where("expenseId", "==", expId),
-          where("source", "==", "expense")
-        );
-        const snap = await getDocs(q);
-        await Promise.all(
-          snap.docs.map((d) =>
-            deleteDoc(doc(db, cashTxCollection, d.id))
-          )
-        );
-      }
-    } catch (err) {
-      console.warn(`Cash sync [${action}]:`, err.message);
-    }
-  };
-
-  // ═══════ FORM ═══════
+  // ═══════════════════════════════════════════════════════════
+  // FORM
+  // ═══════════════════════════════════════════════════════════
   const resetForm = () => {
     setFormData(createInitialFormData());
     setEditingId(null);
@@ -1430,8 +1846,7 @@ function ExpenseManager({ lang = "si" }) {
   const handleEdit = (exp) => {
     setFormData({
       category: exp.category || "",
-      amount:
-        exp.amount !== undefined ? String(exp.amount) : "",
+      amount: exp.amount !== undefined ? String(exp.amount) : "",
       description: exp.description || "",
       date: exp.date || getExpenseEventDate(exp),
       time: normalizeHHMM(exp.time) || getExpenseEventTime(exp),
@@ -1458,7 +1873,9 @@ function ExpenseManager({ lang = "si" }) {
     setShowForm(true);
   };
 
-  // ═══════ SAVE ═══════
+  // ═══════════════════════════════════════════════════════════
+  // SAVE
+  // ═══════════════════════════════════════════════════════════
   const handleSave = async () => {
     if (!formData.category) {
       showToast(`⚠️ ${t.categoryRequired}`);
@@ -1484,8 +1901,9 @@ function ExpenseManager({ lang = "si" }) {
         !formData.description && cleanItems.length
           ? summarizeExpenseItems(cleanItems, 5)
           : formData.description || "";
-      const data = {
+      const baseData = {
         uid: user.uid,
+        userId: user.uid,
         category: formData.category,
         amount: finalAmount,
         description: autoDesc,
@@ -1499,27 +1917,78 @@ function ExpenseManager({ lang = "si" }) {
         recurring: formData.recurring || "none",
         expenseBy: formData.expenseBy || "",
         expenseBySupplierId: formData.expenseBySupplierId || "",
-        bankAccountId: needsBankAccount
-          ? formData.bankAccountId || ""
-          : "",
+        bankAccountId: needsBankAccount ? formData.bankAccountId || "" : "",
         expenseItems: cleanItems,
         expenseItemsCount: cleanItems.length,
         amountSource: cleanItems.length ? "items" : "manual",
       };
-      if (editingId) {
-        await updateDoc(doc(db, "expenses", editingId), {
-          ...data,
-          updatedAt: serverTimestamp(),
-        });
-        await syncExpenseToCash(data, editingId, "update");
-        showToast(`✅ ${t.updated}`);
+
+      const oldExp = editingId ? expenses.find((e) => e.id === editingId) : null;
+
+      if (!isProUser) {
+        // FREE TIER
+        const expTable = getDexieTable("expenses");
+        if (editingId) {
+          const updatedDoc = {
+            ...oldExp,
+            ...baseData,
+            id: editingId,
+            updatedAt: new Date().toISOString(),
+          };
+          if (expTable) await expTable.put(updatedDoc);
+          notifyDexieMutated("expenses", "update", updatedDoc, editingId);
+          await syncExpenseToCashFree(updatedDoc, editingId, "update", oldExp);
+          setExpenses((p) =>
+            p.map((x) => (x.id === editingId ? updatedDoc : x))
+          );
+          showToast(`✅ ${t.updated}`);
+        } else {
+          const newId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const newDoc = {
+            ...baseData,
+            id: newId,
+            createdAt: new Date().toISOString(),
+          };
+          if (expTable) await expTable.put(newDoc);
+          notifyDexieMutated("expenses", "add", newDoc, newId);
+          await syncExpenseToCashFree(newDoc, newId, "add", null);
+          setExpenses((p) => [newDoc, ...p]);
+          showToast(`✅ ${t.saved}`);
+        }
       } else {
-        const ref = await addDoc(collection(db, "expenses"), {
-          ...data,
-          createdAt: serverTimestamp(),
-        });
-        await syncExpenseToCash(data, ref.id, "add");
-        showToast(`✅ ${t.saved}`);
+        // PRO TIER
+        if (editingId) {
+          await updateDoc(doc(db, "expenses", editingId), {
+            ...baseData,
+            updatedAt: serverTimestamp(),
+          });
+          const updatedDoc = {
+            ...oldExp,
+            ...baseData,
+            id: editingId,
+            updatedAt: new Date().toISOString(),
+          };
+          const expTable = getDexieTable("expenses");
+          if (expTable) await expTable.put(updatedDoc).catch(() => {});
+          notifyDexieMutated("expenses", "update", updatedDoc, editingId);
+          await syncExpenseToCashPro(baseData, editingId, "update", oldExp);
+          showToast(`✅ ${t.updated}`);
+        } else {
+          const ref = await addDoc(collection(db, "expenses"), {
+            ...baseData,
+            createdAt: serverTimestamp(),
+          });
+          const newDoc = {
+            ...baseData,
+            id: ref.id,
+            createdAt: new Date().toISOString(),
+          };
+          const expTable = getDexieTable("expenses");
+          if (expTable) await expTable.put(newDoc).catch(() => {});
+          notifyDexieMutated("expenses", "add", newDoc, ref.id);
+          await syncExpenseToCashPro(baseData, ref.id, "add", null);
+          showToast(`✅ ${t.saved}`);
+        }
       }
       resetForm();
     } catch (e) {
@@ -1530,11 +1999,13 @@ function ExpenseManager({ lang = "si" }) {
   };
 
   const handleDuplicate = async (exp) => {
+    if (!user) return;
     try {
       const dd = todayISO();
       const dt = nowHHMM();
-      const data = {
+      const baseData = {
         uid: user.uid,
+        userId: user.uid,
         category: exp.category,
         amount: toNum(exp.amount),
         description: exp.description || "",
@@ -1549,9 +2020,7 @@ function ExpenseManager({ lang = "si" }) {
         expenseBy: exp.expenseBy || "",
         expenseBySupplierId: exp.expenseBySupplierId || "",
         bankAccountId: exp.bankAccountId || "",
-        expenseItems: Array.isArray(exp.expenseItems)
-          ? exp.expenseItems
-          : [],
+        expenseItems: Array.isArray(exp.expenseItems) ? exp.expenseItems : [],
         expenseItemsCount: Array.isArray(exp.expenseItems)
           ? exp.expenseItems.length
           : 0,
@@ -1559,11 +2028,37 @@ function ExpenseManager({ lang = "si" }) {
           Array.isArray(exp.expenseItems) && exp.expenseItems.length
             ? "items"
             : "manual",
-        createdAt: serverTimestamp(),
       };
-      const ref = await addDoc(collection(db, "expenses"), data);
-      await syncExpenseToCash(data, ref.id, "add");
-      showToast(`✅ ${t.duplicated}`);
+
+      if (!isProUser) {
+        const expTable = getDexieTable("expenses");
+        const newId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const newDoc = {
+          ...baseData,
+          id: newId,
+          createdAt: new Date().toISOString(),
+        };
+        if (expTable) await expTable.put(newDoc);
+        notifyDexieMutated("expenses", "add", newDoc, newId);
+        await syncExpenseToCashFree(newDoc, newId, "add", null);
+        setExpenses((p) => [newDoc, ...p]);
+        showToast(`✅ ${t.duplicated}`);
+      } else {
+        const ref = await addDoc(collection(db, "expenses"), {
+          ...baseData,
+          createdAt: serverTimestamp(),
+        });
+        const newDoc = {
+          ...baseData,
+          id: ref.id,
+          createdAt: new Date().toISOString(),
+        };
+        const expTable = getDexieTable("expenses");
+        if (expTable) await expTable.put(newDoc).catch(() => {});
+        notifyDexieMutated("expenses", "add", newDoc, ref.id);
+        await syncExpenseToCashPro(baseData, ref.id, "add", null);
+        showToast(`✅ ${t.duplicated}`);
+      }
     } catch (e) {
       showToast(`❌ ${e.message}`);
     }
@@ -1572,8 +2067,20 @@ function ExpenseManager({ lang = "si" }) {
   const handleDelete = async (id) => {
     if (!window.confirm(t.deleteConfirm)) return;
     try {
-      await deleteDoc(doc(db, "expenses", id));
-      await syncExpenseToCash(null, id, "delete");
+      const oldExp = expenses.find((e) => e.id === id);
+      if (!isProUser) {
+        const expTable = getDexieTable("expenses");
+        if (expTable) await expTable.delete(id);
+        notifyDexieMutated("expenses", "delete", null, id);
+        await syncExpenseToCashFree(null, id, "delete", oldExp);
+        setExpenses((p) => p.filter((x) => x.id !== id));
+      } else {
+        await deleteDoc(doc(db, "expenses", id));
+        const expTable = getDexieTable("expenses");
+        if (expTable) await expTable.delete(id).catch(() => {});
+        notifyDexieMutated("expenses", "delete", null, id);
+        await syncExpenseToCashPro(null, id, "delete", oldExp);
+      }
       if (expandedId === id) setExpandedId(null);
       showToast(`✅ ${t.deleted}`);
     } catch (e) {
@@ -1581,7 +2088,9 @@ function ExpenseManager({ lang = "si" }) {
     }
   };
 
-  // ═══════ FILTERS ═══════
+  // ═══════════════════════════════════════════════════════════
+  // FILTERS
+  // ═══════════════════════════════════════════════════════════
   const filtered = useMemo(() => {
     let res = expenses.filter((exp) => {
       const ed = getExpenseEventDate(exp);
@@ -1628,7 +2137,6 @@ function ExpenseManager({ lang = "si" }) {
       }
       return true;
     });
-
     switch (sortBy) {
       case "oldest":
         res.sort(
@@ -1665,7 +2173,9 @@ function ExpenseManager({ lang = "si" }) {
     getBankAccountLabel,
   ]);
 
-  // ═══════ STATS ═══════
+  // ═══════════════════════════════════════════════════════════
+  // STATS
+  // ═══════════════════════════════════════════════════════════
   const stats = useMemo(() => {
     const total = filtered.reduce(
       (s, e) => s + toNum(e.amount),
@@ -1776,8 +2286,17 @@ function ExpenseManager({ lang = "si" }) {
 
   const exportCSV = () => {
     const hdr = [
-      "Date","Time","Category","Amount","Description",
-      "Payment","Bank","Reference","ExpenseBy","Items","Notes",
+      "Date",
+      "Time",
+      "Category",
+      "Amount",
+      "Description",
+      "Payment",
+      "Bank",
+      "Reference",
+      "ExpenseBy",
+      "Items",
+      "Notes",
     ];
     const rows = filtered.map((e) => [
       getExpenseEventDate(e),
@@ -1789,10 +2308,7 @@ function ExpenseManager({ lang = "si" }) {
       getBankAccountLabel(e.bankAccountId) || "",
       e.reference || "",
       e.expenseBy || "",
-      summarizeExpenseItems(e.expenseItems || [], 10).replace(
-        /,/g,
-        ";"
-      ),
+      summarizeExpenseItems(e.expenseItems || [], 10).replace(/,/g, ";"),
       (e.notes || "").replace(/,/g, ";"),
     ]);
     const csv = [hdr, ...rows]
@@ -1823,7 +2339,9 @@ function ExpenseManager({ lang = "si" }) {
     }, 500);
   };
 
-  // ═══════ RENDER ═══════
+  // ═══════════════════════════════════════════════════════════
+  // RENDER
+  // ═══════════════════════════════════════════════════════════
   if (loading)
     return (
       <div style={S.loadingWrap}>
@@ -1893,6 +2411,44 @@ function ExpenseManager({ lang = "si" }) {
         </div>
       </div>
 
+      {/* Mode Indicator Badge */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          padding: "8px 14px",
+          marginBottom: 12,
+          borderRadius: 10,
+          background: isProUser
+            ? "linear-gradient(135deg, #f0fdf4, #dcfce7)"
+            : "linear-gradient(135deg, #eff6ff, #dbeafe)",
+          border: isProUser ? "1px solid #86efac" : "1px solid #93c5fd",
+          fontSize: 12,
+          fontWeight: 700,
+          color: isProUser ? "#15803d" : "#1d4ed8",
+          flexWrap: "wrap",
+          gap: 8,
+        }}
+        className="noPrint"
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span>{isProUser ? "🟢" : "🔵"}</span>
+          <span>{isProUser ? t.proMode : t.freeMode}</span>
+        </div>
+        <span
+          style={{
+            fontSize: 11,
+            fontWeight: 500,
+            color: isProUser ? "#166534" : "#1e40af",
+          }}
+        >
+          {isProUser
+            ? "Cloud Synced (wcpriyankara@gmail.com / Pro)"
+            : "0% Firebase Quota (Local Dexie & Hard Disk Auto-Mirror)"}
+        </span>
+      </div>
+
       {/* Sync + Fix */}
       <div
         style={{
@@ -1931,7 +2487,6 @@ function ExpenseManager({ lang = "si" }) {
       </div>
 
       {/* Cash Link */}
-      {/* ── Next.js: router.push replaces navigate() ── */}
       <div
         style={{
           display: "flex",
@@ -2097,7 +2652,6 @@ function ExpenseManager({ lang = "si" }) {
             📅 {t.customRange}
           </button>
         </div>
-
         {dateFilter === "custom" && (
           <div
             style={{
@@ -2123,7 +2677,6 @@ function ExpenseManager({ lang = "si" }) {
             />
           </div>
         )}
-
         <div style={S.filterBar}>
           <div style={S.srchWrap}>
             <span style={S.srchIco}>🔍</span>
@@ -2185,7 +2738,6 @@ function ExpenseManager({ lang = "si" }) {
             🔄
           </button>
         </div>
-
         <div style={S.actRow}>
           <span style={S.resCnt}>
             📋 {filtered.length} {t.entries} • Rs.
@@ -2273,7 +2825,6 @@ function ExpenseManager({ lang = "si" }) {
               })}
             </div>
           )}
-
           {stats.payBreak.length > 0 && (
             <div style={S.card}>
               <h3 style={S.cardH}>
@@ -2338,7 +2889,6 @@ function ExpenseManager({ lang = "si" }) {
               </div>
             </div>
           )}
-
           {stats.bankBreak.length > 0 && (
             <div style={S.card}>
               <h3 style={S.cardH}>
@@ -2435,7 +2985,6 @@ function ExpenseManager({ lang = "si" }) {
                       ) ||
                       null
                     : null;
-
                 return (
                   <div
                     key={exp.id}
@@ -2603,7 +3152,6 @@ function ExpenseManager({ lang = "si" }) {
                         </div>
                       </div>
                     </div>
-
                     {isExpanded && (
                       <div style={S.expDetail}>
                         {exp.notes && (
@@ -2642,7 +3190,6 @@ function ExpenseManager({ lang = "si" }) {
                             </span>
                           </div>
                         )}
-
                         {itemCount > 0 && (
                           <div style={{ marginTop: 10 }}>
                             <div
@@ -2782,7 +3329,6 @@ function ExpenseManager({ lang = "si" }) {
                             </div>
                           </div>
                         )}
-
                         <div
                           style={{
                             display: "flex",
@@ -2829,7 +3375,6 @@ function ExpenseManager({ lang = "si" }) {
                         </div>
                       </div>
                     )}
-
                     {!isExpanded && (
                       <div
                         style={S.expQuickAct}
@@ -2871,7 +3416,6 @@ function ExpenseManager({ lang = "si" }) {
                   </div>
                 );
               })}
-
               {totalPages > 1 && (
                 <div
                   style={S.pgBar}
@@ -3101,7 +3645,7 @@ function ExpenseManager({ lang = "si" }) {
                 />
               </div>
 
-              {/* Payment */}
+              {/* Payment Method */}
               <div style={{ marginBottom: 14 }}>
                 <label style={S.formLabel}>
                   💳 {t.paymentMethod}
@@ -3153,7 +3697,7 @@ function ExpenseManager({ lang = "si" }) {
                 </div>
               </div>
 
-              {/* Bank */}
+              {/* Bank Account */}
               {needsBankAccount && (
                 <div
                   style={{
@@ -3423,7 +3967,7 @@ function ExpenseManager({ lang = "si" }) {
                 />
               </div>
 
-              {/* ═══ EXPENSE ITEMS ═══ */}
+              {/* Expense Items */}
               <div style={S.itemsSection}>
                 <div
                   style={{
@@ -3492,8 +4036,7 @@ function ExpenseManager({ lang = "si" }) {
                                 }
                                 onError={(e) => {
                                   e.target.onerror = null;
-                                  e.target.style.display =
-                                    "none";
+                                  e.target.style.display = "none";
                                 }}
                               />
                             </div>
@@ -3508,32 +4051,22 @@ function ExpenseManager({ lang = "si" }) {
                           >
                             <div style={{ flex: 1 }}>
                               <ItemSearchDropdown
-                                inventoryItems={
-                                  inventoryItems
-                                }
+                                inventoryItems={inventoryItems}
                                 value={row.itemId || ""}
-                                currentName={
-                                  row.itemName || ""
-                                }
+                                currentName={row.itemName || ""}
                                 onSelect={(item) =>
-                                  handleSelectInventoryItem(
-                                    idx,
-                                    item
-                                  )
+                                  handleSelectInventoryItem(idx, item)
                                 }
                                 onNameChange={(v) =>
-                                  updateExpenseItemRow(
-                                    idx,
-                                    { itemName: v }
-                                  )
+                                  updateExpenseItemRow(idx, {
+                                    itemName: v,
+                                  })
                                 }
                                 t={t}
                               />
                             </div>
                             <button
-                              onClick={() =>
-                                removeExpenseItemRow(idx)
-                              }
+                              onClick={() => removeExpenseItemRow(idx)}
                               style={S.removeLineBtn}
                             >
                               ✕
@@ -3551,10 +4084,9 @@ function ExpenseManager({ lang = "si" }) {
                                 step="0.01"
                                 value={row.qty || ""}
                                 onChange={(e) =>
-                                  updateExpenseItemRow(
-                                    idx,
-                                    { qty: e.target.value }
-                                  )
+                                  updateExpenseItemRow(idx, {
+                                    qty: e.target.value,
+                                  })
                                 }
                                 style={S.inpSm}
                               />
@@ -3569,13 +4101,9 @@ function ExpenseManager({ lang = "si" }) {
                                 step="0.01"
                                 value={row.unitPrice || ""}
                                 onChange={(e) =>
-                                  updateExpenseItemRow(
-                                    idx,
-                                    {
-                                      unitPrice:
-                                        e.target.value,
-                                    }
-                                  )
+                                  updateExpenseItemRow(idx, {
+                                    unitPrice: e.target.value,
+                                  })
                                 }
                                 style={S.inpSm}
                               />
@@ -4101,9 +4629,9 @@ function ExpenseManager({ lang = "si" }) {
 
 export default ExpenseManager;
 
-/* ═══════════════════════════════════════
+/* ═══════════════════════════════════════════════════════════════
    STYLES
-   ═══════════════════════════════════════ */
+   ═══════════════════════════════════════════════════════════════ */
 const S = {
   wrap: {
     maxWidth: 1200,
