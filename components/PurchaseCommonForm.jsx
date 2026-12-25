@@ -15,8 +15,39 @@ import {
   where,
 } from 'firebase/firestore';
 
-// ─── Safe DB Lookup Helpers ───
-const getItemFromDb = async (itemId) => {
+// ─── Constants & Super Admin ───
+const SUPER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
+
+// ─── Pro / Super Admin Checker ───
+const checkIsProUser = (authUser, userProfile = null) => {
+  if (!authUser) return false;
+  if (authUser.email && authUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) {
+    return true;
+  }
+  if (authUser.isPro === true || authUser.customClaims?.isPro === true) {
+    return true;
+  }
+  if (userProfile) {
+    if (userProfile.isPro === true || userProfile.tier === 'pro' || userProfile.plan === 'pro') {
+      return true;
+    }
+  }
+  return false;
+};
+
+// ─── Hard Disk Master JSON Mirror Event Trigger ───
+const notifyMasterJsonUpdate = (tableName, detail = {}) => {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('dexie-data-mutated', {
+        detail: { table: tableName, timestamp: Date.now(), ...detail },
+      })
+    );
+  }
+};
+
+// ─── Safe DB Lookup Helpers (Strict UID Aware) ───
+const getItemFromDb = async (itemId, userUid) => {
   if (!itemId) return null;
   try {
     await ensureDbOpen();
@@ -30,6 +61,10 @@ const getItemFromDb = async (itemId) => {
     if (!item) {
       item = await localDb.items.where('id').equals(String(itemId)).first();
     }
+    if (item && userUid && userUid !== 'pos_local_user') {
+      const match = item.uid === userUid || item.userId === userUid || !item.uid;
+      if (!match) return null;
+    }
     return item;
   } catch (e) {
     console.warn('getItemFromDb warning:', e);
@@ -37,7 +72,7 @@ const getItemFromDb = async (itemId) => {
   }
 };
 
-const getSupplierFromDb = async (supId) => {
+const getSupplierFromDb = async (supId, userUid) => {
   if (!supId) return null;
   try {
     await ensureDbOpen();
@@ -50,6 +85,10 @@ const getSupplierFromDb = async (supId) => {
     }
     if (!sup) {
       sup = await localDb.suppliers.where('id').equals(String(supId)).first();
+    }
+    if (sup && userUid && userUid !== 'pos_local_user') {
+      const match = sup.uid === userUid || sup.userId === userUid || !sup.uid;
+      if (!match) return null;
     }
     return sup;
   } catch (e) {
@@ -78,7 +117,6 @@ const localISODate = (d = new Date()) => {
   return `${year}-${month}-${day}`;
 };
 
-// Accurate timestamp extractor for sorting
 const getRecordTime = (inv) => {
   if (!inv) return 0;
   if (inv.createdAt) {
@@ -177,7 +215,7 @@ const PriceBox = ({ title, icon, bgColor, borderColor, textColor, accentBg, pric
   </div>
 );
 
-const SupplierSearchableSelect = ({ options, value, onChange, onSupplierCreated, placeholder, user }) => {
+const SupplierSearchableSelect = ({ options, value, onChange, onSupplierCreated, placeholder, user, isPro }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [isOpen, setIsOpen] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -212,12 +250,16 @@ const SupplierSearchableSelect = ({ options, value, onChange, onSupplierCreated,
         createdAt: nowIso,
         updatedAt: nowIso,
         createdBy: user?.email || currentUid,
-        synced: false,
+        synced: isPro ? false : true,
+        localOnly: !isPro,
       };
 
+      // 1. PC Local Storage
       await localDb.suppliers.put(newSup);
+      notifyMasterJsonUpdate('suppliers');
 
-      if (navigator.onLine) {
+      // 2. Pro / Super Admin Cloud Sync (0% quota drain for Free users)
+      if (isPro && typeof window !== 'undefined' && navigator.onLine) {
         try {
           await setDoc(doc(db, 'suppliers', supId), {
             ...newSup,
@@ -258,7 +300,6 @@ const SupplierSearchableSelect = ({ options, value, onChange, onSupplierCreated,
           ➕ නව
         </button>
       </div>
-
       {isOpen && (
         <div style={{ position: 'absolute', zIndex: 50, background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: 8, width: '100%', maxHeight: 200, overflowY: 'auto', boxShadow: '0 10px 15px -3px rgba(0,0,0,0.1)' }}>
           {filtered.map((s) => (
@@ -277,7 +318,6 @@ const SupplierSearchableSelect = ({ options, value, onChange, onSupplierCreated,
           {!filtered.length && <div style={{ padding: 12, color: '#94a3b8', textAlign: 'center' }}>සැපයුම්කරුවන් නොමැත</div>}
         </div>
       )}
-
       {showAddModal && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 100, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
           <div style={{ ...S.card, width: 360 }}>
@@ -304,7 +344,6 @@ const SearchableSelect = ({ options, value, onChange, placeholder }) => {
   const [open, setOpen] = useState(false);
   const selected = options.find((o) => o.id === value || o.docId === value);
   const filtered = options.filter((o) => (o.name || o.itemName || '').toLowerCase().includes(term.toLowerCase()) || (o.barcode || '').includes(term) || (o.itemCode || '').includes(term));
-
   return (
     <div style={{ position: 'relative' }}>
       <input
@@ -355,7 +394,6 @@ const ReceiptUploader = ({ receipts, setReceipts, disabled }) => {
       reader.readAsDataURL(file);
     });
   };
-
   return (
     <div>
       <input type="file" accept="image/*" multiple onChange={handleFileChange} disabled={disabled} style={{ marginBottom: 10 }} />
@@ -420,15 +458,12 @@ const ScannerModal = ({ isOpen, onClose, onScan }) => {
   );
 };
 
-// ─── INVOICE DETAILS MODAL (VIEW ALL DETAILS + PRINT) ───
 const InvoiceDetailsModal = ({ isOpen, onClose, invoice }) => {
   if (!isOpen || !invoice) return null;
-
   const bal = toNum(invoice.balanceAmount ?? invoice.currentBalance ?? 0);
   const paid = toNum(invoice.paidAmount ?? 0);
   const total = toNum(invoice.totalAmount ?? 0);
   const status = getInvStatus(invoice);
-
   const statusLabel =
     status === 'paid'
       ? { text: 'සම්පූර්ණයෙන්ම ගෙවා ඇත (PAID)', bg: '#dcfce7', color: '#15803d' }
@@ -439,8 +474,6 @@ const InvoiceDetailsModal = ({ isOpen, onClose, invoice }) => {
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.65)', zIndex: 150, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 15 }}>
       <div style={{ background: '#ffffff', borderRadius: 16, width: '100%', maxWidth: 880, maxHeight: '92vh', display: 'flex', flexDirection: 'column', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)', overflow: 'hidden' }}>
-        
-        {/* Modal Header */}
         <div style={{ padding: '18px 24px', background: '#0f172a', color: '#ffffff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
             <h3 style={{ margin: 0, fontSize: 18, display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -453,10 +486,7 @@ const InvoiceDetailsModal = ({ isOpen, onClose, invoice }) => {
           </div>
           <button onClick={onClose} style={{ background: '#334155', border: 'none', color: '#ffffff', borderRadius: '50%', width: 34, height: 34, cursor: 'pointer', fontSize: 18 }}>✕</button>
         </div>
-
-        {/* Modal Body (Scrollable) */}
         <div style={{ padding: 24, overflowY: 'auto', flex: 1 }}>
-          {/* Key Meta Grid */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 14, background: '#f8fafc', padding: 16, borderRadius: 12, border: '1px solid #e2e8f0', marginBottom: 20 }}>
             <div>
               <div style={{ fontSize: 11, fontWeight: 700, color: '#64748b' }}>සැපයුම්කරු (SUPPLIER)</div>
@@ -483,8 +513,6 @@ const InvoiceDetailsModal = ({ isOpen, onClose, invoice }) => {
               </div>
             )}
           </div>
-
-          {/* Items Table */}
           <div style={{ marginBottom: 20 }}>
             <h4 style={{ margin: '0 0 10px', fontSize: 15, color: '#1e293b' }}>📦 මිලදී ගත් භාණ්ඩ ලැයිස්තුව ({invoice.items?.length || 0})</h4>
             <div style={{ border: '1px solid #e2e8f0', borderRadius: 10, overflow: 'hidden' }}>
@@ -535,8 +563,6 @@ const InvoiceDetailsModal = ({ isOpen, onClose, invoice }) => {
               </table>
             </div>
           </div>
-
-          {/* Receipts section if present */}
           {invoice.receiptImages && invoice.receiptImages.length > 0 && (
             <div style={{ marginBottom: 20 }}>
               <h4 style={{ margin: '0 0 10px', fontSize: 14, color: '#1e293b' }}>🧾 රිසිට්පත් / ලේඛන</h4>
@@ -549,8 +575,6 @@ const InvoiceDetailsModal = ({ isOpen, onClose, invoice }) => {
               </div>
             </div>
           )}
-
-          {/* Financial Totals Summary */}
           <div style={{ background: '#f8fafc', padding: 18, borderRadius: 12, border: '2px solid #e2e8f0' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
               <span style={{ fontSize: 14, color: '#64748b', fontWeight: 600 }}>මුළු බිල්පත් එකතුව (Total Amount):</span>
@@ -566,31 +590,20 @@ const InvoiceDetailsModal = ({ isOpen, onClose, invoice }) => {
             </div>
           </div>
         </div>
-
-        {/* Modal Footer */}
         <div style={{ padding: '14px 24px', background: '#f8fafc', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            style={{ ...S.btn, background: '#475569' }}
-          >
+          <button type="button" onClick={() => window.print()} style={{ ...S.btn, background: '#475569' }}>
             🖨️ Print
           </button>
-          <button
-            type="button"
-            onClick={onClose}
-            style={{ ...S.btn, background: '#2563eb' }}
-          >
+          <button type="button" onClick={onClose} style={{ ...S.btn, background: '#2563eb' }}>
             හරි (Close)
           </button>
         </div>
-
       </div>
     </div>
   );
 };
 
-const PaymentModal = ({ isOpen, onClose, invoice, onPaymentSaved, collectionName, bankAccounts, bankLoading, user }) => {
+const PaymentModal = ({ isOpen, onClose, invoice, onPaymentSaved, collectionName, bankAccounts, bankLoading, user, isPro }) => {
   const [payAmount, setPayAmount] = useState('');
   const [method, setMethod] = useState('cash');
   const [bankId, setBankId] = useState('');
@@ -609,33 +622,33 @@ const PaymentModal = ({ isOpen, onClose, invoice, onPaymentSaved, collectionName
       alert('කරුණාකර බැංකු ගිණුමක් තෝරන්න!');
       return;
     }
-
     setSaving(true);
     try {
       await ensureDbOpen();
       const nowIso = new Date().toISOString();
+      const currentUid = user?.uid || 'pos_local_user';
       const newPaid = toNum(invoice.paidAmount || 0) + amt;
       const newBal = Math.max(0, Math.round((currentBal - amt) * 100) / 100);
 
-      // Local Dexie Update
+      // ─── Local Dexie Updates (0% Quota) ───
       if (localDb[collectionName]) {
         await localDb[collectionName].update(invoice.id, {
           paidAmount: newPaid,
           balanceAmount: newBal,
           currentBalance: newBal,
-          synced: false,
+          synced: isPro ? false : true,
           updatedAt: nowIso,
         });
       }
 
       if (invoice.supplierId) {
-        const sup = await getSupplierFromDb(invoice.supplierId);
+        const sup = await getSupplierFromDb(invoice.supplierId, currentUid);
         if (sup) {
           const supBal = Math.max(0, Math.round((toNum(sup.currentBalance ?? sup.balance ?? 0) - amt) * 100) / 100);
           await localDb.suppliers.update(sup.id, {
             currentBalance: supBal,
             balance: supBal,
-            synced: false,
+            synced: isPro ? false : true,
             updatedAt: nowIso,
           });
         }
@@ -648,20 +661,21 @@ const PaymentModal = ({ isOpen, onClose, invoice, onPaymentSaved, collectionName
           await localDb.bankAccounts.update(bank.id, {
             balance: bankBal,
             currentBalance: bankBal,
-            synced: false,
+            synced: isPro ? false : true,
             updatedAt: nowIso,
           });
         }
       }
 
-      // Record transaction locally if table exists
+      // Record transaction locally
       try {
         if (localDb.supplierTransactions) {
           const txId = `stx_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
           await localDb.supplierTransactions.put({
             id: txId,
             docId: txId,
-            uid: invoice.uid || user?.uid || 'pos_local_user',
+            uid: invoice.uid || currentUid,
+            userId: invoice.userId || currentUid,
             supplierId: invoice.supplierId,
             supplierName: invoice.supplierName,
             invoiceId: invoice.id,
@@ -672,44 +686,47 @@ const PaymentModal = ({ isOpen, onClose, invoice, onPaymentSaved, collectionName
             bankAccountId: bankId || '',
             date: localISODate(),
             createdAt: nowIso,
-            synced: false,
+            synced: isPro ? false : true,
           });
         }
       } catch (txErr) {
         console.warn('supplierTransactions save warning:', txErr);
       }
 
-      // Firestore Cloud Update
-      if (navigator.onLine) {
-        const batch = writeBatch(db);
-        const invRef = doc(db, collectionName, String(invoice.id));
-        batch.update(invRef, {
-          paidAmount: increment(amt),
-          balanceAmount: increment(-amt),
-          currentBalance: increment(-amt),
-          syncedAt: serverTimestamp(),
-        });
+      notifyMasterJsonUpdate(collectionName);
+      notifyMasterJsonUpdate('suppliers');
 
-        if (invoice.supplierId) {
-          batch.update(doc(db, 'suppliers', String(invoice.supplierId)), {
-            currentBalance: increment(-amt),
-            balance: increment(-amt),
-            syncedAt: serverTimestamp(),
-          });
-        }
-
-        if (method === 'bank' && bankId) {
-          batch.update(doc(db, 'bankAccounts', String(bankId)), {
-            balance: increment(-amt),
+      // ─── Pro & Super Admin Cloud Sync ───
+      if (isPro && typeof window !== 'undefined' && navigator.onLine) {
+        try {
+          const batch = writeBatch(db);
+          const invRef = doc(db, collectionName, String(invoice.id));
+          batch.update(invRef, {
+            paidAmount: increment(amt),
+            balanceAmount: increment(-amt),
             currentBalance: increment(-amt),
             syncedAt: serverTimestamp(),
           });
-        }
-
-        await batch.commit();
-
-        if (localDb[collectionName]) {
-          await localDb[collectionName].update(invoice.id, { synced: true });
+          if (invoice.supplierId) {
+            batch.update(doc(db, 'suppliers', String(invoice.supplierId)), {
+              currentBalance: increment(-amt),
+              balance: increment(-amt),
+              syncedAt: serverTimestamp(),
+            });
+          }
+          if (method === 'bank' && bankId) {
+            batch.update(doc(db, 'bankAccounts', String(bankId)), {
+              balance: increment(-amt),
+              currentBalance: increment(-amt),
+              syncedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+          if (localDb[collectionName]) {
+            await localDb[collectionName].update(invoice.id, { synced: true });
+          }
+        } catch (cloudErr) {
+          console.warn('Firestore payment sync error:', cloudErr);
         }
       }
 
@@ -753,7 +770,7 @@ const PaymentModal = ({ isOpen, onClose, invoice, onPaymentSaved, collectionName
   );
 };
 
-const InvoiceCard = ({ inv, collectionName, S, onPayClick, onViewDetails, onUpdate, onDeleteInvoice }) => {
+const InvoiceCard = ({ inv, collectionName, S, onPayClick, onViewDetails, onUpdate, onDeleteInvoice, isPro }) => {
   const isPaid = getInvStatus(inv) === 'paid';
   const bal = toNum(inv.balanceAmount ?? inv.currentBalance ?? 0);
 
@@ -764,10 +781,17 @@ const InvoiceCard = ({ inv, collectionName, S, onPayClick, onViewDetails, onUpda
       if (localDb[collectionName]) {
         await localDb[collectionName].delete(inv.id);
       }
-      if (navigator.onLine) {
-        const batch = writeBatch(db);
-        batch.delete(doc(db, collectionName, String(inv.id)));
-        await batch.commit();
+      notifyMasterJsonUpdate(collectionName);
+
+      // Pro & Super Admin Cloud Sync
+      if (isPro && typeof window !== 'undefined' && navigator.onLine) {
+        try {
+          const batch = writeBatch(db);
+          batch.delete(doc(db, collectionName, String(inv.id)));
+          await batch.commit();
+        } catch (e) {
+          console.warn('Firestore delete warning:', e);
+        }
       }
       if (onDeleteInvoice) onDeleteInvoice(inv.supplierId, bal);
       onUpdate();
@@ -790,7 +814,6 @@ const InvoiceCard = ({ inv, collectionName, S, onPayClick, onViewDetails, onUpda
         </div>
       </div>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        {/* OPEN / VIEW DETAILS BUTTON */}
         <button
           type="button"
           onClick={() => onViewDetails(inv)}
@@ -799,7 +822,6 @@ const InvoiceCard = ({ inv, collectionName, S, onPayClick, onViewDetails, onUpda
         >
           👁️ විස්තර (Open)
         </button>
-
         {!isPaid && (
           <button onClick={() => onPayClick(inv)} style={{ ...S.btn, background: '#2563eb', padding: '8px 14px', fontSize: 12 }}>
             💳 ගෙවීම් කරන්න
@@ -835,8 +857,10 @@ const SupplierOutstandingCard = ({ group, onPayInvoice }) => (
 // ─── MAIN COMPONENT: PurchaseCommonForm ───
 // ════════════════════════════════════════════════════════════════════════
 export default function PurchaseCommonForm({ title, type, storageKey }) {
-  // ─── Auth State Listener (Safe Native Firebase Auth) ───
+  // ─── Auth State Listener & Pro Tier Status ───
   const [user, setUser] = useState(null);
+  const [userProfile, setUserProfile] = useState(null);
+  const [isPro, setIsPro] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
 
   useEffect(() => {
@@ -844,26 +868,42 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
     try {
       const activeAuth = auth || getAuth();
       if (activeAuth) {
-        unsubscribe = onAuthStateChanged(activeAuth, (u) => {
+        unsubscribe = onAuthStateChanged(activeAuth, async (u) => {
           if (u) {
             setUser(u);
+            let profile = null;
+            try {
+              await ensureDbOpen();
+              if (localDb.users) {
+                profile = await localDb.users.get(u.uid);
+              }
+            } catch (pErr) {
+              console.warn('User profile fetch error:', pErr);
+            }
+            setUserProfile(profile);
+            const proStatus = checkIsProUser(u, profile);
+            setIsPro(proStatus);
           } else {
-            setUser({ uid: 'pos_local_user', email: 'admin@pos.local' });
+            const defaultLocal = { uid: 'pos_local_user', email: 'admin@pos.local' };
+            setUser(defaultLocal);
+            setIsPro(false);
           }
           setAuthLoading(false);
         });
       } else {
         setUser({ uid: 'pos_local_user', email: 'admin@pos.local' });
+        setIsPro(false);
         setAuthLoading(false);
       }
     } catch (err) {
       setUser({ uid: 'pos_local_user', email: 'admin@pos.local' });
+      setIsPro(false);
       setAuthLoading(false);
     }
     return () => unsubscribe();
   }, []);
 
-  // ─── States ───
+  // ─── Component States ───
   const [activeTab, setActiveTab] = useState('new');
   const [tabWarning, setTabWarning] = useState(false);
   const [pendingTab, setPendingTab] = useState(null);
@@ -872,7 +912,6 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
   const [history, setHistory] = useState([]);
   const [bankAccounts, setBankAccounts] = useState([]);
   const [bankLoading, setBankLoading] = useState(false);
-
   const [formData, setFormData] = useState({
     supplierId: '',
     supplierName: '',
@@ -880,7 +919,6 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
     date: localISODate(),
     notes: '',
   });
-
   const [lineItem, setLineItem] = useState({
     itemId: '',
     name: '',
@@ -902,7 +940,6 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
     looseDiscount: 0,
     looseYourPrice: '',
   });
-
   const [cart, setCart] = useState([]);
   const [receiptImages, setReceiptImages] = useState([]);
   const [paymentData, setPaymentData] = useState({
@@ -910,47 +947,44 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
     paymentMethod: 'cash',
     bankAccountId: '',
   });
-
   const [showScanner, setShowScanner] = useState(false);
   const [paymentModal, setPaymentModal] = useState(false);
   const [selectedInvoice, setSelectedInvoice] = useState(null);
-
-  // New Details Modal State
   const [viewModalOpen, setViewModalOpen] = useState(false);
   const [viewingInvoice, setViewingInvoice] = useState(null);
-
   const [isSaving, setIsSaving] = useState(false);
   const [saveStep, setSaveStep] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [sortBy, setSortBy] = useState('date-desc');
   const [historyFilter, setHistoryFilter] = useState('all');
 
-  // ─── Sync Data from Local DB (Strict UID Scoping & Foreign User Purge) ───
+  // ─── Sync Local UI States (Strict Multi-Tenant Isolation & Free vs Pro Gate) ───
   const syncLocalUiStates = useCallback(async () => {
     try {
       await ensureDbOpen();
       const currentUid = user?.uid || 'pos_local_user';
       const currentUserEmail = user?.email || '';
 
-      // 1. Purge foreign users' records from local Dexie
+      // 1. Foreign User Purge: Keep only current user's records in Local Storage
       if (currentUid && currentUid !== 'pos_local_user') {
         try {
           if (localDb[storageKey]) {
-            await localDb[storageKey].filter((r) => r.uid && r.uid !== currentUid).delete();
+            await localDb[storageKey]
+              .filter((r) => r.uid && r.uid !== currentUid && r.userId !== currentUid)
+              .delete();
           }
           if (localDb.purchases && storageKey !== 'purchases') {
-            await localDb.purchases.filter((r) => r.uid && r.uid !== currentUid).delete();
-          }
-          if (localDb.purchaseInvoices && storageKey !== 'purchaseInvoices') {
-            await localDb.purchaseInvoices.filter((r) => r.uid && r.uid !== currentUid).delete();
+            await localDb.purchases
+              .filter((r) => r.uid && r.uid !== currentUid && r.userId !== currentUid)
+              .delete();
           }
         } catch (purgeErr) {
-          console.warn('Purge foreign records warning:', purgeErr);
+          console.warn('Foreign user purge warning:', purgeErr);
         }
       }
 
-      // 2. Fetch User's Invoices from Firestore if Online
-      if (typeof window !== 'undefined' && navigator.onLine && currentUid && currentUid !== 'pos_local_user') {
+      // 2. Fetch Remote Invoices ONLY for Pro & Super Admin (0% Quota Drain for Free Users)
+      if (isPro && typeof window !== 'undefined' && navigator.onLine && currentUid !== 'pos_local_user') {
         try {
           const q = query(collection(db, storageKey), where('uid', '==', currentUid));
           const snap = await getDocs(q);
@@ -968,28 +1002,31 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
         }
       }
 
-      // 3. Load Suppliers (Filtered by UID)
+      // 3. Load Suppliers (Strict User UID Isolation)
       if (localDb.suppliers) {
         const allSups = await localDb.suppliers.toArray();
         const userSups = allSups.filter((s) => {
-          if (!s.uid || s.uid === 'pos_local_user') return true;
-          return s.uid === currentUid;
+          if (currentUid === 'pos_local_user') return true;
+          return s.uid === currentUid || s.userId === currentUid || (!s.uid && !s.userId);
         });
         setSuppliers(userSups);
       }
 
-      // 4. Load Items
+      // 4. Load Items (Strict User UID Isolation)
       if (localDb.items) {
-        const itms = await localDb.items.toArray();
-        setItems(itms);
+        const allItms = await localDb.items.toArray();
+        const userItms = allItms.filter((it) => {
+          if (currentUid === 'pos_local_user') return true;
+          return it.uid === currentUid || it.userId === currentUid || (!it.uid && !it.userId);
+        });
+        setItems(userItms);
       }
 
       // 5. Load History (Strict User UID Isolation)
       if (localDb[storageKey]) {
         const allHist = await localDb[storageKey].toArray();
         const userHist = allHist.filter((item) => {
-          if (item.uid === currentUid) return true;
-          if (item.userId === currentUid) return true;
+          if (item.uid === currentUid || item.userId === currentUid) return true;
           if (currentUid === 'pos_local_user' && (!item.uid || item.uid === 'pos_local_user')) return true;
           if (!item.uid && currentUserEmail && item.createdBy === currentUserEmail) return true;
           return false;
@@ -997,13 +1034,13 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
         setHistory(userHist);
       }
 
-      // 6. Load Bank Accounts
+      // 6. Load Bank Accounts (Strict User UID Isolation)
       setBankLoading(true);
       if (localDb.bankAccounts) {
         const allBanks = await localDb.bankAccounts.toArray();
         const userBanks = allBanks.filter((b) => {
-          if (!b.uid || b.uid === 'pos_local_user') return true;
-          return b.uid === currentUid;
+          if (currentUid === 'pos_local_user') return true;
+          return b.uid === currentUid || b.userId === currentUid || (!b.uid && !b.userId);
         });
         setBankAccounts(userBanks);
       }
@@ -1012,7 +1049,7 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
       console.error('Local UI sync error:', e);
       setBankLoading(false);
     }
-  }, [storageKey, user]);
+  }, [storageKey, user, isPro]);
 
   useEffect(() => {
     syncLocalUiStates();
@@ -1158,19 +1195,17 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
     );
   };
 
-  // ─── Calculations ───
+  // ─── Financial Calculations ───
   const cartTotal = useMemo(() => cart.reduce((acc, c) => acc + toNum(c.totalCost), 0), [cart]);
   const currentPayNow = toNum(paymentData.payNow);
   const currentBalance = Math.max(0, Math.round((cartTotal - currentPayNow) * 100) / 100);
   const needsBank = paymentData.paymentMethod === 'bank';
   const bankMissing = needsBank && !paymentData.bankAccountId;
 
-  // History Totals (Strict User Scoped)
   const totalPurchases = useMemo(() => history.reduce((acc, h) => acc + toNum(h.totalAmount), 0), [history]);
   const totalPaid = useMemo(() => history.reduce((acc, h) => acc + toNum(h.paidAmount), 0), [history]);
   const totalBillsOutstanding = useMemo(() => history.reduce((acc, h) => acc + toNum(h.balanceAmount ?? h.currentBalance), 0), [history]);
 
-  // Grouped Outstanding Suppliers
   const groupedOutstanding = useMemo(() => {
     const groups = {};
     history.forEach((inv) => {
@@ -1197,7 +1232,6 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
     return suppliers.reduce((acc, s) => acc + toNum(s.currentBalance || s.balance), 0);
   }, [groupedOutstanding, suppliers]);
 
-  // ─── Filtered & Accurately Sorted History ───
   const filteredHistory = useMemo(() => {
     return history
       .filter((inv) => {
@@ -1210,13 +1244,8 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
         return matchesSearch && matchesFilter;
       })
       .sort((a, b) => {
-        if (sortBy === 'date-desc') {
-          // Precise Millisecond Sorting: Exact newest invoice on top
-          return getRecordTime(b) - getRecordTime(a);
-        }
-        if (sortBy === 'date-asc') {
-          return getRecordTime(a) - getRecordTime(b);
-        }
+        if (sortBy === 'date-desc') return getRecordTime(b) - getRecordTime(a);
+        if (sortBy === 'date-asc') return getRecordTime(a) - getRecordTime(b);
         if (sortBy === 'amount-desc') return toNum(b.totalAmount) - toNum(a.totalAmount);
         if (sortBy === 'balance-desc') return toNum(b.balanceAmount ?? b.currentBalance) - toNum(a.balanceAmount ?? a.currentBalance);
         return 0;
@@ -1224,7 +1253,7 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
   }, [history, searchTerm, historyFilter, sortBy]);
 
   // ════════════════════════════════════════════════════════════════════════
-  // ─── SAVE INVOICE (PC Hard Disk IndexedDB + Firebase Firestore) ───
+  // ─── SAVE INVOICE (Free: PC Dexie & Disk JSON / Pro: Cloud Firestore) ───
   // ════════════════════════════════════════════════════════════════════════
   const handleSave = async () => {
     if (isSaving) return;
@@ -1243,19 +1272,20 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
 
     setIsSaving(true);
     setSaveStep('දත්ත සූදානම් කරමින්...');
+
     const emergencyTimer = setTimeout(() => {
       setIsSaving(false);
       setSaveStep('');
-    }, 10000);
+    }, 12000);
 
     try {
       await ensureDbOpen();
       const currentUid = user?.uid || 'pos_local_user';
       const currentUserEmail = user?.email || 'admin@pos.local';
-
       const invId = `${type}_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
       const nowIso = new Date().toISOString();
       const isOnline = typeof window !== 'undefined' && navigator.onLine;
+
       const netPayNow = toNum(paymentData.payNow);
       const calculatedBalance = Math.max(0, Math.round((cartTotal - netPayNow) * 100) / 100);
       const isPurchaseType = type === 'purchase' || type === 'purchases';
@@ -1306,23 +1336,24 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
         createdAt: nowIso,
         updatedAt: nowIso,
         createdBy: currentUserEmail,
-        synced: false,
+        synced: isPro ? false : true,
+        localOnly: !isPro,
       };
 
       const cleanInvoicePayload = JSON.parse(JSON.stringify(invoiceDoc));
 
-      // ─── 1. PC HARD DISK (IndexedDB) SAVE ───
+      // ─── 1. PC HARD DISK (IndexedDB) SAVE (0% Quota Drain) ───
       setSaveStep('PC Hard Disk (IndexedDB) හි සුරකිමින්...');
       if (localDb[storageKey]) {
         await localDb[storageKey].put(cleanInvoicePayload);
       }
 
-      // ─── STOCK UPDATE IN LOCAL DB ───
+      // ─── Stock Update in Local DB ───
       if (isPurchaseType || isReturnType) {
         for (const cartItem of cleanedItems) {
           const itemId = cartItem.itemId || cartItem.id;
           if (!itemId) continue;
-          const localItem = await getItemFromDb(itemId);
+          const localItem = await getItemFromDb(itemId, currentUid);
           const changeQty = toNum(cartItem.qty);
           if (localItem) {
             const currentStock = toNum(localItem.stock ?? localItem.currentStock ?? 0);
@@ -1337,10 +1368,9 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
               stock: newStock,
               currentStock: newStock,
               stocks: updatedStocks,
-              synced: false,
+              synced: isPro ? false : true,
               updatedAt: nowIso,
             };
-
             if (isPurchaseType) {
               if (cartItem.buyingPrice) itemUpdate.buyingPrice = cartItem.buyingPrice;
               if (cartItem.buyingNetPrice) itemUpdate.buyingNetPrice = cartItem.buyingNetPrice;
@@ -1353,7 +1383,6 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
             }
             await localDb.items.update(localItem.id, itemUpdate);
           } else {
-            // New Item creation in local DB if missing
             const newLocalItem = {
               id: String(itemId),
               docId: String(itemId),
@@ -1373,7 +1402,7 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
               wholesaleYourPrice: cartItem.wholesaleYourPrice || 0,
               loosePrice: cartItem.loosePrice || 0,
               looseYourPrice: cartItem.looseYourPrice || 0,
-              synced: false,
+              synced: isPro ? false : true,
               updatedAt: nowIso,
             };
             await localDb.items.put(newLocalItem);
@@ -1381,9 +1410,9 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
         }
       }
 
-      // ─── SUPPLIER DEBT UPDATE IN LOCAL DB ───
+      // ─── Supplier Balance Update in Local DB ───
       if (formData.supplierId) {
-        const localSup = await getSupplierFromDb(formData.supplierId);
+        const localSup = await getSupplierFromDb(formData.supplierId, currentUid);
         const diffBal = isReturnType ? -calculatedBalance : calculatedBalance;
         if (localSup) {
           const supBal = toNum(localSup.currentBalance ?? localSup.balance ?? 0);
@@ -1391,7 +1420,7 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
           await localDb.suppliers.update(localSup.id, {
             currentBalance: newSupBal,
             balance: newSupBal,
-            synced: false,
+            synced: isPro ? false : true,
             updatedAt: nowIso,
           });
         } else if (formData.supplierName) {
@@ -1404,14 +1433,14 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
             name: formData.supplierName,
             currentBalance: initialBal,
             balance: initialBal,
-            synced: false,
+            synced: isPro ? false : true,
             createdAt: nowIso,
             updatedAt: nowIso,
           });
         }
       }
 
-      // ─── BANK ACCOUNT UPDATE IN LOCAL DB ───
+      // ─── Bank Account Update in Local DB ───
       if (needsBank && paymentData.bankAccountId && netPayNow > 0) {
         const localBank = await localDb.bankAccounts.get(paymentData.bankAccountId);
         if (localBank) {
@@ -1420,16 +1449,21 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
           await localDb.bankAccounts.update(localBank.id, {
             balance: newBankBal,
             currentBalance: newBankBal,
-            synced: false,
+            synced: isPro ? false : true,
             updatedAt: nowIso,
           });
         }
       }
 
-      // ─── 2. FIREBASE FIRESTORE CLOUD SAVE ───
-      if (isOnline) {
+      // Notify Master JSON mirror handler
+      notifyMasterJsonUpdate(storageKey);
+      notifyMasterJsonUpdate('items');
+      notifyMasterJsonUpdate('suppliers');
+
+      // ─── 2. FIREBASE FIRESTORE CLOUD SAVE (Pro & Super Admin ONLY) ───
+      if (isPro && isOnline) {
         try {
-          setSaveStep('Firebase Cloud Firestore වෙත සුරකිමින්...');
+          setSaveStep('Firebase Cloud Firestore වෙත සුරකිමින් (Pro)...');
           const batch = writeBatch(db);
           const firestoreInvoiceRef = doc(db, storageKey, invId);
           batch.set(firestoreInvoiceRef, {
@@ -1448,6 +1482,8 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
               const itemRef = doc(db, 'items', itemId);
               const changeQty = isReturnType ? -toNum(cartItem.qty) : toNum(cartItem.qty);
               const firestoreFields = {
+                uid: currentUid,
+                userId: currentUid,
                 stock: increment(changeQty),
                 currentStock: increment(changeQty),
                 stocks: {
@@ -1455,7 +1491,6 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
                 },
                 syncedAt: serverTimestamp(),
               };
-
               if (isPurchaseType) {
                 if (cartItem.buyingPrice) firestoreFields.buyingPrice = cartItem.buyingPrice;
                 if (cartItem.buyingNetPrice) firestoreFields.buyingNetPrice = cartItem.buyingNetPrice;
@@ -1478,6 +1513,7 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
               supRef,
               {
                 uid: currentUid,
+                userId: currentUid,
                 currentBalance: increment(diffBal),
                 balance: increment(diffBal),
                 syncedAt: serverTimestamp(),
@@ -1501,12 +1537,11 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
           }
 
           await batch.commit();
-
           if (localDb[storageKey]) {
             await localDb[storageKey].update(invId, { synced: true });
           }
         } catch (fsErr) {
-          console.warn('⚠️ Firestore save warning:', fsErr);
+          console.warn('⚠️ Firestore save warning (Pro user):', fsErr);
         }
       }
 
@@ -1528,7 +1563,11 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
       });
 
       await syncLocalUiStates();
-      alert('✅ ගැනුම් ඉන්වොයිසිය PC Hard Disk එකෙහි සහ Firebase හී සාර්ථකව සුරැකිණි!');
+      alert(
+        isPro
+          ? '✅ ගැනුම් ඉන්වොයිසිය PC Hard Disk එකෙහි සහ Firebase Cloud හී සාර්ථකව සුරැකිණි!'
+          : '✅ ගැනුම් ඉන්වොයිසිය PC Local Storage & Master JSON හී සාර්ථකව සුරැකිණි (0% Quota Used)!'
+      );
     } catch (err) {
       console.error('❌ Save error:', err);
       alert('⚠️ සුරැකීමේදී දෝෂයක් සිදු විය: ' + err.message);
@@ -1542,13 +1581,38 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
   if (authLoading) {
     return (
       <div style={{ padding: 40, textAlign: 'center', color: '#64748b' }}>
-        ⏳ පරිශීලක තොරතුරු පරීක්ෂා කරමින්...
+        ⏳ පරිශීලක තොරතුරු සහ පැකේජය පරීක්ෂා කරමින්...
       </div>
     );
   }
 
   return (
     <div style={S.box}>
+      {/* Plan Status Banner */}
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          padding: '8px 16px',
+          borderRadius: 8,
+          marginBottom: 14,
+          background: isPro ? '#f0fdf4' : '#f8fafc',
+          border: isPro ? '1px solid #86efac' : '1px solid #e2e8f0',
+          fontSize: 12,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span>{isPro ? '💎 Pro Cloud Sync සක්‍රීයයි' : '🖥️ Free Tier — 0% Firebase Quota (PC Local Storage & Master JSON)'}</span>
+          {user?.email === SUPER_ADMIN_EMAIL && (
+            <span style={{ background: '#7c3aed', color: '#fff', padding: '2px 6px', borderRadius: 4, fontWeight: 'bold' }}>
+              SUPER ADMIN
+            </span>
+          )}
+        </div>
+        <div style={{ color: '#64748b' }}>User UID: <b>{user?.uid || 'pos_local_user'}</b></div>
+      </div>
+
       <TabWarningModal
         isOpen={tabWarning}
         cartCount={cart.length}
@@ -1558,6 +1622,7 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
           setPendingTab(null);
         }}
       />
+
       <ScannerModal
         isOpen={showScanner}
         onClose={() => setShowScanner(false)}
@@ -1567,6 +1632,7 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
           if (found) handleItemSelect(found.id || found.docId);
         }}
       />
+
       <PaymentModal
         isOpen={paymentModal}
         onClose={() => {
@@ -1579,9 +1645,9 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
         bankAccounts={bankAccounts}
         bankLoading={bankLoading}
         user={user}
+        isPro={isPro}
       />
 
-      {/* Full Details Modal */}
       <InvoiceDetailsModal
         isOpen={viewModalOpen}
         onClose={() => {
@@ -1644,6 +1710,7 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
                   }}
                   placeholder="සැපයුම්කරු තෝරන්න / නව"
                   user={user}
+                  isPro={isPro}
                 />
               </div>
               <div>
@@ -1832,7 +1899,6 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
                       </div>
                     </div>
                   </div>
-
                   {needsBank && (
                     <div style={{ padding: 16, background: 'white', borderRadius: 12, border: '2px solid #bfdbfe', marginTop: 4 }}>
                       <BankAccountSelector value={paymentData.bankAccountId} onChange={(id) => setPaymentData((p) => ({ ...p, bankAccountId: id }))} bankAccounts={bankAccounts} loading={bankLoading} disabled={isSaving} showDeductInfo deductAmount={currentPayNow} />
@@ -1923,6 +1989,7 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
                 inv={inv}
                 collectionName={storageKey}
                 S={S}
+                isPro={isPro}
                 onViewDetails={(invoice) => {
                   setViewingInvoice(invoice);
                   setViewModalOpen(true);
@@ -1934,10 +2001,11 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
                 onUpdate={syncLocalUiStates}
                 onDeleteInvoice={async (supplierId, deletedBalance) => {
                   if (supplierId && deletedBalance > 0) {
-                    const targetSup = await getSupplierFromDb(supplierId);
+                    const targetSup = await getSupplierFromDb(supplierId, user?.uid);
                     if (targetSup) {
                       const updatedBal = Math.max(0, Math.round((toNum(targetSup.currentBalance ?? targetSup.balance) - deletedBalance) * 100) / 100);
-                      await localDb.suppliers.update(targetSup.id, { currentBalance: updatedBal, balance: updatedBal, synced: false });
+                      await localDb.suppliers.update(targetSup.id, { currentBalance: updatedBal, balance: updatedBal, synced: isPro ? false : true });
+                      notifyMasterJsonUpdate('suppliers');
                       syncLocalUiStates();
                     }
                   }
@@ -1962,7 +2030,6 @@ export default function PurchaseCommonForm({ title, type, storageKey }) {
                 <div style={{ fontSize: 28, fontWeight: 900, color: '#7c3aed' }}>{formatCurrency(totalBillsOutstanding)}</div>
               </div>
             </div>
-
             <div style={{ marginBottom: 15, fontWeight: 700, fontSize: 18, color: '#1e293b' }}>🔴 Supplier Outstanding Balances</div>
             {groupedOutstanding.length > 0 ? (
               groupedOutstanding.map((g) => (
