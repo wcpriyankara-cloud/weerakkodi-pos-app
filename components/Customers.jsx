@@ -1,9 +1,9 @@
 'use client';
-// components/Customers.jsx · v10.1 (Fixed Import Casing + Zero-Quota Free Tier + Super Admin Cloud Sync)
-// 🛡️ Zero cross-tenant leakage. Strict Active UID Protection.
+// components/Customers.jsx · v11.0 (100% Strict Active UID Isolation + Zero Cross-Tenant Leakage)
+// 🛡️ Zero cross-tenant leakage. Strict Active UID & Email Protection.
 // ⚡ Free Tier: 100% Offline-First (Dexie DB + Hard Disk Master JSON, 0% Firebase Quota)
 // ☁️ Pro Tier & Super Admin (wcpriyankara@gmail.com): Live Bi-directional Firestore Sync
-// 🚀 Dynamic Ledger Calculation: 100% matches CustomerDetailClient.jsx & POS Offline Credit Sales.
+// 🚀 Dynamic Ledger Calculation: Strictly scoped to Active User's Invoices, Debts & Payments.
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -53,11 +53,16 @@ const normalizePhone9 = (ph) => {
   return digits.length >= 9 ? digits.slice(-9) : digits;
 };
 
-const getLocalStorageTxns = () => {
+const getLocalStorageTxns = (activeUid) => {
   try {
-    if (typeof window === 'undefined') return [];
+    if (typeof window === 'undefined' || !activeUid) return [];
     const raw = localStorage.getItem('pos_offline_customer_txns');
-    return raw ? JSON.parse(raw) : [];
+    const list = raw ? JSON.parse(raw) : [];
+    return list.filter(t => {
+      if (!t) return false;
+      const u = String(t.uid || t.userId || '').trim();
+      return !u || u === activeUid;
+    });
   } catch {
     return [];
   }
@@ -159,13 +164,25 @@ const T = {
 
 /* ════════════════════════════════════════
    OFFLINE-FIRST ADVANCED LEDGER AGGREGATOR
-   (0% Firebase Quota - Local Dexie DB + LocalStorage)
+   (Strictly isolated to Active UID)
 ════════════════════════════════════════ */
-const aggregateAllCustomerBalances = async (customerList = []) => {
+const aggregateAllCustomerBalances = async (customerList = [], activeUid = '') => {
   try {
     await ensureDbOpen();
+    if (!activeUid) return { balanceMap: new Map(), hasAnyTxnMap: new Map() };
 
-    const [invs, sales, lns, debts, cusPays, pays, custTxns, genTxns] = await Promise.all([
+    const filterByUser = (list) => {
+      return (list || []).filter(item => {
+        if (!item) return false;
+        const rUid = String(item.uid || item.userId || item.user_id || '').trim();
+        // Disallow records that explicitly belong to another user
+        if (rUid && rUid !== activeUid) return false;
+        return true;
+      });
+    };
+
+    // 1. Safe scan of all offline storage tables in Dexie filtered by activeUid
+    const [rawInvs, rawSales, rawLns, rawDebts, rawCusPays, rawPays, rawCustTxns, rawGenTxns] = await Promise.all([
       localDb.invoices ? localDb.invoices.toArray().catch(() => []) : [],
       localDb.sales ? localDb.sales.toArray().catch(() => []) : [],
       localDb.loans ? localDb.loans.toArray().catch(() => []) : [],
@@ -176,8 +193,17 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
       localDb.transactions ? localDb.transactions.toArray().catch(() => []) : [],
     ]);
 
-    const lsTxns = getLocalStorageTxns();
+    const invs = filterByUser(rawInvs);
+    const sales = filterByUser(rawSales);
+    const lns = filterByUser(rawLns);
+    const debts = filterByUser(rawDebts);
+    const cusPays = filterByUser(rawCusPays);
+    const pays = filterByUser(rawPays);
+    const custTxns = filterByUser(rawCustTxns);
+    const genTxns = filterByUser(rawGenTxns);
+    const lsTxns = getLocalStorageTxns(activeUid);
 
+    // 2. Build multi-field fast lookup mapping for active user's customers only
     const idToCanonicalId = new Map();
     const phoneToCanonicalId = new Map();
     const nameToCanonicalId = new Map();
@@ -201,6 +227,9 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
 
     const resolveCanonicalId = (r) => {
       if (!r) return null;
+      const rUid = String(r.uid || r.userId || r.user_id || '').trim();
+      if (rUid && rUid !== activeUid) return null; // Reject cross-tenant records
+
       const rawCusId =
         r.customerId ??
         r.customer_id ??
@@ -230,7 +259,7 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
         return nameToCanonicalId.get(name);
       }
 
-      return recCusId && !ignoreIds.has(recCusId.toLowerCase()) ? recCusId : null;
+      return recCusId && !ignoreIds.has(recCusId.toLowerCase()) && idToCanonicalId.has(recCusId) ? recCusId : null;
     };
 
     const balanceMap = new Map();
@@ -376,9 +405,10 @@ export default function Customers({ lang = 'si' }) {
   }, []);
   const activeUser = fbUser || contextUser || auth?.currentUser || null;
   const activeUid = String(activeUser?.uid || activeUser?.id || '').trim();
+  const activeEmail = String(activeUser?.email || '').trim().toLowerCase();
 
   // 🛡️ Strict Subscription Plan & Super Admin Verification
-  const isSuperAdmin = activeUser?.email?.toLowerCase() === 'wcpriyankara@gmail.com';
+  const isSuperAdmin = activeEmail === 'wcpriyankara@gmail.com';
   const [planStatus, setPlanStatus] = useState({ isCloudEnabled: false, plan: 'free' });
 
   useEffect(() => {
@@ -446,43 +476,67 @@ export default function Customers({ lang = 'si' }) {
     setTimeout(() => setToastMsg(''), 3000);
   }, []);
 
-  // Strict UID Isolation
+  // 🛡️ When user changes or logs out, flush cached state immediately
+  useEffect(() => {
+    setRawCustomers([]);
+    setLoading(true);
+  }, [activeUid]);
+
+  // 🛡️ 100% AIRTIGHT UID ISOLATION: NEVER return rawCustomers if activeUid is not ready!
   const customers = useMemo(() => {
-    if (!activeUid) return rawCustomers;
+    if (!activeUid) return [];
     return rawCustomers.filter((c) => {
       if (!c) return false;
       const recUid = String(c.uid || c.userId || '').trim();
-      return !recUid || recUid === activeUid;
+      const recEmail = String(c.userEmail || c.email_owner || '').trim().toLowerCase();
+      // Strict match: must equal activeUid or activeEmail
+      if (recUid === activeUid) return true;
+      if (activeEmail && recEmail && recEmail === activeEmail) return true;
+      return false;
     });
-  }, [rawCustomers, activeUid]);
+  }, [rawCustomers, activeUid, activeEmail]);
 
   const selectedCustomerObj = useMemo(() => {
-    if (!selectedDetailCustId) return null;
+    if (!selectedDetailCustId || !activeUid) return null;
     return customers.find(c =>
       String(c.id) === String(selectedDetailCustId) ||
       String(c._id) === String(selectedDetailCustId) ||
       String(c.customerId) === String(selectedDetailCustId)
     ) || null;
-  }, [customers, selectedDetailCustId]);
+  }, [customers, selectedDetailCustId, activeUid]);
 
   /* ── 1. Fetch Customers & Calculate Accurate Live Offline Ledger Balances ── */
   const isFetchingRef = useRef(false);
 
   const fetchCustomers = useCallback(async () => {
+    if (!activeUid) {
+      setRawCustomers([]);
+      setLoading(false);
+      return;
+    }
     if (isFetchingRef.current) return;
     isFetchingRef.current = true;
+
     try {
       await ensureDbOpen();
       let localData = [];
       try {
         const allLocal = await localDb.customers.toArray();
-        localData = allLocal.filter(c => c && (!activeUid || String(c.uid || c.userId || '').trim() === activeUid));
+        // Strict isolation filter: No leaking other tenants' records
+        localData = allLocal.filter(c => {
+          if (!c) return false;
+          const recUid = String(c.uid || c.userId || '').trim();
+          const recEmail = String(c.userEmail || c.email_owner || '').trim().toLowerCase();
+          if (recUid === activeUid) return true;
+          if (activeEmail && recEmail && recEmail === activeEmail) return true;
+          return false;
+        });
       } catch (e) {
         console.error('Local customer fetch error:', e);
       }
 
-      // Fast Dynamic Balance Ledger Aggregation (Offline Invoices + POS Sales + Debts + Payments)
-      const { balanceMap, hasAnyTxnMap } = await aggregateAllCustomerBalances(localData);
+      // Fast Dynamic Balance Ledger Aggregation strictly for active user
+      const { balanceMap, hasAnyTxnMap } = await aggregateAllCustomerBalances(localData, activeUid);
 
       const dexieUpdates = [];
 
@@ -492,11 +546,9 @@ export default function Customers({ lang = 'si' }) {
         const dynamicDelta = balanceMap.get(cid) || 0;
         const openingBal = nn(c.openingBalance || 0);
 
-        // Exact calculated balance if ledger transactions exist, or stored currentBalance
         const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(c.currentBalance ?? c.balance ?? openingBal);
         const storedBal = nn(c.currentBalance ?? c.balance);
 
-        // Auto-sync back to local Dexie DB so POS & other offline screens immediately see exact debt
         if (Math.abs(calculatedBal - storedBal) > 0.01) {
           dexieUpdates.push({
             id: c.id,
@@ -508,7 +560,8 @@ export default function Customers({ lang = 'si' }) {
 
         return {
           ...c,
-          uid: activeUid || c.uid,
+          uid: activeUid,
+          userId: activeUid,
           currentBalance: calculatedBal,
           balance: calculatedBal,
           createdAt: normalizeDate(c.createdAt),
@@ -518,7 +571,6 @@ export default function Customers({ lang = 'si' }) {
 
       setRawCustomers(sortedLocal);
 
-      // Write-back out-of-sync balances to Dexie asynchronously
       if (dexieUpdates.length > 0) {
         Promise.all(
           dexieUpdates.map(u => localDb.customers.update(u.id, { currentBalance: u.currentBalance, balance: u.balance, updatedAt: u.updatedAt }).catch(() => {}))
@@ -541,6 +593,7 @@ export default function Customers({ lang = 'si' }) {
               id: cid,
               ...data,
               uid: activeUid,
+              userId: activeUid,
               currentBalance: calculatedBal,
               balance: calculatedBal,
               synced: 1,
@@ -550,13 +603,16 @@ export default function Customers({ lang = 'si' }) {
           if (cloudList.length > 0) {
             await localDb.customers.bulkPut(cloudList);
             const all = await localDb.customers.toArray();
-            setRawCustomers(all.filter(c => !activeUid || String(c.uid || c.userId || '').trim() === activeUid));
+            setRawCustomers(all.filter(c => {
+              if (!c) return false;
+              const recUid = String(c.uid || c.userId || '').trim();
+              return recUid === activeUid;
+            }));
           }
         } catch (cloudErr) {
           console.warn('Cloud sync offline or quota reached:', cloudErr);
         }
       } else if (!isCloudEnabled && activeUid) {
-        // Free Tier: Trigger auto-save to single master JSON file on local disk
         autoSaveSingleJsonDebounced?.(activeUid, activeUser?.email, 1200);
       }
     } catch (err) {
@@ -565,7 +621,7 @@ export default function Customers({ lang = 'si' }) {
       setLoading(false);
       isFetchingRef.current = false;
     }
-  }, [activeUid, isCloudEnabled, activeUser]);
+  }, [activeUid, activeEmail, isCloudEnabled, activeUser]);
 
   useEffect(() => {
     fetchCustomers();
@@ -573,6 +629,7 @@ export default function Customers({ lang = 'si' }) {
 
   /* ── 2. Realtime Tab Focus & Fast 5s Offline Polling Engine ── */
   useEffect(() => {
+    if (!activeUid) return;
     const onWindowFocus = () => fetchCustomers();
     const onVisibility = () => {
       if (document.visibilityState === 'visible') fetchCustomers();
@@ -590,11 +647,10 @@ export default function Customers({ lang = 'si' }) {
       document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(pollInterval);
     };
-  }, [fetchCustomers]);
+  }, [fetchCustomers, activeUid]);
 
   /* ── 3. Realtime Firestore Sync (GATED: ONLY PRO & SUPER ADMIN) ── */
   useEffect(() => {
-    // 🛡️ STRICT 0% FIREBASE QUOTA ENFORCEMENT FOR FREE TIER:
     if (!isCloudEnabled || !activeUid || !navigator.onLine || !db) return;
 
     try {
@@ -602,30 +658,33 @@ export default function Customers({ lang = 'si' }) {
       const unsub = onSnapshot(q, async (snap) => {
         if (snap.metadata.hasPendingWrites) return;
         const allLocal = await localDb.customers.toArray().catch(() => []);
-        const { balanceMap, hasAnyTxnMap } = await aggregateAllCustomerBalances(allLocal);
+        const isolatedLocal = allLocal.filter(c => String(c?.uid || c?.userId || '').trim() === activeUid);
+        const { balanceMap, hasAnyTxnMap } = await aggregateAllCustomerBalances(isolatedLocal, activeUid);
 
-        const cloudDocs = snap.docs.map(d => {
-          const data = d.data();
-          const cid = d.id;
-          const hasLedgerTxns = hasAnyTxnMap.get(cid) || balanceMap.has(cid);
-          const dynamicDelta = balanceMap.get(cid) || 0;
-          const openingBal = nn(data.openingBalance || 0);
-          const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(data.currentBalance ?? data.balance ?? openingBal);
+        const cloudDocs = snap.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .filter(d => String(d.uid || d.userId || '').trim() === activeUid)
+          .map(data => {
+            const cid = data.id;
+            const hasLedgerTxns = hasAnyTxnMap.get(cid) || balanceMap.has(cid);
+            const dynamicDelta = balanceMap.get(cid) || 0;
+            const openingBal = nn(data.openingBalance || 0);
+            const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(data.currentBalance ?? data.balance ?? openingBal);
 
-          return {
-            id: cid,
-            ...data,
-            uid: activeUid,
-            currentBalance: calculatedBal,
-            balance: calculatedBal,
-            synced: 1,
-          };
-        });
+            return {
+              ...data,
+              uid: activeUid,
+              userId: activeUid,
+              currentBalance: calculatedBal,
+              balance: calculatedBal,
+              synced: 1,
+            };
+          });
 
         if (cloudDocs.length > 0) {
           await localDb.customers.bulkPut(cloudDocs);
           setRawCustomers(prev => {
-            const map = new Map(prev.map(c => [c.id, c]));
+            const map = new Map(prev.filter(c => String(c.uid || c.userId || '').trim() === activeUid).map(c => [c.id, c]));
             cloudDocs.forEach(c => map.set(c.id, c));
             return Array.from(map.values());
           });
@@ -659,6 +718,7 @@ export default function Customers({ lang = 'si' }) {
   /* ── 6. Add Customer (Dual Save: Dexie + Master Disk JSON + Conditional Cloud Sync) ── */
   const handleAdd = async (e) => {
     if (e) e.preventDefault();
+    if (!activeUid) return alert(t.loginRequired);
     if (!newCust.name || !phoneSuffix) return alert('Name + Phone required');
     setIsSaving(true);
 
@@ -671,6 +731,7 @@ export default function Customers({ lang = 'si' }) {
       customerId: customerId,
       uid: activeUid,
       userId: activeUid,
+      userEmail: activeEmail,
       name: newCust.name.trim(),
       phone: fullPhone,
       address: newCust.address.trim() || '',
@@ -691,13 +752,13 @@ export default function Customers({ lang = 'si' }) {
       await ensureDbOpen();
       // Step A: Save to Local Dexie IndexedDB
       await localDb.customers.put(newCustomerObj);
-      setRawCustomers(prev => [newCustomerObj, ...prev]);
+      setRawCustomers(prev => [newCustomerObj, ...prev.filter(c => String(c.uid || c.userId || '').trim() === activeUid)]);
       setShowAddModal(false);
       setNewCust({ name: '', phone: '', address: '', email: '', nic: '', notes: '', profilePicture: '' });
       setPhoneSuffix('');
       showToast(t.success);
 
-      // Step B: Auto-save to Local Hard Disk Master JSON (WeerakkodiPOS_ALL_DATA.json)
+      // Step B: Auto-save to Local Hard Disk Master JSON
       autoSaveSingleJsonDebounced?.(activeUid, activeUser?.email, 300);
       DualStorageManager?.syncToMasterDiskJson?.().catch(() => {});
 
@@ -896,7 +957,11 @@ export default function Customers({ lang = 'si' }) {
             </tr>
           </thead>
           <tbody>
-            {paged.length === 0 ? (
+            {loading ? (
+              <tr><td colSpan="7" style={{ padding: 50, textAlign: 'center', color: '#64748b', fontWeight: 600 }}>⏳ {t.loading}</td></tr>
+            ) : !activeUid ? (
+              <tr><td colSpan="7" style={{ padding: 50, textAlign: 'center', color: '#dc2626', fontWeight: 700 }}>🔒 {t.loginRequired}</td></tr>
+            ) : paged.length === 0 ? (
               <tr><td colSpan="7" style={{ padding: 50, textAlign: 'center', color: '#94a3b8', fontWeight: 600 }}>{t.noData}</td></tr>
             ) : paged.map((cus, idx) => {
               const rowNumber = isShowAll ? idx + 1 : (page - 1) * effectivePerPage + idx + 1;
