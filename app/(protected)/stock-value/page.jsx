@@ -2,16 +2,14 @@
 
 // app/(protected)/stock-value/page.jsx
 // ✅ Total Stock Value Report Page
-// ✅ Multi-tenant Data Isolation (user.uid filtered)
-// ✅ Offline-safe Firebase imports with graceful fallback
-// ✅ Auth guard, cross-user leakage prevention
+// ✅ Dual-Tier Architecture: Free (0% Firebase Quota, Dexie + Hard Disk JSON Sync) vs Pro (Cloud Sync)
+// ✅ Strict Multi-tenant Data Isolation (strictly filtered by user.uid / userId)
+// ✅ Super Admin (wcpriyankara@gmail.com) & Pro Users: Full Firestore Sync
+// ✅ Safe Offline Fallback & Real-time Local Events (dexie-data-mutated)
 // ✅ Cost (After Discount Received), Selling, and Expected Profit summary
-// ✅ Filtering by Category, Rack, Stock Status
-// ✅ CSV Export capability
-// ✅ Real-time data sync from Firestore with error handling
-// ✅ Fully synced with purchase form database fields (buyingDiscount & buyingNetPrice)
+// ✅ Filtering by Category, Rack, Stock Status, Search, and CSV Export
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useUserAuth } from '@/context/UserContext';
 import { useLang } from '@/hooks/useLang';
 
@@ -38,123 +36,167 @@ try {
   console.warn('Firestore SDK offline:', e);
 }
 
+/* ══════════════════════════════════════════
+   SAFE DEXIE LOCAL DB RESOLUTION
+══════════════════════════════════════════ */
+let dexieDb = null;
+try {
+  const dexieMod = require('@/lib/dexieDb');
+  dexieDb = dexieMod.dexieDb || dexieMod.default || null;
+} catch (e) {
+  if (typeof window !== 'undefined' && window.dexieDb) {
+    dexieDb = window.dexieDb;
+  }
+}
+
+const getDexieTable = (tableName) => {
+  if (dexieDb && dexieDb[tableName]) return dexieDb[tableName];
+  if (typeof window !== 'undefined' && window.dexieDb && window.dexieDb[tableName]) {
+    return window.dexieDb[tableName];
+  }
+  return null;
+};
+
+/* ══════════════════════════════════════════
+   TIER CHECK & MULTI-TENANT FILTER
+══════════════════════════════════════════ */
+const checkIsProUser = (user, profile) => {
+  if (!user) return false;
+  const email = (user.email || profile?.email || '').toLowerCase().trim();
+  if (email === 'wcpriyankara@gmail.com') return true;
+  if (profile?.role === 'super_admin' || user?.role === 'super_admin') return true;
+  if (profile?.isPro === true || user?.isPro === true) return true;
+  if (profile?.subscriptionPlan === 'pro' || user?.subscriptionPlan === 'pro') return true;
+  if (profile?.plan === 'pro' || user?.plan === 'pro') return true;
+  return false;
+};
+
+const filterByUid = (records, uid) => {
+  if (!Array.isArray(records) || !uid) return [];
+  return records.filter((r) => r.uid === uid || r.userId === uid);
+};
+
 /* ═══════════════════════════════════════
    TRANSLATIONS
 ═══════════════════════════════════════ */
 const TEXT = {
   si: {
-    pageTitle:       '💰 මුළු තොග වටිනාකම',
-    subtitle:        'දැනට ඇති සියලුම භාණ්ඩ වල මුළු වටිනාකම (ලැබුණු වට්ටම් අඩුකර ඇත)',
-    totalItems:      'මුළු භාණ්ඩ ගණන',
-    totalUnits:      'මුළු ඒකක ගණන',
-    totalCost:       'මුළු ගැනුම් වටිනාකම',
-    totalSelling:    'මුළු විකුණුම් වටිනාකම',
-    expectedProfit:  'අපේක්ෂිත ලාභය',
-    profitMargin:    'ලාභ ප්‍රතිශතය',
-    lowStockCount:   'අඩු තොග (< 5)',
-    outOfStockCount: 'නිම වූ තොග',
-    activeItems:     'සක්‍රීය භාණ්ඩ',
-    searchLabel:     '🔍 සොයන්න',
+    pageTitle:        '💰 මුළු තොග වටිනාකම',
+    subtitle:         'දැනට ඇති සියලුම භාණ්ඩ වල මුළු වටිනාකම (ලැබුණු වට්ටම් අඩුකර ඇත)',
+    totalItems:       'මුළු භාණ්ඩ ගණන',
+    totalUnits:       'මුළු ඒකක ගණන',
+    totalCost:        'මුළු ගැනුම් වටිනාකම',
+    totalSelling:     'මුළු විකුණුම් වටිනාකම',
+    expectedProfit:   'අපේක්ෂිත ලාභය',
+    profitMargin:     'ලාභ ප්‍රතිශතය',
+    lowStockCount:    'අඩු තොග (< 5)',
+    outOfStockCount:  'නිම වූ තොග',
+    activeItems:      'සක්‍රීය භාණ්ඩ',
+    searchLabel:      '🔍 සොයන්න',
     searchPlaceholder:'නම, කේතය හෝ බාර්කෝඩ්...',
-    filterCategory:  'වර්ගය',
-    filterRack:      'රාක්කය',
-    filterStatus:    'තත්ත්වය',
-    sortBy:          'අනුපිළිවෙල',
-    all:             'සියල්ල',
-    inStock:         '🟢 තොග ඇත',
-    lowStock:        '🟡 අඩු තොග',
-    outOfStock:      '🔴 නිම වූ',
-    sortName:        'නම (A-Z)',
-    sortCostHigh:    'වටිනාකම (වැඩිම)',
-    sortCostLow:     'වටිනාකම (අඩුම)',
-    sortStockHigh:   'තොග (වැඩිම)',
-    sortStockLow:    'තොග (අඩුම)',
-    itemName:        'භාණ්ඩය',
-    code:            'කේතය',
-    category:        'වර්ගය',
-    rack:            'රාක්කය',
-    stockQty:        'ප්‍රමාණය',
-    buyingPrice:     'ගැනුම් මිල (Net)',
-    sellingPrice:    'විකුණුම් මිල',
-    costValue:       'ගැනුම් වටිනාකම',
-    sellValue:       'විකුණුම් වටිනාකම',
-    profit:          'ලාභය',
-    noItems:         'භාණ්ඩ නොමැත',
-    noResults:       'ප්‍රතිඵල නොමැත',
-    exportBtn:       '📥 CSV Export',
-    grandTotal:      'මුළු වටිනාකම',
-    unit:            'ඒකකය',
-    loading:         'දත්ත පූරණය වෙමින්...',
-    itemsShown:      'භාණ්ඩ පෙන්වයි',
-    of:              'න්',
-    clearFilters:    '❌ Filter ඉවත් කරන්න',
-    stockValue:      'තොග වටිනාකම',
-    priceMode:       'මිල ගණන්',
-    priceRetail:     'සිල්ලර',
-    priceWholesale:  'තොග',
-    priceLoose:      'ලූස්',
-    authRequired:    'පරිශීලක සත්‍යාපනය අවශ්‍යයි',
-    authMessage:     'තොග වටිනාකම් වාර්තාව බැලීමට කරුණාකර Login වන්න.',
-    offlineMsg:      'Cloud Offline — දත්ත load කළ නොහැක',
-    cloudStatus:     'Cloud',
-    offlineStatus:   'Offline',
+    filterCategory:   'වර්ගය',
+    filterRack:       'රාක්කය',
+    filterStatus:     'තත්ත්වය',
+    sortBy:           'අනුපිළිවෙල',
+    all:              'සියල්ල',
+    inStock:          '🟢 තොග ඇත',
+    lowStock:         '🟡 අඩු තොග',
+    outOfStock:       '🔴 නිම වූ',
+    sortName:         'නම (A-Z)',
+    sortCostHigh:     'වටිනාකම (වැඩිම)',
+    sortCostLow:      'වටිනාකම (අඩුම)',
+    sortStockHigh:    'තොග (වැඩිම)',
+    sortStockLow:     'තොග (අඩුම)',
+    itemName:         'භාණ්ඩය',
+    code:             'කේතය',
+    category:         'වර්ගය',
+    rack:             'රාක්කය',
+    stockQty:         'ප්‍රමාණය',
+    buyingPrice:      'ගැනුම් මිල (Net)',
+    sellingPrice:     'විකුණුම් මිල',
+    costValue:        'ගැනුම් වටිනාකම',
+    sellValue:        'විකුණුම් වටිනාකම',
+    profit:           'ලාභය',
+    noItems:          'භාණ්ඩ නොමැත',
+    noResults:        'ප්‍රතිඵල නොමැත',
+    exportBtn:        '📥 CSV Export',
+    grandTotal:       'මුළු වටිනාකම',
+    unit:             'ඒකකය',
+    loading:          'දත්ත පූරණය වෙමින්...',
+    itemsShown:       'භාණ්ඩ පෙන්වයි',
+    of:               'න්',
+    clearFilters:     '❌ Filter ඉවත් කරන්න',
+    stockValue:       'තොග වටිනාකම',
+    priceMode:        'මිල ගණන්',
+    priceRetail:      'සිල්ලර',
+    priceWholesale:   'තොග',
+    priceLoose:       'ලූස්',
+    authRequired:     'පරිශීලක සත්‍යාපනය අවශ්‍යයි',
+    authMessage:      'තොග වටිනාකම් වාර්තාව බැලීමට කරුණාකර Login වන්න.',
+    offlineMsg:       'Cloud Offline — පරිගණකයේ සුරකින ලද දත්ත පෙන්වයි',
+    cloudStatus:      'Cloud Sync',
+    offlineStatus:    'Local Offline',
+    freeModeBadge:    'Free Tier (0% Cloud Quota - Local Dexie & Hard Disk Sync)',
+    proModeBadge:     'Pro Tier (Cloud Sync Active)',
   },
   en: {
-    pageTitle:       '💰 Total Stock Value',
-    subtitle:        'Total value of all current inventory items (buying discounts applied)',
-    totalItems:      'Total Items',
-    totalUnits:      'Total Units',
-    totalCost:       'Total Cost Value',
-    totalSelling:    'Total Selling Value',
-    expectedProfit:  'Expected Profit',
-    profitMargin:    'Profit Margin',
-    lowStockCount:   'Low Stock (< 5)',
-    outOfStockCount: 'Out of Stock',
-    activeItems:     'Active Items',
-    searchLabel:     '🔍 Search',
+    pageTitle:        '💰 Total Stock Value',
+    subtitle:         'Total value of all current inventory items (buying discounts applied)',
+    totalItems:       'Total Items',
+    totalUnits:       'Total Units',
+    totalCost:        'Total Cost Value',
+    totalSelling:     'Total Selling Value',
+    expectedProfit:   'Expected Profit',
+    profitMargin:     'Profit Margin',
+    lowStockCount:    'Low Stock (< 5)',
+    outOfStockCount:  'Out of Stock',
+    activeItems:      'Active Items',
+    searchLabel:      '🔍 Search',
     searchPlaceholder:'Name, code or barcode...',
-    filterCategory:  'Category',
-    filterRack:      'Rack',
-    filterStatus:    'Status',
-    sortBy:          'Sort By',
-    all:             'All',
-    inStock:         '🟢 In Stock',
-    lowStock:        '🟡 Low Stock',
-    outOfStock:      '🔴 Out of Stock',
-    sortName:        'Name (A-Z)',
-    sortCostHigh:    'Value (Highest)',
-    sortCostLow:     'Value (Lowest)',
-    sortStockHigh:   'Stock (Highest)',
-    sortStockLow:    'Stock (Lowest)',
-    itemName:        'Item Name',
-    code:            'Code',
-    category:        'Category',
-    rack:            'Rack',
-    stockQty:        'Qty',
-    buyingPrice:     'Buying Price (Net)',
-    sellingPrice:    'Selling Price',
-    costValue:       'Cost Value',
-    sellValue:       'Sell Value',
-    profit:          'Profit',
-    noItems:         'No items',
-    noResults:       'No results',
-    exportBtn:       '📥 Export CSV',
-    grandTotal:      'Grand Total',
-    unit:            'Unit',
-    loading:         'Loading data...',
-    itemsShown:      'items shown',
-    of:              'of',
-    clearFilters:    '❌ Clear Filters',
-    stockValue:      'Stock Value',
-    priceMode:       'Price Type',
-    priceRetail:     'Retail',
-    priceWholesale:  'Wholesale',
-    priceLoose:      'Loose',
-    authRequired:    'Authentication Required',
-    authMessage:     'Please login to view stock value report.',
-    offlineMsg:      'Cloud Offline — Cannot load data',
-    cloudStatus:     'Cloud',
-    offlineStatus:   'Offline',
+    filterCategory:   'Category',
+    filterRack:       'Rack',
+    filterStatus:     'Status',
+    sortBy:           'Sort By',
+    all:              'All',
+    inStock:          '🟢 In Stock',
+    lowStock:         '🟡 Low Stock',
+    outOfStock:       '🔴 Out of Stock',
+    sortName:         'Name (A-Z)',
+    sortCostHigh:     'Value (Highest)',
+    sortCostLow:      'Value (Lowest)',
+    sortStockHigh:    'Stock (Highest)',
+    sortStockLow:     'Stock (Lowest)',
+    itemName:         'Item Name',
+    code:             'Code',
+    category:         'Category',
+    rack:             'Rack',
+    stockQty:         'Qty',
+    buyingPrice:      'Buying Price (Net)',
+    sellingPrice:     'Selling Price',
+    costValue:        'Cost Value',
+    sellValue:        'Sell Value',
+    profit:           'Profit',
+    noItems:          'No items',
+    noResults:        'No results',
+    exportBtn:        '📥 Export CSV',
+    grandTotal:       'Grand Total',
+    unit:             'Unit',
+    loading:          'Loading data...',
+    itemsShown:       'items shown',
+    of:               'of',
+    clearFilters:     '❌ Clear Filters',
+    stockValue:       'Stock Value',
+    priceMode:        'Price Type',
+    priceRetail:      'Retail',
+    priceWholesale:   'Wholesale',
+    priceLoose:       'Loose',
+    authRequired:     'Authentication Required',
+    authMessage:      'Please login to view stock value report.',
+    offlineMsg:       'Cloud Offline — Displaying local device data',
+    cloudStatus:      'Cloud Sync',
+    offlineStatus:    'Local Offline',
+    freeModeBadge:    'Free Tier (0% Cloud Quota - Local Dexie & Hard Disk Sync)',
+    proModeBadge:     'Pro Tier (Cloud Sync Active)',
   },
 };
 
@@ -195,7 +237,6 @@ const getActualStock = (item) => {
   return Math.max(0, s, ms, cs);
 };
 
-// ✅ Dynamically gets the exact discount percentage from DB
 const getBuyingDiscountPercent = (item) => {
   if (!item) return 0;
   return R2(
@@ -206,17 +247,13 @@ const getBuyingDiscountPercent = (item) => {
   );
 };
 
-// ✅ Recalculates Net Buying Price using exact DB parameters
 const getBuyingPrice = (item) => {
   if (!item) return 0;
-
-  // 1. If exact pre-calculated Net Buying Price is saved in Firestore, use it directly!
   const dbNetPrice = R2(
     item.buyingNetPrice || item.netCost || item.netPrice || 0
   );
   if (dbNetPrice > 0) return dbNetPrice;
 
-  // 2. Fallback: Calculate manually using buying price and discount percent
   const bp = R2(item.buyingPrice || item.costPrice || item.purchasePrice || 0);
   const discPercent = getBuyingDiscountPercent(item);
 
@@ -308,24 +345,26 @@ StatCard.displayName = 'StatCard';
    MAIN COMPONENT
 ═══════════════════════════════════════ */
 export default function StockValuePage() {
-  const { user } = useUserAuth();
+  const { user, userProfile } = useUserAuth();
   const { lang } = useLang();
   const t = useMemo(() => TEXT[lang] || TEXT.si, [lang]);
 
-  const [items, setItems]     = useState([]);
-  const [loading, setLoading] = useState(true);
+  const isPro = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
+
+  const [items, setItems]       = useState([]);
+  const [loading, setLoading]   = useState(true);
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
 
-  const [searchText, setSearchText]       = useState('');
+  const [searchText, setSearchText]         = useState('');
   const [filterCategory, setFilterCategory] = useState('');
-  const [filterRack, setFilterRack]       = useState('');
-  const [filterStatus, setFilterStatus]   = useState('');
-  const [sortBy, setSortBy]               = useState('name');
-  const [priceMode, setPriceMode]         = useState('retail');
+  const [filterRack, setFilterRack]         = useState('');
+  const [filterStatus, setFilterStatus]     = useState('');
+  const [sortBy, setSortBy]                 = useState('name');
+  const [priceMode, setPriceMode]           = useState('retail');
 
-  /* ── Online/Offline Network Monitor ── */
+  /* ── Network State Monitor ── */
   useEffect(() => {
     const handleOnline  = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
@@ -337,9 +376,32 @@ export default function StockValuePage() {
     };
   }, []);
 
-  /* ── Firestore Listener with Strict Data Isolation ── */
+  /* ── Load Data from Local Dexie (0% Firebase Quota for Free Tier) ── */
+  const loadLocalDexieItems = useCallback(async () => {
+    if (!user?.uid) {
+      setItems([]);
+      setLoading(false);
+      return;
+    }
+    try {
+      const tbl = getDexieTable('items');
+      if (tbl) {
+        const allItems = await tbl.toArray();
+        const userItems = filterByUid(allItems, user.uid);
+        setItems(userItems);
+      } else {
+        console.warn('[StockValue] Dexie items table unavailable');
+      }
+    } catch (err) {
+      console.warn('[StockValue] Dexie items read failed:', err);
+    } finally {
+      setLoading(false);
+    }
+  }, [user?.uid]);
+
+  /* ── Main Data Synchronization Listener ── */
   useEffect(() => {
-    // ★ CRITICAL: Clear items when user changes — prevents cross-user data leakage
+    // Clear items immediately on user switch to avoid leakage
     setItems([]);
     setLoading(true);
 
@@ -348,9 +410,35 @@ export default function StockValuePage() {
       return;
     }
 
-    // If Firebase offline, skip listener (no crash)
+    // ─────────────────────────────────────────────────────────────
+    // 1. FREE USER TIER (0% Firebase Quota)
+    // ─────────────────────────────────────────────────────────────
+    if (!isPro) {
+      loadLocalDexieItems();
+
+      // Listen for local mutations (file imports, purchase entries, inventory adjustments)
+      const handleDexieMutation = (e) => {
+        const tbl = e?.detail?.table;
+        if (!tbl || tbl === 'items') {
+          loadLocalDexieItems();
+        }
+      };
+
+      window.addEventListener('dexie-data-mutated', handleDexieMutation);
+      return () => {
+        window.removeEventListener('dexie-data-mutated', handleDexieMutation);
+      };
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // 2. PRO USER & SUPER ADMIN TIER (Firebase Cloud Sync + Dexie Cache)
+    // ─────────────────────────────────────────────────────────────
+    // Step A: Immediately load cached data from Dexie for offline speed
+    loadLocalDexieItems();
+
+    // Step B: If Firebase is not available, stop here safely
     if (!db || !collection || !query || !where || !onSnapshot) {
-      console.warn('Firestore offline — stock-value listener skipped');
+      console.warn('[StockValue Pro] Firestore offline, operating on Dexie cache');
       setLoading(false);
       return;
     }
@@ -364,30 +452,40 @@ export default function StockValuePage() {
 
       unsub = onSnapshot(
         q,
-        (snap) => {
-          // ★ Double-check: only keep docs belonging to CURRENT user
-          const userItems = snap.docs
+        async (snap) => {
+          const cloudItems = snap.docs
             .map((d) => ({ id: d.id, ...d.data() }))
-            .filter((d) => d.uid === user.uid);
-          setItems(userItems);
+            .filter((d) => d.uid === user.uid || d.userId === user.uid);
+
+          setItems(cloudItems);
           setLoading(false);
+
+          // Background cache into Dexie for Pro offline capability
+          try {
+            const tbl = getDexieTable('items');
+            if (tbl && cloudItems.length > 0) {
+              await tbl.bulkPut(cloudItems);
+            }
+          } catch (cacheErr) {
+            console.warn('[StockValue Pro] Failed to cache items into Dexie:', cacheErr);
+          }
         },
         (err) => {
-          console.warn('Stock-value listener error:', err.message);
+          console.warn('[StockValue Pro] Firestore listener failed:', err.message);
           setLoading(false);
         }
       );
     } catch (err) {
-      console.warn('Failed to start stock-value listener:', err.message);
+      console.warn('[StockValue Pro] Failed to initialize query:', err.message);
       setLoading(false);
     }
 
     return () => {
       try { unsub(); } catch {}
     };
-  }, [user?.uid]);
+  }, [user?.uid, isPro, loadLocalDexieItems]);
 
-  /* ── Extract unique categories & racks ── */
+  /* ── Extract Unique Categories & Racks ── */
   const categories = useMemo(() => {
     const s = new Set();
     items.forEach((i) => {
@@ -406,7 +504,7 @@ export default function StockValuePage() {
     return [...s].sort();
   }, [items]);
 
-  /* ── Enrich items with calculated values ── */
+  /* ── Enrich Items with Computed Values ── */
   const enrichedItems = useMemo(() => {
     return items.map((item) => {
       const stock     = getActualStock(item);
@@ -427,7 +525,7 @@ export default function StockValuePage() {
     });
   }, [items, priceMode]);
 
-  /* ── Filtered items ── */
+  /* ── Filtered Items ── */
   const filteredItems = useMemo(() => {
     let list = enrichedItems.filter((item) => {
       const search = searchText.toLowerCase().trim();
@@ -451,7 +549,6 @@ export default function StockValuePage() {
       return true;
     });
 
-    // Sort
     if (sortBy === 'name')
       list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
     else if (sortBy === 'costHigh')
@@ -495,7 +592,7 @@ export default function StockValuePage() {
     };
   }, [filteredItems]);
 
-  /* ── Clear filters ── */
+  /* ── Clear Filters ── */
   const clearFilters = useCallback(() => {
     setSearchText('');
     setFilterCategory('');
@@ -507,7 +604,7 @@ export default function StockValuePage() {
   const hasFilters =
     searchText || filterCategory || filterRack || filterStatus || sortBy !== 'name';
 
-  /* ── CSV Export (with user info) ── */
+  /* ── CSV Export (with user tag) ── */
   const exportCSV = useCallback(() => {
     if (!filteredItems.length) return;
     const headers = [
@@ -539,7 +636,7 @@ export default function StockValuePage() {
     URL.revokeObjectURL(url);
   }, [filteredItems, t, user]);
 
-  /* ── Styles ── */
+  /* ── Common Styles ── */
   const cardStyle = {
     background: 'white',
     padding: 16,
@@ -609,6 +706,8 @@ export default function StockValuePage() {
             <h2 style={{ color: '#1e293b', margin: 0, fontSize: 24 }}>
               {t.pageTitle}
             </h2>
+
+            {/* Cloud/Local Online Status */}
             <span style={{
               fontSize: 11,
               padding: '2px 8px',
@@ -619,7 +718,21 @@ export default function StockValuePage() {
             }}>
               {isOnline ? `● ${t.cloudStatus}` : `○ ${t.offlineStatus}`}
             </span>
+
+            {/* Tier Badge */}
+            <span style={{
+              fontSize: 11,
+              padding: '3px 10px',
+              borderRadius: 12,
+              fontWeight: 800,
+              background: isPro ? '#f3e8ff' : '#ecfdf5',
+              color: isPro ? '#7e22ce' : '#047857',
+              border: `1px solid ${isPro ? '#d8b4fe' : '#a7f3d0'}`,
+            }}>
+              {isPro ? `👑 ${t.proModeBadge}` : `⚡ ${t.freeModeBadge}`}
+            </span>
           </div>
+
           <p style={{ color: '#64748b', margin: '4px 0 0', fontSize: 13 }}>
             {t.subtitle}
           </p>
@@ -627,6 +740,7 @@ export default function StockValuePage() {
             පරිශීලක: <strong>{user.email || user.displayName || user.uid}</strong>
           </p>
         </div>
+
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           {/* Price Mode */}
           <div style={{
@@ -648,6 +762,7 @@ export default function StockValuePage() {
               </button>
             ))}
           </div>
+
           <button
             onClick={exportCSV}
             disabled={!filteredItems.length}
@@ -664,8 +779,8 @@ export default function StockValuePage() {
         </div>
       </div>
 
-      {/* Offline Warning Banner */}
-      {!isOnline && (
+      {/* Offline Alert Banner */}
+      {!isOnline && isPro && (
         <div style={{
           padding: 12,
           background: '#fef2f2',
@@ -676,7 +791,7 @@ export default function StockValuePage() {
           fontSize: 13,
           fontWeight: 600,
         }}>
-          ⚠️ {t.offlineMsg}. Internet සම්බන්ධ වූ පසු දත්ත ස්වයංක්‍රීයව යාවත්කාලීන වේ.
+          ⚠️ {t.offlineMsg}. අන්තර්ජාල සම්බන්ධතාවය ලැබුණු වහාම Cloud එක සමඟ ස්වයංක්‍රීයව Sync වේ.
         </div>
       )}
 
@@ -1010,7 +1125,7 @@ export default function StockValuePage() {
         </table>
       </div>
 
-      {/* Footer note */}
+      {/* Footer Note */}
       <div style={{
         marginTop: 20, padding: 12,
         background: '#eff6ff', borderRadius: 8,
