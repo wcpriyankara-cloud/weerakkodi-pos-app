@@ -1,15 +1,47 @@
 'use client';
-
 // components/VehicleExpenseTab.jsx
-
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { db } from '@/lib/firebase';
 import { useUserAuth } from '@/context/UserContext';
+import dexieDb, { dbHolder } from '@/lib/dexieDb';
 import {
   collection, addDoc, updateDoc, deleteDoc, doc,
   onSnapshot, query, where, getDocs,
   serverTimestamp, Timestamp, increment,
 } from 'firebase/firestore';
+
+/* ═══════════════════════════════════════
+   SUPER ADMIN & PRO CHECK
+═══════════════════════════════════════ */
+const SUPER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
+
+const checkIsProUser = (user, profile) => {
+  if (!user) return false;
+  if ((user.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) return true;
+  if (profile?.role === 'super_admin') return true;
+  if (profile?.isPro === true) return true;
+  if (profile?.subscriptionPlan === 'pro' || profile?.plan === 'pro') return true;
+  return false;
+};
+
+/* ═══════════════════════════════════════
+   DEXIE HELPERS & HARD DISK AUTO-SYNC
+═══════════════════════════════════════ */
+const getDexieTable = (tableName) => {
+  try {
+    return dbHolder?.db?.[tableName] || dexieDb?.[tableName] || null;
+  } catch {
+    return null;
+  }
+};
+
+const notifyDexieMutated = (table, action, data, id) => {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('dexie-data-mutated', {
+      detail: { table, action, data, id }
+    }));
+  }
+};
 
 /* ═══════════════════════════════════════
    HELPERS
@@ -18,17 +50,14 @@ const toNum = (v) => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
 const fmtC  = (v) => toNum(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtQ  = (v) => { const n = Math.round(toNum(v) * 100) / 100; return n % 1 === 0 ? String(n) : (Number(n) || 0).toFixed(2); };
 const pad   = (n) => String(n).padStart(2, '0');
-
 const todayStr = () => {
   const d = new Date();
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 };
-
 const nowHHMM = () => {
   const d = new Date();
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
-
 const tsMs = (src) => {
   if (!src) return 0;
   try {
@@ -39,7 +68,6 @@ const tsMs = (src) => {
     return isNaN(d.getTime()) ? 0 : d.getTime();
   } catch { return 0; }
 };
-
 const toDateStr = (src) => {
   if (!src) return '';
   if (typeof src === 'string' && /^\d{4}-\d{2}-\d{2}/.test(src)) return src.slice(0, 10);
@@ -50,7 +78,6 @@ const toDateStr = (src) => {
   }
   return '';
 };
-
 const diffDaysFrom = (src) => {
   if (!src) return 0;
   const ms = tsMs(src);
@@ -58,7 +85,6 @@ const diffDaysFrom = (src) => {
   if (isNaN(d.getTime())) return 0;
   return Math.max(0, Math.floor((Date.now() - d.getTime()) / 86400000));
 };
-
 const compressImage = (file, maxW = 400, quality = 0.6) =>
   new Promise((resolve) => {
     const reader = new FileReader();
@@ -78,7 +104,6 @@ const compressImage = (file, maxW = 400, quality = 0.6) =>
     reader.onerror = () => resolve(null);
     reader.readAsDataURL(file);
   });
-
 const getItemImageUrl = (item) => {
   if (!item) return null;
   if (item.itemImage) return item.itemImage;
@@ -87,7 +112,6 @@ const getItemImageUrl = (item) => {
   if (item.photoURL) return item.photoURL;
   return null;
 };
-
 const rangeStart = (f) => {
   const d = new Date();
   switch (f) {
@@ -100,14 +124,12 @@ const rangeStart = (f) => {
     default:          return 0;
   }
 };
-
 const rangeEnd = (f) => {
   const d = new Date();
   if (f === 'yesterday') return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   if (f === 'lastMonth') return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
   return Date.now() + 86400000;
 };
-
 const PLACEHOLDER_IMG = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60'%3E%3Crect width='60' height='60' fill='%23f1f5f9'/%3E%3Ctext x='50%25' y='54%25' text-anchor='middle' fill='%2394a3b8' font-size='24'%3E📦%3C/text%3E%3C/svg%3E";
 
 /* ═══════════════════════════════════════
@@ -243,6 +265,8 @@ const TRANSLATIONS = {
     cheque:              '📝 චෙක්',
     credit:              '📋 ණය',
     unit:                'ඒකකය',
+    freeModeBadge:       '💾 Free Mode (0% Firebase Quota - Local Storage)',
+    proModeBadge:        '☁️ Pro Mode (Firebase Cloud Sync Active)',
   },
   en: {
     pageTitle:           'Vehicle Expense Manager',
@@ -373,6 +397,8 @@ const TRANSLATIONS = {
     cheque:              '📝 Cheque',
     credit:              '📋 Credit',
     unit:                'Unit',
+    freeModeBadge:       '💾 Free Mode (0% Firebase Quota - Local Storage)',
+    proModeBadge:        '☁️ Pro Mode (Firebase Cloud Sync Active)',
   },
 };
 
@@ -391,12 +417,10 @@ const EXP_TYPES = {
   parking:   { label: 'Parking / Toll',   labelEn: 'Parking',   icon: '🅿️', color: '#9333ea', bg: '#fdf4ff', border: '#e9d5ff' },
   other:     { label: 'වෙනත් / Other',   labelEn: 'Other',     icon: '📌', color: '#475569', bg: '#f8fafc', border: '#cbd5e1' },
 };
-
 const getExpMeta = (k, lang = 'si') => {
   const m = EXP_TYPES[k] || EXP_TYPES.other;
   return { ...m, displayLabel: lang === 'en' ? (m.labelEn || m.label) : m.label };
 };
-
 const DEFAULT_CATEGORIES = Object.entries(EXP_TYPES).map(([k, v]) => ({
   key: k, name: v.label, icon: v.icon, color: v.color,
 }));
@@ -413,7 +437,6 @@ const fuelCalc = (f) => {
   const kmPerLitre = litres > 0 && kmDriven > 0 ? kmDriven / litres : 0;
   return { litres, kmB, kmA, kmDriven, autoAmt, kmPerLitre };
 };
-
 const tyreCalc = (f) => {
   const iKm        = toNum(f.installedKm);
   const cKm        = toNum(f.currentKm);
@@ -434,7 +457,6 @@ const PAY_METHODS = [
   { value: 'cheque', icon: '📝', needsBank: true  },
   { value: 'credit', icon: '📋', needsBank: false },
 ];
-
 const getPayLabel = (value, lang) => {
   const map = {
     cash:   { si: '💵 මුදල්', en: '💵 Cash'   },
@@ -473,7 +495,6 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
   const [search, setSearch] = useState('');
   const wrapRef  = useRef(null);
   const inputRef = useRef(null);
-
   useEffect(() => {
     const h = (e) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
@@ -481,7 +502,6 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
     document.addEventListener('mousedown', h);
     return () => document.removeEventListener('mousedown', h);
   }, []);
-
   const filtered = useMemo(() => {
     const s = search.trim().toLowerCase();
     if (!s) return inventoryItems.slice(0, 50);
@@ -491,10 +511,8 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
       return terms.every((term) => hay.includes(term));
     }).slice(0, 50);
   }, [inventoryItems, search]);
-
   const selectedItem = value ? inventoryItems.find((it) => it.id === value) : null;
   const imgUrl = selectedItem ? getItemImageUrl(selectedItem) : null;
-
   if (selectedItem) {
     return (
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 10px', borderRadius: 10, border: '2px solid #22c55e', background: '#f0fdf4' }}>
@@ -510,7 +528,6 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
       </div>
     );
   }
-
   return (
     <div ref={wrapRef} style={{ position: 'relative' }}>
       <div style={{ position: 'relative' }}>
@@ -525,7 +542,6 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
           <button onClick={() => { setOpen(true); setTimeout(() => inputRef.current?.focus(), 50); }} style={{ position: 'absolute', right: 10, top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 12 }}>▼</button>
         )}
       </div>
-
       {open && (
         <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 100, background: 'white', border: '2px solid #3b82f6', borderRadius: 12, boxShadow: '0 12px 36px rgba(0,0,0,.15)', maxHeight: 340, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
           <div style={{ padding: 8, borderBottom: '1px solid #e2e8f0', background: '#f8fafc' }}>
@@ -567,9 +583,10 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
    MAIN COMPONENT
 ═══════════════════════════════════════ */
 export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: externalLang }) {
-  const { user } = useUserAuth();
-
+  const { user, userProfile } = useUserAuth();
   const [lang, setLang] = useState(externalLang || 'si');
+
+  const isPro = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
 
   useEffect(() => {
     if (externalLang) { setLang(externalLang); return; }
@@ -577,7 +594,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       const saved = localStorage.getItem('language');
       if (saved === 'en' || saved === 'si') setLang(saved);
     } catch {}
-
     const onLangChange = (e) => {
       const nl = e.detail || 'si';
       if (nl === 'en' || nl === 'si') setLang(nl);
@@ -588,7 +604,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
         if (s === 'en' || s === 'si') setLang(s);
       } catch {}
     };
-
     window.addEventListener('app-language-change', onLangChange);
     window.addEventListener('storage', onStorage);
     return () => {
@@ -598,7 +613,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   }, [externalLang]);
 
   useEffect(() => { if (externalLang) setLang(externalLang); }, [externalLang]);
-
   const t = useMemo(() => TRANSLATIONS[lang] || TRANSLATIONS.si, [lang]);
 
   const [vehicles,       setVehicles]       = useState(externalVehicles || []);
@@ -633,7 +647,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   const [newSupplier,       setNewSupplier]       = useState({ name: '', companyName: '', phone: '' });
   const [viewReceipt,       setViewReceipt]       = useState(null);
   const [showReceiptSource, setShowReceiptSource] = useState(false);
-
   const receiptBrowseRef = useRef(null);
   const receiptCameraRef = useRef(null);
   const printRef         = useRef(null);
@@ -646,7 +659,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   const setField = (k, v) => setForm((p) => ({ ...p, [k]: v }));
   const fs = fuelCalc(form);
   const ts = tyreCalc(form);
-
   const activeBanks = useMemo(() => bankAccounts.filter((a) => a.isActive !== false), [bankAccounts]);
   const selectedPM  = PAY_METHODS.find((p) => p.value === form.paymentMethod);
   const needsBank   = selectedPM?.needsBank || false;
@@ -672,96 +684,152 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
     );
   }, [suppliers, supplierSearch]);
 
-  /* ── Load data ── */
-  useEffect(() => {
-    if (!user?.uid) { setLoading(false); return; }
-    const unsubs = [];
-
-    if (!externalVehicles) {
-      unsubs.push(onSnapshot(collection(db, `users/${user.uid}/vehicles`), (s) =>
-        setVehicles(s.docs.map((d) => ({ id: d.id, ...d.data() })))
-      ,
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
+  /* ── Load data (Dual-Tier with Tenant Isolation) ── */
+  const loadLocalDexieData = useCallback(async () => {
+    if (!user?.uid) return;
+    try {
+      const uid = user.uid;
+      // 1. Vehicles
+      if (!externalVehicles) {
+        const vTbl = getDexieTable('vehicles');
+        if (vTbl) {
+          const allV = await vTbl.toArray();
+          setVehicles(allV.filter((r) => r.uid === uid || r.userId === uid));
+        }
       }
-    }
-  ));
-    }
-
-    unsubs.push(onSnapshot(
-      collection(db, `users/${user.uid}/vehicleExpenses`),
-      (s) => {
-        const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
-        list.sort((a, b) => tsMs(b.timestamp || b.createdAt) - tsMs(a.timestamp || a.createdAt));
-        setExpenses(list);
-        setLoading(false);
-      },
-      () => setLoading(false)
-    ));
-
-    unsubs.push(onSnapshot(collection(db, `users/${user.uid}/bankAccounts`), (s) =>
-      setBankAccounts(s.docs.map((d) => ({ id: d.id, ...d.data() })))
-    ,
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
+      // 2. Expenses
+      const expTbl = getDexieTable('vehicleExpenses');
+      if (expTbl) {
+        const allE = await expTbl.toArray();
+        const myE = allE.filter((r) => r.uid === uid || r.userId === uid);
+        myE.sort((a, b) => tsMs(b.timestamp || b.createdAt) - tsMs(a.timestamp || a.createdAt));
+        setExpenses(myE);
       }
-    }
-  ));
-
-    unsubs.push(onSnapshot(query(collection(db, 'suppliers'), where('uid', '==', user.uid)), (s) => {
-      const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
-      list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-      setSuppliers(list);
-    },
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
+      // 3. Bank Accounts
+      const bTbl = getDexieTable('bankAccounts');
+      if (bTbl) {
+        const allB = await bTbl.toArray();
+        setBankAccounts(allB.filter((r) => r.uid === uid || r.userId === uid));
       }
-    }
-  ));
-
-    unsubs.push(onSnapshot(query(collection(db, 'items'), where('uid', '==', user.uid)), (s) => {
-      const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
-      list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-      setInventoryItems(list);
-    },
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
+      // 4. Suppliers
+      const supTbl = getDexieTable('suppliers');
+      if (supTbl) {
+        const allS = await supTbl.toArray();
+        const myS = allS.filter((r) => r.uid === uid || r.userId === uid);
+        myS.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        setSuppliers(myS);
       }
-    }
-  ));
-
-    unsubs.push(onSnapshot(
-      query(collection(db, 'vehicleExpenseCategories'), where('uid', '==', user.uid)),
-      (s) => {
-        const custom = s.docs.map((d) => ({ id: d.id, ...d.data(), isCustom: true }));
+      // 5. Items
+      const itmTbl = getDexieTable('items');
+      if (itmTbl) {
+        const allI = await itmTbl.toArray();
+        const myI = allI.filter((r) => r.uid === uid || r.userId === uid);
+        myI.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        setInventoryItems(myI);
+      }
+      // 6. Categories
+      const catTbl = getDexieTable('vehicleExpenseCategories');
+      if (catTbl) {
+        const allC = await catTbl.toArray();
+        const myC = allC.filter((r) => r.uid === uid || r.userId === uid);
         setCategories([
           ...DEFAULT_CATEGORIES,
-          ...custom.map((c) => ({
+          ...myC.map((c) => ({
             key: c.key || c.name, name: c.name,
             icon: c.icon || '📋', color: c.color || '#64748b',
             id: c.id, isCustom: true,
           })),
         ]);
-      },
-      () => {}
-    ));
+      }
+    } catch (err) {
+      console.error('Dexie read error in VehicleExpenseTab:', err);
+    } finally {
+      setLoading(false);
+    }
+  }, [user?.uid, externalVehicles]);
+
+  useEffect(() => {
+    if (!user?.uid) { setLoading(false); return; }
+
+    // IF FREE TIER -> 0% FIREBASE QUOTA (Use IndexedDB Only)
+    if (!isPro) {
+      loadLocalDexieData();
+      const onMutated = (e) => {
+        const tbl = e?.detail?.table;
+        if (['vehicleExpenses', 'vehicles', 'bankAccounts', 'suppliers', 'items', 'vehicleExpenseCategories'].includes(tbl)) {
+          loadLocalDexieData();
+        }
+      };
+      window.addEventListener('dexie-data-mutated', onMutated);
+      return () => window.removeEventListener('dexie-data-mutated', onMutated);
+    }
+
+    // IF PRO TIER OR SUPER ADMIN -> FIREBASE CLOUD SYNC
+    const unsubs = [];
+    if (!externalVehicles) {
+      unsubs.push(onSnapshot(collection(db, `users/${user.uid}/vehicles`), (s) => {
+        const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setVehicles(list);
+        const vTbl = getDexieTable('vehicles');
+        if (vTbl) vTbl.bulkPut(list).catch(() => {});
+      }, (err) => console.warn('Vehicles sync warning:', err)));
+    }
+
+    unsubs.push(onSnapshot(collection(db, `users/${user.uid}/vehicleExpenses`), (s) => {
+      const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+      list.sort((a, b) => tsMs(b.timestamp || b.createdAt) - tsMs(a.timestamp || a.createdAt));
+      setExpenses(list);
+      setLoading(false);
+      const expTbl = getDexieTable('vehicleExpenses');
+      if (expTbl) expTbl.bulkPut(list).catch(() => {});
+    }, () => setLoading(false)));
+
+    unsubs.push(onSnapshot(collection(db, `users/${user.uid}/bankAccounts`), (s) => {
+      const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+      setBankAccounts(list);
+      const bTbl = getDexieTable('bankAccounts');
+      if (bTbl) bTbl.bulkPut(list).catch(() => {});
+    }, (err) => console.warn('Bank accounts sync warning:', err)));
+
+    unsubs.push(onSnapshot(query(collection(db, 'suppliers'), where('uid', '==', user.uid)), (s) => {
+      const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+      list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+      setSuppliers(list);
+      const sTbl = getDexieTable('suppliers');
+      if (sTbl) sTbl.bulkPut(list).catch(() => {});
+    }, (err) => console.warn('Suppliers sync warning:', err)));
+
+    unsubs.push(onSnapshot(query(collection(db, 'items'), where('uid', '==', user.uid)), (s) => {
+      const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+      list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+      setInventoryItems(list);
+      const iTbl = getDexieTable('items');
+      if (iTbl) iTbl.bulkPut(list).catch(() => {});
+    }, (err) => console.warn('Items sync warning:', err)));
+
+    unsubs.push(onSnapshot(query(collection(db, 'vehicleExpenseCategories'), where('uid', '==', user.uid)), (s) => {
+      const custom = s.docs.map((d) => ({ id: d.id, ...d.data(), isCustom: true }));
+      setCategories([
+        ...DEFAULT_CATEGORIES,
+        ...custom.map((c) => ({
+          key: c.key || c.name, name: c.name,
+          icon: c.icon || '📋', color: c.color || '#64748b',
+          id: c.id, isCustom: true,
+        })),
+      ]);
+      const cTbl = getDexieTable('vehicleExpenseCategories');
+      if (cTbl) cTbl.bulkPut(custom).catch(() => {});
+    }, () => {}));
 
     return () => unsubs.forEach((f) => typeof f === 'function' && f());
-  }, [user, externalVehicles]);
+  }, [user, externalVehicles, isPro, loadLocalDexieData]);
 
   useEffect(() => { if (externalVehicles) setVehicles(externalVehicles); }, [externalVehicles]);
 
-  /* ── Filter ── */
+  /* ── Filter (Strict Multi-Tenant Protection) ── */
   const filtered = useMemo(() => {
     let res = expenses.filter((e) => {
+      if (user?.uid && e.uid && e.uid !== user.uid && e.userId !== user.uid) return false;
       const ms = tsMs(e.timestamp || e.createdAt || e.expenseDate);
       if (dateFilter !== 'allTime' && (ms < rangeStart(dateFilter) || ms > rangeEnd(dateFilter))) return false;
       if (typeFilter !== 'all' && e.expenseType !== typeFilter) return false;
@@ -773,7 +841,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       }
       return true;
     });
-
     switch (sortBy) {
       case 'oldest':  res.sort((a, b) => tsMs(a.timestamp) - tsMs(b.timestamp)); break;
       case 'highest': res.sort((a, b) => toNum(b.amount) - toNum(a.amount)); break;
@@ -781,7 +848,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       default:        res.sort((a, b) => tsMs(b.timestamp || b.createdAt) - tsMs(a.timestamp || a.createdAt));
     }
     return res;
-  }, [expenses, dateFilter, typeFilter, vehicleFilter, searchTerm, sortBy]);
+  }, [expenses, user?.uid, dateFilter, typeFilter, vehicleFilter, searchTerm, sortBy]);
 
   /* ── Stats ── */
   const stats = useMemo(() => {
@@ -826,15 +893,30 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
     setSortBy('newest'); setPage(1);
   };
 
-  /* ── Category ── */
+  /* ── Category Management ── */
   const handleAddCategory = async () => {
     if (!newCatName.trim() || !user) return;
+    const catData = {
+      uid: user.uid,
+      userId: user.uid,
+      name: newCatName.trim(),
+      key: newCatName.trim().toLowerCase().replace(/\s+/g, '_'),
+      icon: '📋',
+      color: '#64748b',
+      createdAt: new Date().toISOString(),
+    };
     try {
-      await addDoc(collection(db, 'vehicleExpenseCategories'), {
-        uid: user.uid, name: newCatName.trim(),
-        key: newCatName.trim().toLowerCase().replace(/\s+/g, '_'),
-        icon: '📋', color: '#64748b', createdAt: serverTimestamp(),
-      });
+      if (isPro) {
+        const ref = await addDoc(collection(db, 'vehicleExpenseCategories'), { ...catData, createdAt: serverTimestamp() });
+        catData.id = ref.id;
+      } else {
+        catData.id = `cat_${Date.now()}`;
+      }
+      const catTbl = getDexieTable('vehicleExpenseCategories');
+      if (catTbl) await catTbl.put(catData);
+      notifyDexieMutated('vehicleExpenseCategories', 'put', catData, catData.id);
+
+      setCategories((p) => [...p, { ...catData, isCustom: true }]);
       setNewCatName('');
       showToast(`✅ ${t.categoryAdded}`);
     } catch (e) { showToast(`❌ ${e.message}`); }
@@ -842,8 +924,17 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
 
   const handleDeleteCategory = async (id) => {
     if (!window.confirm(t.deleteCategoryConfirm)) return;
-    try { await deleteDoc(doc(db, 'vehicleExpenseCategories', id)); showToast(`✅ ${t.categoryDeleted}`); }
-    catch (e) { showToast(`❌ ${e.message}`); }
+    try {
+      if (isPro) {
+        await deleteDoc(doc(db, 'vehicleExpenseCategories', id));
+      }
+      const catTbl = getDexieTable('vehicleExpenseCategories');
+      if (catTbl) await catTbl.delete(id);
+      notifyDexieMutated('vehicleExpenseCategories', 'delete', null, id);
+
+      setCategories((p) => p.filter((c) => c.id !== id));
+      showToast(`✅ ${t.categoryDeleted}`);
+    } catch (e) { showToast(`❌ ${e.message}`); }
   };
 
   /* ── Receipt ── */
@@ -868,9 +959,32 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
     if (!newSupplier.name.trim()) { showToast(`⚠️ ${t.supplierNameRequired}`); return; }
     setCreatingSupplier(true);
     try {
-      const payload = { uid: user.uid, name: newSupplier.name.trim(), companyName: newSupplier.companyName.trim(), phone: newSupplier.phone.trim(), email: '', city: '', address: '', openingBalance: 0, balance: 0, currentBalance: 0, createdAt: serverTimestamp(), updatedAt: serverTimestamp() };
-      const ref = await addDoc(collection(db, 'suppliers'), payload);
-      setForm((p) => ({ ...p, expenseBy: payload.name, expenseBySupplierId: ref.id }));
+      const payload = {
+        uid: user.uid,
+        userId: user.uid,
+        name: newSupplier.name.trim(),
+        companyName: newSupplier.companyName.trim(),
+        phone: newSupplier.phone.trim(),
+        email: '', city: '', address: '',
+        openingBalance: 0, balance: 0, currentBalance: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      let supId;
+      if (isPro) {
+        const ref = await addDoc(collection(db, 'suppliers'), { ...payload, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+        supId = ref.id;
+      } else {
+        supId = `sup_${Date.now()}`;
+      }
+      payload.id = supId;
+
+      const supTbl = getDexieTable('suppliers');
+      if (supTbl) await supTbl.put(payload);
+      notifyDexieMutated('suppliers', 'put', payload, supId);
+
+      setSuppliers((p) => [...p, payload]);
+      setForm((p) => ({ ...p, expenseBy: payload.name, expenseBySupplierId: supId }));
       setShowSupplierModal(false); setShowNewSupplier(false);
       setNewSupplier({ name: '', companyName: '', phone: '' });
       showToast(`✅ ${t.supplierAdded}`);
@@ -882,7 +996,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   const addItemRow    = () => setForm((p) => ({ ...p, expenseItems: [...(p.expenseItems || []), { itemId: '', itemName: '', qty: '1', unitPrice: '', unit: '', itemImage: '' }] }));
   const removeItemRow = (i) => setForm((p) => ({ ...p, expenseItems: (p.expenseItems || []).filter((_, j) => j !== i) }));
   const updateItemRow = (i, patch) => setForm((p) => ({ ...p, expenseItems: (p.expenseItems || []).map((r, j) => j === i ? { ...r, ...patch } : r) }));
-
   const handleSelectInventoryItem = (idx, item) => {
     if (!item) { updateItemRow(idx, { itemId: '', itemName: '', unit: '', itemImage: '' }); return; }
     const img = getItemImageUrl(item);
@@ -922,11 +1035,10 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
     setEditingId(exp.id); setShowReceiptSource(false); setShowForm(true);
   };
 
-  /* ── Save ── */
+  /* ── Save (Dual-Tier Free / Pro Execution) ── */
   const handleSave = async () => {
     if (!user?.uid) return;
     if (!form.vehicleId) return showToast(`❌ ${t.selectVehicleError}`);
-
     const meta   = getExpMeta(form.expenseType, lang);
     let amount   = hasItems ? itemsTotal : toNum(form.amount);
     if (form.expenseType === 'fuel' && amount <= 0) amount = fs.autoAmt;
@@ -938,6 +1050,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       const selectedVehicle = vehicles.find((v) => v.id === form.vehicleId);
       const dateStr = typeof form.expenseDate === 'string' ? form.expenseDate : todayStr();
       const timeStr = form.expenseTime || '12:00';
+      const nowIso  = new Date().toISOString();
       const txTs    = Timestamp.fromDate(new Date(`${dateStr}T${timeStr}:00`));
 
       const payload = {
@@ -947,6 +1060,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
         installedDate: typeof form.installedDate === 'string' ? form.installedDate : todayStr(),
         amount,
         uid:         user.uid,
+        userId:      user.uid,
         vehicleNo:   selectedVehicle?.vehicleNo   || '',
         vehicleType: selectedVehicle?.vehicleType || '',
         expenseTypeLabel: meta.label,
@@ -959,69 +1073,160 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
         expenseItems: normalizedItems,
         expenseItemsCount: normalizedItems.length,
         amountSource: normalizedItems.length ? 'items' : 'manual',
-        timestamp: txTs,
-        createdAt: editingId ? form.createdAt : serverTimestamp(),
-        updatedAt: editingId ? serverTimestamp() : null,
+        timestamp: isPro ? txTs : nowIso,
+        createdAt: editingId ? (form.createdAt || nowIso) : (isPro ? serverTimestamp() : nowIso),
+        updatedAt: isPro ? serverTimestamp() : nowIso,
       };
+
       Object.keys(payload).forEach((k) => { if (payload[k] === undefined || payload[k] === null) delete payload[k]; });
 
-      let expenseRef;
-      if (editingId) {
-        delete payload.createdAt;
-        payload.updatedAt = serverTimestamp();
-        await updateDoc(doc(db, `users/${user.uid}/vehicleExpenses`, editingId), payload);
-        expenseRef = { id: editingId };
-        showToast(`✅ ${t.updated}`);
+      let currentExpId = editingId;
+
+      if (isPro) {
+        // Cloud Save
+        if (editingId) {
+          delete payload.createdAt;
+          payload.updatedAt = serverTimestamp();
+          await updateDoc(doc(db, `users/${user.uid}/vehicleExpenses`, editingId), payload);
+        } else {
+          payload.createdAt = serverTimestamp();
+          const docRef = await addDoc(collection(db, `users/${user.uid}/vehicleExpenses`), payload);
+          currentExpId = docRef.id;
+        }
+
+        if (!editingId && form.paymentMethod === 'cash') {
+          await addDoc(collection(db, `users/${user.uid}/cashTransactions`), {
+            type: 'out', source: 'vehicleExpense',
+            category: form.expenseType === 'fuel' ? 'vehicleFuel' : form.expenseType === 'tyre' ? 'vehicleTyre' : form.expenseType === 'service' ? 'vehicleService' : 'vehicleOther',
+            amount, expenseId: currentExpId, expenseType: form.expenseType,
+            vehicleId: form.vehicleId, vehicleNo: selectedVehicle?.vehicleNo || '',
+            paymentMethod: 'cash',
+            description: form.description || `${meta.icon} ${meta.displayLabel} - ${selectedVehicle?.vehicleNo || ''}`,
+            date: dateStr, time: timeStr, timestamp: txTs, createdAt: serverTimestamp(),
+            uid: user.uid, userId: user.uid, expenseBy: form.expenseBy || '', expenseBySupplierId: form.expenseBySupplierId || '',
+            expenseItems: normalizedItems,
+          });
+        }
+
+        if (!editingId && form.paymentMethod === 'bank' && form.bankAccountId) {
+          const bankRef = doc(db, `users/${user.uid}/bankAccounts`, form.bankAccountId);
+          await updateDoc(bankRef, { currentBalance: increment(-amount), liveBalance: increment(-amount), updatedAt: serverTimestamp() });
+          await addDoc(collection(db, `users/${user.uid}/bankTransactions`), {
+            type: 'expense', source: 'vehicleExpense', category: 'vehicleExpense',
+            accountId: form.bankAccountId, amount,
+            description: form.description || `${meta.icon} ${meta.displayLabel} - ${selectedVehicle?.vehicleNo || ''}`,
+            reference: `VEXP-${currentExpId.slice(-6).toUpperCase()}`,
+            date: txTs, createdAt: serverTimestamp(), uid: user.uid, userId: user.uid
+          });
+        }
       } else {
-        payload.createdAt = serverTimestamp();
-        expenseRef = await addDoc(collection(db, `users/${user.uid}/vehicleExpenses`), payload);
-        showToast(`✅ ${t.saved}`);
+        // Free Mode (Local IndexedDB + Hard Disk Master JSON Mirroring)
+        if (!currentExpId) currentExpId = `vexp_${Date.now()}`;
+        payload.id = currentExpId;
+
+        if (!editingId && form.paymentMethod === 'cash') {
+          const cashTx = {
+            id: `ctx_${Date.now()}`,
+            type: 'out', source: 'vehicleExpense',
+            category: form.expenseType === 'fuel' ? 'vehicleFuel' : form.expenseType === 'tyre' ? 'vehicleTyre' : form.expenseType === 'service' ? 'vehicleService' : 'vehicleOther',
+            amount, expenseId: currentExpId, expenseType: form.expenseType,
+            vehicleId: form.vehicleId, vehicleNo: selectedVehicle?.vehicleNo || '',
+            paymentMethod: 'cash',
+            description: form.description || `${meta.icon} ${meta.displayLabel} - ${selectedVehicle?.vehicleNo || ''}`,
+            date: dateStr, time: timeStr, timestamp: nowIso, createdAt: nowIso,
+            uid: user.uid, userId: user.uid, expenseBy: form.expenseBy || '', expenseBySupplierId: form.expenseBySupplierId || '',
+            expenseItems: normalizedItems,
+          };
+          const ctxTbl = getDexieTable('cashTransactions');
+          if (ctxTbl) await ctxTbl.put(cashTx);
+          notifyDexieMutated('cashTransactions', 'put', cashTx, cashTx.id);
+        }
+
+        if (!editingId && form.paymentMethod === 'bank' && form.bankAccountId) {
+          const bTbl = getDexieTable('bankAccounts');
+          if (bTbl) {
+            const acc = await bTbl.get(form.bankAccountId);
+            if (acc) {
+              const updatedAcc = {
+                ...acc,
+                currentBalance: toNum(acc.currentBalance) - amount,
+                liveBalance: toNum(acc.liveBalance || acc.currentBalance) - amount,
+                updatedAt: nowIso
+              };
+              await bTbl.put(updatedAcc);
+              notifyDexieMutated('bankAccounts', 'put', updatedAcc, updatedAcc.id);
+              setBankAccounts((prev) => prev.map((b) => b.id === updatedAcc.id ? updatedAcc : b));
+            }
+          }
+          const bankTx = {
+            id: `btx_${Date.now()}`,
+            type: 'expense', source: 'vehicleExpense', category: 'vehicleExpense',
+            accountId: form.bankAccountId, amount,
+            description: form.description || `${meta.icon} ${meta.displayLabel} - ${selectedVehicle?.vehicleNo || ''}`,
+            reference: `VEXP-${currentExpId.slice(-6).toUpperCase()}`,
+            date: nowIso, createdAt: nowIso, uid: user.uid, userId: user.uid
+          };
+          const btxTbl = getDexieTable('bankTransactions');
+          if (btxTbl) await btxTbl.put(bankTx);
+          notifyDexieMutated('bankTransactions', 'put', bankTx, bankTx.id);
+        }
       }
 
-      if (!editingId && form.paymentMethod === 'cash') {
-        await addDoc(collection(db, `users/${user.uid}/cashTransactions`), {
-          type: 'out', source: 'vehicleExpense',
-          category: form.expenseType === 'fuel' ? 'vehicleFuel' : form.expenseType === 'tyre' ? 'vehicleTyre' : form.expenseType === 'service' ? 'vehicleService' : 'vehicleOther',
-          amount, expenseId: expenseRef.id, expenseType: form.expenseType,
-          vehicleId: form.vehicleId, vehicleNo: selectedVehicle?.vehicleNo || '',
-          paymentMethod: 'cash',
-          description: form.description || `${meta.icon} ${meta.displayLabel} - ${selectedVehicle?.vehicleNo || ''}`,
-          date: dateStr, time: timeStr, timestamp: txTs, createdAt: serverTimestamp(),
-          uid: user.uid, expenseBy: form.expenseBy || '', expenseBySupplierId: form.expenseBySupplierId || '',
-          expenseItems: normalizedItems,
-        });
-      }
+      // Always update local Dexie table for offline fast reading & hard disk mirror
+      payload.id = currentExpId;
+      const expTbl = getDexieTable('vehicleExpenses');
+      if (expTbl) await expTbl.put(payload);
+      notifyDexieMutated('vehicleExpenses', 'put', payload, currentExpId);
 
-      if (!editingId && form.paymentMethod === 'bank' && form.bankAccountId) {
-        const bankRef = doc(db, `users/${user.uid}/bankAccounts`, form.bankAccountId);
-        await updateDoc(bankRef, { currentBalance: increment(-amount), liveBalance: increment(-amount), updatedAt: serverTimestamp() });
-        await addDoc(collection(db, `users/${user.uid}/bankTransactions`), {
-          type: 'expense', source: 'vehicleExpense', category: 'vehicleExpense',
-          accountId: form.bankAccountId, amount,
-          description: form.description || `${meta.icon} ${meta.displayLabel} - ${selectedVehicle?.vehicleNo || ''}`,
-          reference: `VEXP-${expenseRef.id.slice(-6).toUpperCase()}`,
-          date: txTs, createdAt: serverTimestamp(),
-        });
-      }
+      // Update state
+      setExpenses((prev) => {
+        const existing = prev.findIndex((e) => e.id === currentExpId);
+        if (existing >= 0) {
+          const clone = [...prev];
+          clone[existing] = { ...clone[existing], ...payload };
+          return clone;
+        }
+        return [payload, ...prev];
+      });
 
+      showToast(editingId ? `✅ ${t.updated}` : `✅ ${t.saved}`);
       resetForm();
     } catch (err) {
       console.error(err);
       showToast(`❌ ${err.message}`);
+    } finally {
+      setSaving(false);
     }
-    setSaving(false);
   };
 
   /* ── Delete ── */
   const handleDelete = async (id) => {
     if (!window.confirm(t.deleteConfirm)) return;
     try {
-      await deleteDoc(doc(db, `users/${user.uid}/vehicleExpenses`, id));
-      try {
-        const q2   = query(collection(db, `users/${user.uid}/cashTransactions`), where('expenseId', '==', id), where('source', '==', 'vehicleExpense'));
-        const snap = await getDocs(q2);
-        await Promise.all(snap.docs.map((d) => deleteDoc(doc(db, `users/${user.uid}/cashTransactions`, d.id))));
-      } catch {}
+      if (isPro) {
+        await deleteDoc(doc(db, `users/${user.uid}/vehicleExpenses`, id));
+        try {
+          const q2 = query(collection(db, `users/${user.uid}/cashTransactions`), where('expenseId', '==', id), where('source', '==', 'vehicleExpense'));
+          const snap = await getDocs(q2);
+          await Promise.all(snap.docs.map((d) => deleteDoc(doc(db, `users/${user.uid}/cashTransactions`, d.id))));
+        } catch {}
+      }
+
+      // Local Dexie delete & mirror event
+      const expTbl = getDexieTable('vehicleExpenses');
+      if (expTbl) await expTbl.delete(id);
+      notifyDexieMutated('vehicleExpenses', 'delete', null, id);
+
+      const ctxTbl = getDexieTable('cashTransactions');
+      if (ctxTbl) {
+        const cashMatches = await ctxTbl.where('expenseId').equals(id).toArray();
+        for (const cm of cashMatches) {
+          await ctxTbl.delete(cm.id);
+          notifyDexieMutated('cashTransactions', 'delete', null, cm.id);
+        }
+      }
+
+      setExpenses((p) => p.filter((e) => e.id !== id));
       if (expandedId === id) setExpandedId(null);
       showToast(`✅ ${t.deleted}`);
     } catch (e) { showToast(`❌ ${e.message}`); }
@@ -1032,21 +1237,64 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
     try {
       const meta    = getExpMeta(exp.expenseType, lang);
       const dateStr = todayStr(), timeStr = nowHHMM();
+      const nowIso  = new Date().toISOString();
       const txTs    = Timestamp.fromDate(new Date(`${dateStr}T${timeStr}:00`));
-      const data    = { ...exp, expenseDate: dateStr, expenseTime: timeStr, receipt: null, reference: '', timestamp: txTs, createdAt: serverTimestamp(), updatedAt: null };
+
+      const data = {
+        ...exp,
+        expenseDate: dateStr,
+        expenseTime: timeStr,
+        receipt: null,
+        reference: '',
+        timestamp: isPro ? txTs : nowIso,
+        createdAt: isPro ? serverTimestamp() : nowIso,
+        updatedAt: null,
+        uid: user.uid,
+        userId: user.uid
+      };
       delete data.id;
-      const ref = await addDoc(collection(db, `users/${user.uid}/vehicleExpenses`), data);
-      if (exp.paymentMethod === 'cash') {
-        await addDoc(collection(db, `users/${user.uid}/cashTransactions`), {
-          type: 'out', source: 'vehicleExpense',
-          category: exp.expenseType === 'fuel' ? 'vehicleFuel' : 'vehicleOther',
-          amount: toNum(exp.amount), expenseId: ref.id,
-          vehicleId: exp.vehicleId, vehicleNo: exp.vehicleNo || '',
-          paymentMethod: 'cash',
-          description: `${meta.icon} ${meta.displayLabel} - ${exp.vehicleNo || ''}`,
-          date: dateStr, time: timeStr, timestamp: txTs, createdAt: serverTimestamp(), uid: user.uid,
-        });
+
+      let newId;
+      if (isPro) {
+        const ref = await addDoc(collection(db, `users/${user.uid}/vehicleExpenses`), data);
+        newId = ref.id;
+        if (exp.paymentMethod === 'cash') {
+          await addDoc(collection(db, `users/${user.uid}/cashTransactions`), {
+            type: 'out', source: 'vehicleExpense',
+            category: exp.expenseType === 'fuel' ? 'vehicleFuel' : 'vehicleOther',
+            amount: toNum(exp.amount), expenseId: newId,
+            vehicleId: exp.vehicleId, vehicleNo: exp.vehicleNo || '',
+            paymentMethod: 'cash',
+            description: `${meta.icon} ${meta.displayLabel} - ${exp.vehicleNo || ''}`,
+            date: dateStr, time: timeStr, timestamp: txTs, createdAt: serverTimestamp(), uid: user.uid, userId: user.uid
+          });
+        }
+      } else {
+        newId = `vexp_${Date.now()}`;
+        data.id = newId;
+        if (exp.paymentMethod === 'cash') {
+          const cashTx = {
+            id: `ctx_${Date.now()}`,
+            type: 'out', source: 'vehicleExpense',
+            category: exp.expenseType === 'fuel' ? 'vehicleFuel' : 'vehicleOther',
+            amount: toNum(exp.amount), expenseId: newId,
+            vehicleId: exp.vehicleId, vehicleNo: exp.vehicleNo || '',
+            paymentMethod: 'cash',
+            description: `${meta.icon} ${meta.displayLabel} - ${exp.vehicleNo || ''}`,
+            date: dateStr, time: timeStr, timestamp: nowIso, createdAt: nowIso, uid: user.uid, userId: user.uid
+          };
+          const ctxTbl = getDexieTable('cashTransactions');
+          if (ctxTbl) await ctxTbl.put(cashTx);
+          notifyDexieMutated('cashTransactions', 'put', cashTx, cashTx.id);
+        }
       }
+
+      data.id = newId;
+      const expTbl = getDexieTable('vehicleExpenses');
+      if (expTbl) await expTbl.put(data);
+      notifyDexieMutated('vehicleExpenses', 'put', data, newId);
+
+      setExpenses((p) => [data, ...p]);
       showToast(`✅ ${t.duplicated}`);
     } catch (e) { showToast(`❌ ${e.message}`); }
   };
@@ -1087,12 +1335,18 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   return (
     <div style={{ maxWidth: 1200, margin: '0 auto', padding: '0 8px 80px', fontFamily: '-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif', background: '#f8fafc', minHeight: '100vh' }}>
       <style>{`@keyframes spin{to{transform:rotate(360deg)}}@media print{.noPrint{display:none!important}}`}</style>
-
       {toast && (
         <div style={{ position: 'fixed', top: 20, left: '50%', transform: 'translateX(-50%)', background: '#1e293b', color: '#fff', padding: '12px 24px', borderRadius: 10, zIndex: 9999, fontSize: 15, fontWeight: 600, boxShadow: '0 8px 24px rgba(0,0,0,.2)' }}>
           {toast}
         </div>
       )}
+
+      {/* STORAGE TIER BADGE */}
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }} className="noPrint">
+        <span style={{ fontSize: 11, fontWeight: 700, padding: '4px 10px', borderRadius: 20, background: isPro ? '#eff6ff' : '#f0fdf4', color: isPro ? '#2563eb' : '#16a34a', border: `1px solid ${isPro ? '#bfdbfe' : '#bbf7d0'}` }}>
+          {isPro ? t.proModeBadge : t.freeModeBadge}
+        </span>
+      </div>
 
       {/* HEADER */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 14, paddingBottom: 14, borderBottom: '1px solid #e2e8f0' }} className="noPrint">
@@ -1203,7 +1457,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
               })}
             </div>
           )}
-
           {stats.vehicleBreak.length > 0 && (
             <div style={ST.card}>
               <h3 style={ST.cardH}>🚛 {t.byVehicle}</h3>
@@ -1223,7 +1476,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
               })}
             </div>
           )}
-
           {stats.payBreak.length > 0 && (
             <div style={ST.card}>
               <h3 style={ST.cardH}>💳 {t.byPayment}</h3>
@@ -1261,7 +1513,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                 const displayDate = toDateStr(exp.expenseDate) || '-';
                 const pmInfo     = PAY_METHODS.find((p) => p.value === exp.paymentMethod);
                 const itemCount  = Array.isArray(exp.expenseItems) ? exp.expenseItems.length : 0;
-
                 return (
                   <div key={exp.id} style={{ background: 'white', borderRadius: 14, border: '1px solid #e2e8f0', borderLeft: `5px solid ${m.color}`, overflow: 'hidden', marginBottom: 8 }}>
                     <div style={{ padding: '14px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, cursor: 'pointer' }} onClick={() => setExpandedId(isExpanded ? null : exp.id)}>
@@ -1287,12 +1538,10 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                         <div style={{ fontSize: 11, color: '#94a3b8' }}>{isExpanded ? '🔼' : '🔽'}</div>
                       </div>
                     </div>
-
                     {isExpanded && (
                       <div style={{ padding: '12px 16px', background: '#f8fafc', borderTop: '1px solid #f1f5f9' }}>
                         {exp.notes && <div style={{ display: 'flex', gap: 8, fontSize: 13, color: '#334155', marginBottom: 6 }}><span style={{ fontWeight: 600, color: '#64748b' }}>📝 {t.notes}:</span><span>{String(exp.notes)}</span></div>}
                         {exp.reference && <div style={{ display: 'flex', gap: 8, fontSize: 13, color: '#334155', marginBottom: 6 }}><span style={{ fontWeight: 600, color: '#64748b' }}>🔖 {t.reference}:</span><span>{String(exp.reference)}</span></div>}
-
                         {exp.expenseType === 'fuel' && (
                           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 8, marginBottom: 10 }}>
                             {[
@@ -1308,7 +1557,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                             ))}
                           </div>
                         )}
-
                         {exp.expenseType === 'tyre' && (
                           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 8, marginBottom: 10 }}>
                             {[
@@ -1324,7 +1572,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                             ))}
                           </div>
                         )}
-
                         {exp.expenseType === 'service' && (
                           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 8, marginBottom: 10 }}>
                             {[
@@ -1339,7 +1586,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                             ))}
                           </div>
                         )}
-
                         {itemCount > 0 && (
                           <div style={{ marginTop: 10 }}>
                             <div style={{ fontWeight: 600, color: '#64748b', marginBottom: 8 }}>📦 {t.expenseItems}</div>
@@ -1360,7 +1606,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                             </div>
                           </div>
                         )}
-
                         <div style={{ display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap' }}>
                           {exp.receipt && <button onClick={() => setViewReceipt(exp.receipt)} style={{ padding: '6px 12px', fontSize: 12, background: '#eff6ff', color: '#1e40af', border: '1px solid #bfdbfe', borderRadius: 8, cursor: 'pointer', fontWeight: 600 }}>📷 {t.viewReceipt}</button>}
                           <button onClick={() => handleEdit(exp)} style={{ padding: '6px 12px', fontSize: 12, background: '#eff6ff', color: '#1e40af', border: '1px solid #bfdbfe', borderRadius: 8, cursor: 'pointer', fontWeight: 600 }}>✏️ {t.edit}</button>
@@ -1369,7 +1614,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                         </div>
                       </div>
                     )}
-
                     {!isExpanded && (
                       <div style={{ display: 'flex', gap: 4, padding: '6px 16px 10px', justifyContent: 'flex-end' }} className="noPrint">
                         <button onClick={(e) => { e.stopPropagation(); handleEdit(exp); }} style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #e2e8f0', background: 'white', cursor: 'pointer', fontSize: 12 }}>✏️</button>
@@ -1380,7 +1624,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   </div>
                 );
               })}
-
               {totalPages > 1 && (
                 <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 16, padding: '12px 16px', background: 'white', borderRadius: 10, border: '1px solid #e2e8f0', marginTop: 8 }} className="noPrint">
                   <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page === 1} style={{ padding: '8px 16px', borderRadius: 8, border: '1px solid #d1d5db', background: 'white', fontSize: 13, fontWeight: 600, cursor: 'pointer', opacity: page === 1 ? .4 : 1 }}>◀ {t.previous}</button>
@@ -1401,7 +1644,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
               <h3 style={{ margin: 0, fontSize: 18 }}>{editingId ? `✏️ ${t.editExpense}` : `➕ ${t.newExpense}`}</h3>
               <button onClick={resetForm} style={{ width: 36, height: 36, borderRadius: '50%', background: 'rgba(255,255,255,.2)', border: 'none', fontSize: 18, cursor: 'pointer', color: 'white' }}>✕</button>
             </div>
-
             <div style={{ padding: 22, overflowY: 'auto', flex: 1 }}>
               {/* Vehicle / Date / Time */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10, marginBottom: 14 }}>
@@ -1421,7 +1663,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   <input type="time" value={form.expenseTime} onChange={(e) => setField('expenseTime', e.target.value)} style={ST.inp} />
                 </div>
               </div>
-
               {/* Expense Type */}
               <div style={{ marginBottom: 16 }}>
                 <label style={ST.formLabel}>📌 {t.expenseType} *</label>
@@ -1434,7 +1675,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   ))}
                 </div>
               </div>
-
               {/* FUEL */}
               {form.expenseType === 'fuel' && (
                 <div style={{ background: '#fff7ed', border: '2px solid #fdba74', borderRadius: 14, padding: 16, marginBottom: 14 }}>
@@ -1461,7 +1701,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   </div>
                 </div>
               )}
-
               {/* TYRE */}
               {form.expenseType === 'tyre' && (
                 <div style={{ background: '#eff6ff', border: '2px solid #93c5fd', borderRadius: 14, padding: 16, marginBottom: 14 }}>
@@ -1495,7 +1734,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   </div>
                 </div>
               )}
-
               {/* SERVICE */}
               {form.expenseType === 'service' && (
                 <div style={{ background: '#faf5ff', border: '2px solid #c4b5fd', borderRadius: 14, padding: 16, marginBottom: 14 }}>
@@ -1508,7 +1746,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   <div><label style={ST.formLabelSm}>{t.serviceDetails}</label><textarea value={form.serviceDetails} onChange={(e) => setField('serviceDetails', e.target.value)} rows={2} style={{ ...ST.inpSm, resize: 'vertical', fontFamily: 'inherit' }} /></div>
                 </div>
               )}
-
               {/* Amount */}
               <div style={{ marginBottom: 14 }}>
                 <label style={ST.formLabel}>💰 {t.amount} *</label>
@@ -1524,13 +1761,11 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   {hasItems ? `ℹ️ ${t.itemsAutoAmount}` : form.expenseType === 'fuel' && fs.autoAmt > 0 ? `ℹ️ Auto: ${fmtQ(fs.litres)}L x Rs.${fmtC(form.pricePerLitre)} = Rs.${fmtC(fs.autoAmt)}` : `✍️ ${t.manualAmount}`}
                 </div>
               </div>
-
               {/* Description */}
               <div style={{ marginBottom: 14 }}>
                 <label style={ST.formLabel}>📝 {t.description}</label>
                 <input value={form.description} onChange={(e) => setField('description', e.target.value)} style={ST.inp} />
               </div>
-
               {/* Payment */}
               <div style={{ marginBottom: 14 }}>
                 <label style={ST.formLabel}>💳 {t.paymentMethod}</label>
@@ -1542,7 +1777,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   ))}
                 </div>
               </div>
-
               {/* Bank */}
               {needsBank && (
                 <div style={{ marginBottom: 14, padding: 16, borderRadius: 12, background: 'linear-gradient(135deg,#eff6ff,#dbeafe)', border: '2px solid #93c5fd' }}>
@@ -1565,7 +1799,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   )}
                 </div>
               )}
-
               {/* Reference / Supplier */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
                 <div>
@@ -1586,13 +1819,11 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   )}
                 </div>
               </div>
-
               {/* Notes */}
               <div style={{ marginBottom: 14 }}>
                 <label style={ST.formLabelSm}>📋 {t.notes}</label>
                 <textarea value={form.notes} onChange={(e) => setField('notes', e.target.value)} rows={2} style={{ ...ST.inpSm, resize: 'vertical', fontFamily: 'inherit' }} />
               </div>
-
               {/* Items */}
               <div style={{ marginBottom: 16, padding: 14, borderRadius: 12, background: '#fafafc', border: '1px solid #e2e8f0' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
@@ -1634,7 +1865,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   <span>Rs.{fmtC(itemsTotal)}</span>
                 </div>
               </div>
-
               {/* Receipt */}
               <div style={{ marginBottom: 16 }}>
                 <label style={ST.formLabel}>📷 {t.receipt}</label>
@@ -1663,7 +1893,6 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   </>
                 )}
               </div>
-
               {/* Save */}
               <div style={{ display: 'flex', gap: 10 }}>
                 <button onClick={resetForm} style={{ flex: 1, padding: 14, background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 10, fontWeight: 700, fontSize: 15, cursor: 'pointer' }}>{t.cancel}</button>
