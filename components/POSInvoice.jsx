@@ -2,15 +2,16 @@
 // components/POSInvoice.jsx
 // ✅ Ultra-Fast Optimistic Dual-Save (PC Hard Disk + Background Cloud)
 // ✅ 100% True Offline-First Support (IndexedDB + Persistent Cache)
+// ✅ Strict Multi-Tenant Data Isolation (0% Cross-Account Data Leakage)
+// ✅ Free Plan 0% Firebase Quota Protected (Local Dexie + Master JSON)
+// ✅ Pro Plan / Super Admin Firestore Cloud Synchronization
 // ✅ Fast Stock-In / Quick Purchase Direct Integration inside POS
 // ✅ Instant Print (< 0.05s) & Zero-Lag POS Checkout
 // ✅ Offline-First New Customer Creation (PC Hard Disk + Firebase Firestore)
 // ✅ UOM price calculation FIXED — supports both rate and factor fields
-// ✅ Language-aware + Quota-safe & Multi-Tenant Isolated
 // ✅ Direct Click to Customer Detail Page (/customers/view?id=...)
 // ✅ Failsafe Unlock Added (Never stuck on 'loading items' offline)
-// ✅ 3-Way Parity (Dexie + Single JSON + Cloud) Integrated with SyncButton v5.2
-
+// ✅ 3-Way Parity (Dexie + Single JSON + Cloud) Integrated
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { db } from '@/shared/firebase-config';
@@ -18,7 +19,7 @@ import { useUserAuth } from '@/context/UserContext';
 import { localDb } from '@/lib/localDb';
 import {
   collection, onSnapshot, doc, increment, writeBatch,
-  addDoc, setDoc, serverTimestamp, query, where, getDoc, updateDoc
+  setDoc, serverTimestamp, query, where, getDoc, updateDoc
 } from 'firebase/firestore';
 import MobileBarcodeScanner from './MobileBarcodeScanner';
 import InvoiceOutputManager from './InvoiceOutputManager';
@@ -180,12 +181,13 @@ const normalizePhone = (phone) => {
 };
 
 /* ══════════════════════════════════════════════════════════════
-   PERSISTENT CACHE (NO EXPIRY WHEN OFFLINE)
+   PERSISTENT CACHE (USER-SCOPED TO PREVENT CROSS-ACCOUNT LEAK)
    ══════════════════════════════════════════════════════════════ */
-const CACHE_KEY_ITEMS = 'pos_items_cache';
-const CACHE_KEY_CUSTOMERS = 'pos_customers_cache';
+const getCacheKeyItems = (uid) => (uid ? `pos_items_cache_${uid}` : null);
+const getCacheKeyCustomers = (uid) => (uid ? `pos_customers_cache_${uid}` : null);
+
 const saveCache = (key, data) => {
-  if (typeof window === 'undefined' || !data) return;
+  if (typeof window === 'undefined' || !key || !data) return;
   try {
     localStorage.setItem(key, JSON.stringify({ t: Date.now(), d: data }));
   } catch {
@@ -194,8 +196,9 @@ const saveCache = (key, data) => {
     } catch {}
   }
 };
+
 const loadCache = (key) => {
-  if (typeof window === 'undefined') return null;
+  if (typeof window === 'undefined' || !key) return null;
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return null;
@@ -589,8 +592,9 @@ const getCreditSaleInfo = (actualCashReceived, netAmount) => {
   const creditAmount = isCreditSale ? R2(netAmount - actualCashReceived) : 0;
   return { isCreditSale, creditAmount, isFullCredit: actualCashReceived < 1 && netAmount > 0 };
 };
-const buildInvoicePayload = ({ user, snap, invoiceNo, actionType, mode, isFullCredit }) => ({
-  uid: user.uid, customerId: snap.customer.id, customerName: snap.customer.name,
+const buildInvoicePayload = ({ user, activeEmail, snap, invoiceNo, actionType, mode, isFullCredit }) => ({
+  uid: user.uid, userId: user.uid, userEmail: activeEmail || user.email || '',
+  customerId: snap.customer.id, customerName: snap.customer.name,
   customerPhone: snap.customer.phone || '', customerAddress: snap.customer.address || '', invoiceNo,
   items: snap.items.map(i => ({
     itemId: i.itemId, name: i.name, nameSi: i.nameSi || '',
@@ -665,7 +669,7 @@ const applyBatchSourceUpdates = async (fbBatch, batchUpdates) => {
     }
   });
 };
-const buildCashTransactionPayload = ({ user, snap, invoiceId, invoiceNo, mode, actualCashReceived, totalSellingRevenue, totalCost, hasCost, isCreditSale, creditAmount, isFullCredit }) => {
+const buildCashTransactionPayload = ({ user, activeEmail, snap, invoiceId, invoiceNo, mode, actualCashReceived, totalSellingRevenue, totalCost, hasCost, isCreditSale, creditAmount, isFullCredit }) => {
   const now = new Date();
   return {
     type: 'in', category: 'sales', source: mode === 'pos' ? 'pos' : 'invoice',
@@ -690,12 +694,12 @@ const buildCashTransactionPayload = ({ user, snap, invoiceId, invoiceNo, mode, a
         ? `🧾 ${snap.customer.name || 'Cash'} — Rs.${fmt(actualCashReceived)} paid (Credit Rs.${fmt(creditAmount)})`
         : `🧾 ${snap.customer.name || 'Cash'} — Rs.${fmt(actualCashReceived)}`,
     date: now.toISOString().split('T')[0], time: now.toTimeString().slice(0, 5),
-    isAutomatic: true, uid: user.uid, createdAt: serverTimestamp(),
-    timestamp: serverTimestamp(), createdBy: user.email || '',
+    isAutomatic: true, uid: user.uid, userId: user.uid, userEmail: activeEmail || user.email || '',
+    createdAt: serverTimestamp(), timestamp: serverTimestamp(), createdBy: user.email || '',
   };
 };
-const buildOutputInvoicePayload = ({ invoiceId, invoiceNo, user, snap, isFullCredit, actionType, custWithKey }) => ({
-  id: invoiceId, invoiceNo, uid: user.uid,
+const buildOutputInvoicePayload = ({ invoiceId, invoiceNo, user, activeEmail, snap, isFullCredit, actionType, custWithKey }) => ({
+  id: invoiceId, invoiceNo, uid: user.uid, userId: user.uid, userEmail: activeEmail || user.email || '',
   customerId: snap.customer.id, customerName: snap.customer.name,
   customerPhone: snap.customer.phone || '', customerAddress: snap.customer.address || '',
   portalAccessKey: custWithKey?.portalAccessKey || '',
@@ -738,7 +742,14 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     return () => { window.removeEventListener('app-language-change', onLangChange); window.removeEventListener('storage', syncLang); };
   }, [initialLang]);
   const t = TRANSLATIONS[lang] || TRANSLATIONS.si;
-  const { user } = useUserAuth();
+
+  /* ── User & Plan Context Isolation ── */
+  const { user, planStatus } = useUserAuth();
+  const activeUid = user?.uid || '';
+  const activeEmail = (user?.email || '').trim().toLowerCase();
+  const isSuperAdmin = activeEmail === 'wcpriyankara@gmail.com';
+  const isCloudEnabled = Boolean(planStatus?.isCloudEnabled || isSuperAdmin);
+
   const searchParams = useSearchParams();
 
   /* ── Refs ── */
@@ -766,14 +777,11 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   const [viewportWidth, setViewportWidth] = useState(() => typeof window !== 'undefined' ? window.innerWidth : 1024);
   const isSmallMobile = viewportWidth <= 480;
 
-  /* ── Data state ── */
-  const [allItems, setAllItems] = useState(() => loadCache(CACHE_KEY_ITEMS) || []);
-  const [allCustomers, setAllCustomers] = useState(() => loadCache(CACHE_KEY_CUSTOMERS) || []);
+  /* ── Data state (Strictly Isolated by User) ── */
+  const [allItems, setAllItems] = useState([]);
+  const [allCustomers, setAllCustomers] = useState([]);
   const [allSuppliers, setAllSuppliers] = useState([]);
-  const [dataReady, setDataReady] = useState(() => {
-    const ci = loadCache(CACHE_KEY_ITEMS);
-    return !!(ci && ci.length > 0);
-  });
+  const [dataReady, setDataReady] = useState(false);
   const [purchaseSources, setPurchaseSources] = useState({ purchases: [], purchaseInvoices: [], stockIn: [] });
   const [bankAccounts, setBankAccounts] = useState([]);
 
@@ -863,14 +871,38 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     return () => document.removeEventListener('mousedown', h);
   }, []);
 
-  /* ── 🚀 CRITICAL FIX: Instant Offline IndexedDB Loading with Failsafe Unlock ── */
+  /* ── 🚀 STRICT DATA RESET & LOCAL CACHE LOAD ON ACTIVE USER CHANGE ── */
   useEffect(() => {
+    if (!activeUid) {
+      setAllItems([]);
+      setAllCustomers([]);
+      setAllSuppliers([]);
+      setPurchaseSources({ purchases: [], purchaseInvoices: [], stockIn: [] });
+      setBankAccounts([]);
+      setInvoiceItems([]);
+      setSelectedCustomer(null);
+      setDataReady(false);
+      return;
+    }
+
+    const cachedItems = loadCache(getCacheKeyItems(activeUid));
+    if (cachedItems && cachedItems.length > 0) {
+      setAllItems(cachedItems);
+      setDataReady(true);
+    }
+    const cachedCusts = loadCache(getCacheKeyCustomers(activeUid));
+    if (cachedCusts && cachedCusts.length > 0) {
+      setAllCustomers(cachedCusts);
+    }
+  }, [activeUid]);
+
+  /* ── 🚀 CRITICAL FIX: Instant Offline IndexedDB Loading with Strict UID Filtering ── */
+  useEffect(() => {
+    if (!activeUid) return;
     let active = true;
 
-    // Failsafe timer: NEVER let the UI freeze for more than 1.2s offline
     const failsafeTimer = setTimeout(() => {
       if (active) {
-        console.warn('[POSInvoice] Failsafe triggered: Unlocking POS UI');
         setDataReady(true);
       }
     }, 1200);
@@ -882,39 +914,86 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           if (typeof lDb.isOpen === 'function' && !lDb.isOpen()) {
             try { await lDb.open(); } catch {}
           }
-          // 1. Load Items from Hard Disk (IndexedDB) immediately
+          
+          // 1. Items strictly filtered by activeUid / activeEmail
           if (lDb.items) {
             const storedItems = await lDb.items.toArray();
-            if (active && storedItems && storedItems.length > 0) {
-              setAllItems(storedItems);
+            const userItems = (storedItems || []).filter(item => {
+              if (!item) return false;
+              const rUid = String(item.uid || item.userId || '').trim();
+              const rEmail = String(item.userEmail || item.email_owner || '').trim().toLowerCase();
+              return rUid === activeUid || (activeEmail && rEmail && rEmail === activeEmail);
+            });
+            if (active && userItems.length > 0) {
+              setAllItems(userItems);
+              saveCache(getCacheKeyItems(activeUid), userItems);
             }
           }
-          // 2. Load Customers from Hard Disk (IndexedDB) immediately
+
+          // 2. Customers strictly filtered by activeUid / activeEmail
           if (lDb.customers) {
             const storedCusts = await lDb.customers.toArray();
-            if (active && storedCusts && storedCusts.length > 0) {
-              setAllCustomers(storedCusts);
+            const userCusts = (storedCusts || []).filter(c => {
+              if (!c) return false;
+              const rUid = String(c.uid || c.userId || '').trim();
+              const rEmail = String(c.userEmail || c.email_owner || '').trim().toLowerCase();
+              return rUid === activeUid || (activeEmail && rEmail && rEmail === activeEmail);
+            });
+            if (active && userCusts.length > 0) {
+              setAllCustomers(userCusts);
+              saveCache(getCacheKeyCustomers(activeUid), userCusts);
             }
           }
-          // 3. Load Suppliers from Hard Disk
+
+          // 3. Suppliers strictly filtered by activeUid / activeEmail
           if (lDb.suppliers) {
             const storedSupps = await lDb.suppliers.toArray();
-            if (active && storedSupps && storedSupps.length > 0) {
-              setAllSuppliers(storedSupps);
+            const userSupps = (storedSupps || []).filter(s => {
+              if (!s) return false;
+              const rUid = String(s.uid || s.userId || '').trim();
+              const rEmail = String(s.userEmail || s.email_owner || '').trim().toLowerCase();
+              return rUid === activeUid || (activeEmail && rEmail && rEmail === activeEmail);
+            });
+            if (active && userSupps.length > 0) {
+              setAllSuppliers(userSupps);
+            }
+          }
+
+          // 4. Purchases strictly filtered
+          if (lDb.purchases) {
+            const storedPurchases = await lDb.purchases.toArray();
+            const userPurchases = (storedPurchases || []).filter(p => {
+              if (!p) return false;
+              const rUid = String(p.uid || p.userId || '').trim();
+              return rUid === activeUid;
+            });
+            if (active && userPurchases.length > 0) {
+              setPurchaseSources(prev => ({
+                ...prev,
+                purchases: userPurchases
+              }));
             }
           }
         }
 
-        // 4. Check Electron Single JSON Offline Cache Bridge
+        // 5. Electron bridge offline data isolation
         if (typeof window !== 'undefined' && window.electronAPI?.getOfflineData) {
           try {
             const offData = await window.electronAPI.getOfflineData();
             if (offData && active) {
               if (Array.isArray(offData.items) && offData.items.length > 0) {
-                setAllItems(prev => prev.length ? prev : offData.items);
+                const uItems = offData.items.filter(i => {
+                  const rUid = String(i.uid || i.userId || '').trim();
+                  return rUid === activeUid;
+                });
+                if (uItems.length > 0) setAllItems(uItems);
               }
               if (Array.isArray(offData.customers) && offData.customers.length > 0) {
-                setAllCustomers(prev => prev.length ? prev : offData.customers);
+                const uCusts = offData.customers.filter(c => {
+                  const rUid = String(c.uid || c.userId || '').trim();
+                  return rUid === activeUid;
+                });
+                if (uCusts.length > 0) setAllCustomers(uCusts);
               }
             }
           } catch (e) {}
@@ -934,35 +1013,42 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       active = false;
       clearTimeout(failsafeTimer);
     };
-  }, []);
+  }, [activeUid, activeEmail]);
 
-  /* ── Firestore Listeners & Offline-Sync Bridge ── */
+  /* ── Firestore Listeners & 0% Free Quota Enforcement ── */
   useEffect(() => {
-    if (!user?.uid) return;
+    if (!activeUid) return;
+
+    // Free plan users consume 0% Firebase quota
+    if (!isCloudEnabled) {
+      setDataReady(true);
+      return;
+    }
+
     const unsubs = [];
     const lDb = localDb?.default || localDb;
 
     // Items Listener & LocalDb Auto-Persist
-    unsubs.push(onSnapshot(query(collection(db, 'items'), where('uid', '==', user.uid)), s => {
+    unsubs.push(onSnapshot(query(collection(db, 'items'), where('uid', '==', activeUid)), s => {
       if (!isMountedRef.current) return;
       const data = s.docs.map(d => ({ id: d.id, ...d.data() }));
       setAllItems(data);
       setDataReady(true);
-      saveCache(CACHE_KEY_ITEMS, data);
+      saveCache(getCacheKeyItems(activeUid), data);
       if (lDb?.items) {
         lDb.items.bulkPut(data).catch(() => {});
       }
     }, (err) => {
       console.warn('[POSInvoice] Offline mode active for Items:', err.message);
-      setDataReady(true); // Unlock UI even if Firestore errors offline
+      setDataReady(true);
     }));
 
     // Customers Listener & LocalDb Auto-Persist
-    unsubs.push(onSnapshot(query(collection(db, 'customers'), where('uid', '==', user.uid)), s => {
+    unsubs.push(onSnapshot(query(collection(db, 'customers'), where('uid', '==', activeUid)), s => {
       if (!isMountedRef.current) return;
       const data = s.docs.map(d => ({ id: d.id, ...d.data() }));
       setAllCustomers(data);
-      saveCache(CACHE_KEY_CUSTOMERS, data);
+      saveCache(getCacheKeyCustomers(activeUid), data);
       if (lDb?.customers) {
         lDb.customers.bulkPut(data).catch(() => {});
       }
@@ -971,7 +1057,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     }));
 
     // Suppliers Listener
-    unsubs.push(onSnapshot(query(collection(db, 'suppliers'), where('uid', '==', user.uid)), snap => {
+    unsubs.push(onSnapshot(query(collection(db, 'suppliers'), where('uid', '==', activeUid)), snap => {
       if (!isMountedRef.current) return;
       const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       setAllSuppliers(data);
@@ -981,37 +1067,41 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     }, () => {}));
 
     // Bank Accounts Listener
-    unsubs.push(onSnapshot(collection(db, `users/${user.uid}/bankAccounts`), snap => {
+    unsubs.push(onSnapshot(collection(db, `users/${activeUid}/bankAccounts`), snap => {
       if (!isMountedRef.current) return;
       const accs = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(a => a.isActive !== false);
       setBankAccounts(accs);
       setSelectedBankAccountId(prev => prev || (accs[0]?.id ?? ''));
     }, () => {}));
 
-    try { unsubs.push(onSnapshot(query(collection(db, `shops/${user.uid}/pfis`), where('status', '==', 'confirmed')), snap => { if (isMountedRef.current) setApprovedCount(snap.size); }, () => {})); } catch {}
-    try { unsubs.push(onSnapshot(query(collection(db, `shops/${user.uid}/pfis`), where('status', '==', 'pending')), snap => { if (isMountedRef.current) setPendingOrderCount(snap.size); }, () => {})); } catch {}
+    try { unsubs.push(onSnapshot(query(collection(db, `shops/${activeUid}/pfis`), where('status', '==', 'confirmed')), snap => { if (isMountedRef.current) setApprovedCount(snap.size); }, () => {})); } catch {}
+    try { unsubs.push(onSnapshot(query(collection(db, `shops/${activeUid}/pfis`), where('status', '==', 'pending')), snap => { if (isMountedRef.current) setPendingOrderCount(snap.size); }, () => {})); } catch {}
 
     const batchTimer = setTimeout(() => {
       ['purchases', 'purchaseInvoices', 'stockIn'].forEach(col => {
-        unsubs.push(onSnapshot(query(collection(db, col), where('uid', '==', user.uid)), snap => {
+        unsubs.push(onSnapshot(query(collection(db, col), where('uid', '==', activeUid)), snap => {
           if (isMountedRef.current) setPurchaseSources(prev => ({ ...prev, [col]: snap.docs.map(d => ({ id: d.id, ...d.data() })) }));
         }, () => {}));
       });
     }, 1500);
 
     return () => { unsubs.forEach(u => u()); clearTimeout(batchTimer); };
-  }, [user?.uid]);
+  }, [activeUid, isCloudEnabled]);
 
-  /* ── 🚀 BACKGROUND AUTO-SYNC ON NETWORK RECONNECT ── */
+  /* ── 🚀 SECURE BACKGROUND AUTO-SYNC ON NETWORK RECONNECT ── */
   useEffect(() => {
     const handleOnlineSync = async () => {
-      if (!user?.uid || !navigator.onLine) return;
+      if (!activeUid || !navigator.onLine || !isCloudEnabled) return;
       const lDb = localDb?.default || localDb;
       if (!lDb?.invoices) return;
-
       try {
         const unsyncedInvs = await lDb.invoices
-          .filter(i => i.synced === 0 || i.synced === false || i._synced === false || i._isPendingSync === true)
+          .filter(i => {
+            if (!i) return false;
+            const rUid = String(i.uid || i.userId || '').trim();
+            if (rUid && rUid !== activeUid) return false;
+            return (i.synced === 0 || i.synced === false || i._synced === false || i._isPendingSync === true);
+          })
           .toArray();
 
         if (unsyncedInvs.length > 0) {
@@ -1025,7 +1115,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
             batch.set(doc(db, 'invoices', String(inv.id)), clean, { merge: true });
           }
           await batch.commit();
-
           for (const inv of unsyncedInvs) {
             await lDb.invoices.update(inv.id, {
               synced: 1,
@@ -1041,10 +1130,9 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         console.warn('[POSInvoice] Reconnect background sync deferred:', e);
       }
     };
-
     window.addEventListener('online', handleOnlineSync);
     return () => window.removeEventListener('online', handleOnlineSync);
-  }, [user?.uid, showToast]);
+  }, [activeUid, isCloudEnabled, showToast]);
 
   /* ── Line calculation ── */
   const calcLineTotals = useCallback((item) => {
@@ -1053,7 +1141,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const yp = Math.max(0, R2(sp - da));
     return { ...item, sellingPrice: sp, qty: q, discAmount: da, yourPrice: yp, lineTotal: R2(yp * q) };
   }, []);
-
   const applyAllocations = useCallback((draft) => {
     const batches = Array.isArray(draft?.allBatches) ? draft.allBatches : [];
     const f = Math.max(0.0001, R2(draft?.uomFactor || 1));
@@ -1062,7 +1149,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const costTotal = R2(allocations.reduce((s, a) => s + R2(a.buyingNetPrice) * R2(a.allocatedQty), 0));
     return { ...draft, batchAllocations: allocations, allocatedQty: allocated, allocationShortage: shortage, allocatedCostTotal: costTotal, avgBatchCost: allocated > 0 ? R2(costTotal / allocated) : 0, selectedBatch: allocations[0] || null };
   }, []);
-
   const applyBatchSellingTotals = useCallback((line) => {
     const qtyDisplay = R2(line?.qty || 0), f = Math.max(0.0001, R2(line?.uomFactor || 1));
     const allocations = Array.isArray(line?.batchAllocations) ? line.batchAllocations : [];
@@ -1075,7 +1161,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     });
     return { ...line, batchAllocations: pa, sellingPrice: sp, yourPrice: yp, discAmount: da, lineTotal: lt, discountPercent: R2(line?.discountPercent || 0), mixedBatchPricing: false, selectedBatch: pa[0] || line?.selectedBatch || null, preferredBatchId: line?.preferredBatchId || pa[0]?.batchId || '' };
   }, []);
-
   const enrichLine = useCallback((draft) => {
     try { if (!draft) return draft; let line = calcLineTotals({ ...draft }); line = applyAllocations(line); line = applyBatchSellingTotals(line); return line; }
     catch { return draft ? calcLineTotals(draft) : draft; }
@@ -1086,16 +1171,41 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     return invoiceItems.filter(item => item && typeof item === 'object' && item.itemId);
   }, [invoiceItems]);
 
+  /* ── User-Isolated Lists (Airtight Memory Filter) ── */
+  const userScopedItems = useMemo(() => {
+    if (!activeUid) return [];
+    return allItems.filter(i => {
+      if (!i) return false;
+      const recUid = String(i.uid || i.userId || '').trim();
+      const recEmail = String(i.userEmail || i.email_owner || '').trim().toLowerCase();
+      if (recUid === activeUid) return true;
+      if (activeEmail && recEmail && recEmail === activeEmail) return true;
+      return false;
+    });
+  }, [allItems, activeUid, activeEmail]);
+
+  const userScopedCustomers = useMemo(() => {
+    if (!activeUid) return [];
+    return allCustomers.filter(c => {
+      if (!c) return false;
+      const recUid = String(c.uid || c.userId || '').trim();
+      const recEmail = String(c.userEmail || c.email_owner || '').trim().toLowerCase();
+      if (recUid === activeUid) return true;
+      if (activeEmail && recEmail && recEmail === activeEmail) return true;
+      return false;
+    });
+  }, [allCustomers, activeUid, activeEmail]);
+
   /* ── Stock ── */
   const getItemTotalStock = useCallback((itemOrId) => {
     try {
       if (!itemOrId) return 0;
       const itemId = typeof itemOrId === 'string' ? itemOrId : (itemOrId?.id || itemOrId?.itemId || '');
       if (!itemId) return 0;
-      const live = typeof itemOrId === 'object' ? itemOrId : allItems.find(i => i.id === itemId);
+      const live = typeof itemOrId === 'object' ? itemOrId : userScopedItems.find(i => i.id === itemId);
       return live ? getDocStock(live) : 0;
     } catch { return 0; }
-  }, [allItems]);
+  }, [userScopedItems]);
 
   const getAvailableStock = useCallback((itemId, excludeKey = null) => {
     const total = getItemTotalStock(itemId);
@@ -1111,7 +1221,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
 
   /* ── Auto enrich ── */
   useEffect(() => {
-    if (!allItems.length && !Object.values(purchaseSources).some(a => a.length > 0)) return;
+    if (!userScopedItems.length && !Object.values(purchaseSources).some(a => a.length > 0)) return;
     if (enrichTimerRef.current) clearTimeout(enrichTimerRef.current);
     enrichTimerRef.current = setTimeout(() => {
       setInvoiceItems(prev => {
@@ -1119,7 +1229,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         const updated = prev.map(inv => {
           if (!inv || typeof inv !== 'object') return inv;
           try {
-            const fi = allItems.find(i => i.id === inv.itemId) || inv.originalItem;
+            const fi = userScopedItems.find(i => i.id === inv.itemId) || inv.originalItem;
             return enrichLine({ ...inv, maxStock: getItemTotalStock(inv.itemId), originalItem: fi, allBatches: extractBatches(inv.itemId, purchaseSources) });
           } catch { return inv; }
         });
@@ -1131,11 +1241,11 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       });
     }, 300);
     return () => { if (enrichTimerRef.current) clearTimeout(enrichTimerRef.current); };
-  }, [allItems, purchaseSources, getItemTotalStock, enrichLine]);
+  }, [userScopedItems, purchaseSources, getItemTotalStock, enrichLine]);
 
   /* ── Load approved order ── */
   useEffect(() => {
-    if (orderLoaded || !dataReady || !allItems.length) return;
+    if (orderLoaded || !dataReady || !userScopedItems.length) return;
     const orderId = searchParams.get('orderId');
     if (!orderId) { setOrderLoaded(true); return; }
     let orderData = null;
@@ -1144,14 +1254,14 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     try { sessionStorage.removeItem('approved_order'); } catch {}
     if (orderData.customerName || orderData.customerPhone) {
       const phone = (orderData.customerPhone || '').trim(), name = (orderData.customerName || '').trim();
-      const matched = allCustomers.find(c => { if (phone && c.phone && normalizePhone(c.phone) === normalizePhone(phone)) return true; if (name && c.name && c.name.toLowerCase() === name.toLowerCase()) return true; return false; });
+      const matched = userScopedCustomers.find(c => { if (phone && c.phone && normalizePhone(c.phone) === normalizePhone(phone)) return true; if (name && c.name && c.name.toLowerCase() === name.toLowerCase()) return true; return false; });
       if (matched) setSelectedCustomer(matched);
       else if (name) setSelectedCustomer({ id: 'TEMP_ORDER_CUSTOMER', name, phone, address: '', currentBalance: 0 });
     }
     const orderItems = (orderData.items || []).filter(i => !i.outOfStock);
     const loadedItems = [];
     for (const oi of orderItems) {
-      const li = allItems.find(i => { if (oi.itemId && i.id === oi.itemId) return true; const oN = (oi.name || '').toLowerCase(), oS = (oi.sinhalaName || '').toLowerCase(); if (oN && i.name && i.name.toLowerCase() === oN) return true; if (oS && i.sinhalaName && i.sinhalaName.toLowerCase() === oS) return true; return false; });
+      const li = userScopedItems.find(i => { if (oi.itemId && i.id === oi.itemId) return true; const oN = (oi.name || '').toLowerCase(), oS = (oi.sinhalaName || '').toLowerCase(); if (oN && i.name && i.name.toLowerCase() === oN) return true; if (oS && i.sinhalaName && i.sinhalaName.toLowerCase() === oS) return true; return false; });
       if (!li) continue;
       const qty = R2(oi.qty || 1), batches = extractBatches(li.id, purchaseSources);
       const iu = getItemAvailableUnits(li), bu = getBaseUnit(li) || 'unit';
@@ -1173,7 +1283,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     if (loadedItems.length > 0) { setInvoiceItems(loadedItems); showToast(`✅ ${t.orderLoaded} ${loadedItems.length}`); }
     else showToast(t.orderItemsNotFound);
     setOrderLoaded(true);
-  }, [searchParams, orderLoaded, dataReady, allItems, allCustomers, purchaseSources, enrichLine, getItemTotalStock, showToast, t]);
+  }, [searchParams, orderLoaded, dataReady, userScopedItems, userScopedCustomers, purchaseSources, enrichLine, getItemTotalStock, showToast, t]);
 
   /* ── Auto-focus qty ── */
   useEffect(() => {
@@ -1189,7 +1299,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   const openQuickBuy = useCallback((item, needQty = 1) => {
     if (!item) return;
     const itemId = item.id || item.itemId;
-    const liveItem = allItems.find(i => i.id === itemId) || item;
+    const liveItem = userScopedItems.find(i => i.id === itemId) || item;
     const lastBP = getLastBatchPrice(itemId, purchaseSources, 'retail');
     const cost = lastBP?.buyingNet || liveItem.costPrice || liveItem.buyingNetPrice || 0;
     const sell = lastBP?.original || getOriginalPrice(liveItem, 'retail') || 0;
@@ -1201,10 +1311,10 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     setQuickBuySupplierId(allSuppliers.length > 0 ? allSuppliers[0].id : '');
     setQuickBuyPayment('cash');
     setQuickBuyAutoAdd(true);
-  }, [allItems, allSuppliers, purchaseSources]);
+  }, [userScopedItems, allSuppliers, purchaseSources]);
 
   const handleQuickBuySave = async () => {
-    if (!quickBuyItem || quickBuySaving) return;
+    if (!quickBuyItem || quickBuySaving || !activeUid) return;
     const qtyNum = R2(quickBuyQty);
     if (qtyNum <= 0) {
       showToast('⚠️ කරුණාකර වලංගු ප්‍රමාණයක් ඇතුළත් කරන්න');
@@ -1212,7 +1322,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     }
     setQuickBuySaving(true);
     const lDb = localDb?.default || localDb;
-
     try {
       const now = new Date();
       const dateStr = now.toISOString();
@@ -1240,8 +1349,9 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       const purchaseDoc = {
         id: purchaseId,
         docId: purchaseId,
-        uid: user.uid,
-        userId: user.uid,
+        uid: activeUid,
+        userId: activeUid,
+        userEmail: activeEmail,
         refNo: refNo,
         supplierName: quickBuySupplier || 'Cash / Local Supplier',
         supplierId: quickBuySupplierId || 'LOCAL_DIRECT',
@@ -1255,7 +1365,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         paidAmount: quickBuyPayment === 'credit' ? 0 : totalAmount,
         balanceAmount: quickBuyPayment === 'credit' ? totalAmount : 0,
         warehouse: 'Main_Store',
-        createdBy: user.email || 'POS Cashier',
+        createdBy: activeEmail || 'POS Cashier',
         isQuickPurchase: true,
         synced: 0,
         _synced: false,
@@ -1273,6 +1383,9 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       const newStock = R2(curStock + qtyNum);
       const updatedLocalItem = {
         ...(existingItem || quickBuyItem),
+        uid: activeUid,
+        userId: activeUid,
+        userEmail: activeEmail,
         stock: newStock,
         currentStock: newStock,
         costPrice: costNum > 0 ? costNum : (existingItem?.costPrice || 0),
@@ -1290,6 +1403,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       if (lDb?.items) {
         await lDb.items.put(updatedLocalItem);
       }
+
       // Update supplier debt in localDb if credit purchase
       if (quickBuyPayment === 'credit' && quickBuySupplierId && lDb?.suppliers) {
         const supp = await lDb.suppliers.get(quickBuySupplierId);
@@ -1347,50 +1461,48 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         });
       }
 
-      // Debounced save to universal Single JSON backup
-      autoSaveSingleJsonDebounced(user.uid);
-
+      autoSaveSingleJsonDebounced?.(activeUid, activeEmail, 300);
       showToast(`⚡ ${t.quickBuySuccess}`);
       setQuickBuyItem(null);
 
-      // Background cloud sync
-      (async () => {
-        if (!navigator.onLine) return;
-        try {
-          const cloudPurchDoc = {
-            ...purchaseDoc,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          };
-          delete cloudPurchDoc.synced;
-          delete cloudPurchDoc._synced;
-          delete cloudPurchDoc._isPendingSync;
-          delete cloudPurchDoc._localSaved;
-
-          await setDoc(doc(db, 'purchases', purchaseId), cloudPurchDoc);
-          await updateDoc(doc(db, 'items', quickBuyItem.id), {
-            stock: increment(qtyNum),
-            currentStock: increment(qtyNum),
-            'stocks.Main_Store': increment(qtyNum),
-            retailPrice: sellNum,
-            sellingPriceRetail: sellNum,
-            costPrice: costNum,
-            updatedAt: serverTimestamp()
-          });
-          if (quickBuyPayment === 'credit' && quickBuySupplierId) {
-            await updateDoc(doc(db, 'suppliers', quickBuySupplierId), {
-              currentBalance: increment(totalAmount),
-              totalPurchases: increment(totalAmount),
+      // Background cloud sync strictly gated for Pro / Admin
+      if (isCloudEnabled && navigator.onLine) {
+        (async () => {
+          try {
+            const cloudPurchDoc = {
+              ...purchaseDoc,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp()
+            };
+            delete cloudPurchDoc.synced;
+            delete cloudPurchDoc._synced;
+            delete cloudPurchDoc._isPendingSync;
+            delete cloudPurchDoc._localSaved;
+            await setDoc(doc(db, 'purchases', purchaseId), cloudPurchDoc);
+            await updateDoc(doc(db, 'items', quickBuyItem.id), {
+              stock: increment(qtyNum),
+              currentStock: increment(qtyNum),
+              'stocks.Main_Store': increment(qtyNum),
+              retailPrice: sellNum,
+              sellingPriceRetail: sellNum,
+              costPrice: costNum,
               updatedAt: serverTimestamp()
             });
+            if (quickBuyPayment === 'credit' && quickBuySupplierId) {
+              await updateDoc(doc(db, 'suppliers', quickBuySupplierId), {
+                currentBalance: increment(totalAmount),
+                totalPurchases: increment(totalAmount),
+                updatedAt: serverTimestamp()
+              });
+            }
+            if (lDb?.purchases) {
+              await lDb.purchases.update(purchaseId, { synced: 1, _synced: true, _isPendingSync: false, _localSaved: false });
+            }
+          } catch (cloudErr) {
+            console.warn('[POSInvoice] Background Cloud Quick Purchase sync queued:', cloudErr.message);
           }
-          if (lDb?.purchases) {
-            await lDb.purchases.update(purchaseId, { synced: 1, _synced: true, _isPendingSync: false, _localSaved: false });
-          }
-        } catch (cloudErr) {
-          console.warn('[POSInvoice] Background Cloud Quick Purchase sync queued:', cloudErr.message);
-        }
-      })();
+        })();
+      }
     } catch (e) {
       console.error('[POSInvoice] Quick Purchase error:', e);
       showToast(`❌ Quick Purchase Error: ${e.message}`);
@@ -1446,11 +1558,11 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const c = code.trim(), now = Date.now();
     if (c === lastScannedRef.current && now - lastScannedTimeRef.current < 2000) return;
     lastScannedRef.current = c; lastScannedTimeRef.current = now;
-    const item = allItems.find(i => i.barcode?.trim().toLowerCase() === c.toLowerCase() || i.itemCode?.trim().toLowerCase() === c.toLowerCase());
+    const item = userScopedItems.find(i => i.barcode?.trim().toLowerCase() === c.toLowerCase() || i.itemCode?.trim().toLowerCase() === c.toLowerCase());
     if (item) { addItemToInvoice(item); setLastScannedDisplay(`✅ ${item.name}`); }
     else { setLastScannedDisplay(`❌ ${c}`); showToast(`❌ ${t.barcodeNotFound}: ${c}`); }
     setTimeout(() => setLastScannedDisplay(''), 2500);
-  }, [allItems, addItemToInvoice, showToast, t]);
+  }, [userScopedItems, addItemToInvoice, showToast, t]);
 
   useEffect(() => {
     let buf = '', timer = null, lastKey = 0;
@@ -1561,25 +1673,25 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     delete qtyInputRefs.current[key];
   }, []);
 
-  /* ── Filters ── */
+  /* ── Strictly User-Scoped Filters ── */
   const filteredItems = useMemo(() => {
     const s = itemSearch.toLowerCase().trim(); if (!s) return [];
-    return allItems.filter(i => {
+    return userScopedItems.filter(i => {
       const x = [i.name, i.sinhalaName, i.itemCode, i.barcode, getRack(i)].filter(Boolean).join(' ').toLowerCase();
       return s.split(/\s+/).every(w => x.includes(w));
     }).slice(0, 50);
-  }, [allItems, itemSearch]);
+  }, [userScopedItems, itemSearch]);
 
   const filteredCustomers = useMemo(() => {
-    const raw = customerSearch.trim(); if (!raw) return allCustomers.slice(0, 20);
+    const raw = customerSearch.trim(); if (!raw) return userScopedCustomers.slice(0, 20);
     const lower = raw.toLowerCase(), terms = lower.split(/\s+/);
     const isDigits = /^[\d\+\s\-]+$/.test(raw), normSearch = normalizePhone(raw);
-    return allCustomers.filter(c => {
+    return userScopedCustomers.filter(c => {
       if (isDigits && c.phone) { const nc = normalizePhone(c.phone); if (nc.includes(normSearch)) return true; }
       const tx = [c.name, c.phone].filter(Boolean).join(' ').toLowerCase();
       return terms.every(term => tx.includes(term));
     }).slice(0, 20);
-  }, [allCustomers, customerSearch]);
+  }, [userScopedCustomers, customerSearch]);
 
   /* ── Totals ── */
   const subTotal = useMemo(() => R2(safeInvoiceItems.reduce((s, i) => s + R2(i?.sellingPrice) * R2(i?.qty), 0)), [safeInvoiceItems]);
@@ -1600,7 +1712,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     setNewCustomer({ name: isPhone ? '' : txt, phone: phonePrefill, address: '', creditLimit: 0, profilePicture: '' });
     setShowNewCustomerModal(true); setShowCustomerDropdown(false); setCustomerSearch('');
   }, []);
-
   const handlePickContact = async () => {
     const contact = await pickContactFromPhone();
     if (!contact) { showToast(t.contactsNotSupported); return; }
@@ -1608,21 +1719,19 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     setNewCustomer(prev => ({ ...prev, name: contact.name || prev.name, phone: contact.phone || prev.phone, profilePicture: rp || prev.profilePicture }));
     if (contact.name || contact.phone) showToast(`✅ ${contact.name || 'Contact'} loaded!`);
   };
-
   const handlePhotoCapture = async (e) => {
     const file = e.target.files?.[0]; if (!file) return;
     try { const b64 = await blobToBase64(file), resized = await resizeImage(b64, 200); setNewCustomer(prev => ({ ...prev, profilePicture: resized })); }
     catch { showToast(t.imageError); }
   };
 
-  /* ── Offline-First New Customer Creation ── */
+  /* ── Offline-First New Customer Creation with Strict UID Isolation ── */
   const handleCreateCustomer = async () => {
-    if (!newCustomer.name?.trim() || !newCustomer.phone?.trim()) {
+    if (!newCustomer.name?.trim() || !newCustomer.phone?.trim() || !activeUid) {
       return showToast('⚠️ Name + Phone required');
     }
     setSaving(true);
     const lDb = localDb?.default || localDb;
-
     try {
       const customerId = doc(collection(db, 'customers')).id;
       const now = new Date();
@@ -1630,8 +1739,9 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       const customerPayload = {
         id: customerId,
         docId: customerId,
-        uid: user.uid,
-        userId: user.uid,
+        uid: activeUid,
+        userId: activeUid,
+        userEmail: activeEmail,
         name: newCustomer.name.trim(),
         phone: newCustomer.phone.trim(),
         address: newCustomer.address?.trim() || '',
@@ -1649,48 +1759,49 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       if (lDb?.customers) {
         await lDb.customers.put(customerPayload);
       }
-
       const createdCustObj = { ...customerPayload };
       setAllCustomers(prev => [createdCustObj, ...prev]);
       setSelectedCustomer(createdCustObj);
       setShowNewCustomerModal(false);
       setNewCustomer({ name: '', phone: '+94', address: '', creditLimit: 0, profilePicture: '' });
       showToast(t.customerCreated);
-
+      
       try {
-        const curCache = loadCache(CACHE_KEY_CUSTOMERS) || [];
-        saveCache(CACHE_KEY_CUSTOMERS, [createdCustObj, ...curCache]);
+        const curCache = loadCache(getCacheKeyCustomers(activeUid)) || [];
+        saveCache(getCacheKeyCustomers(activeUid), [createdCustObj, ...curCache]);
       } catch {}
 
-      // Save to Single JSON and Electron bridge
-      autoSaveSingleJsonDebounced(user.uid);
+      autoSaveSingleJsonDebounced?.(activeUid, activeEmail, 300);
       if (typeof window !== 'undefined' && window.electronAPI?.saveCustomerToJson) {
         window.electronAPI.saveCustomerToJson(customerPayload);
       }
 
-      // Background Firestore push
-      (async () => {
-        if (!navigator.onLine) return;
-        try {
-          const cloudDoc = {
-            uid: customerPayload.uid,
-            name: customerPayload.name,
-            phone: customerPayload.phone,
-            address: customerPayload.address,
-            creditLimit: customerPayload.creditLimit,
-            currentBalance: 0,
-            profilePicture: customerPayload.profilePicture,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          };
-          await setDoc(doc(db, 'customers', customerId), cloudDoc);
-          if (lDb?.customers) {
-            await lDb.customers.update(customerId, { synced: 1, _synced: true, _isPendingSync: false, _localSaved: false });
+      // Background Firestore push (Pro / Admin only)
+      if (isCloudEnabled && navigator.onLine) {
+        (async () => {
+          try {
+            const cloudDoc = {
+              uid: customerPayload.uid,
+              userId: customerPayload.userId,
+              userEmail: customerPayload.userEmail,
+              name: customerPayload.name,
+              phone: customerPayload.phone,
+              address: customerPayload.address,
+              creditLimit: customerPayload.creditLimit,
+              currentBalance: 0,
+              profilePicture: customerPayload.profilePicture,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp()
+            };
+            await setDoc(doc(db, 'customers', customerId), cloudDoc);
+            if (lDb?.customers) {
+              await lDb.customers.update(customerId, { synced: 1, _synced: true, _isPendingSync: false, _localSaved: false });
+            }
+          } catch (cloudErr) {
+            console.warn('[POSInvoice] Background Cloud Customer Sync deferred:', cloudErr.message);
           }
-        } catch (cloudErr) {
-          console.warn('[POSInvoice] Background Cloud Customer Sync deferred:', cloudErr.message);
-        }
-      })();
+        })();
+      }
     } catch (e) {
       console.error('[POSInvoice] Offline Customer save error:', e);
       showToast(`❌ Error: ${e.message}`);
@@ -1711,7 +1822,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
 
   /* ── Save Invoice (Optimistic Dual-Save & Instant Print) ── */
   const handleSaveInvoice = useCallback(async (actionType) => {
-    if (!safeInvoiceItems.length || savingRef.current) return;
+    if (!safeInvoiceItems.length || savingRef.current || !activeUid) return;
     
     if (paymentMethod === 'etransfer' && !selectedBankAccountId) {
       return showToast(t.selectBankPlease);
@@ -1722,7 +1833,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     savingRef.current = true;
     setSaving(true);
     const lDb = localDb?.default || localDb;
-
     const snap = snapshotInvoiceState({
       safeInvoiceItems, selectedCustomer, finalNetAmount, payAmount,
       balance, paymentMethod, subTotal, billDiscountPercent, billDiscount,
@@ -1743,7 +1853,8 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       const outputPayload = buildOutputInvoicePayload({
         invoiceId,
         invoiceNo,
-        user,
+        user: { uid: activeUid, email: activeEmail },
+        activeEmail,
         snap,
         isFullCredit,
         actionType,
@@ -1751,15 +1862,15 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       });
       setOutputInvoice(outputPayload);
     }
-
     try {
       if (lDb) {
         const localInvoiceData = {
           id: invoiceId,
           docId: invoiceId,
           invoiceNo,
-          uid: user.uid,
-          userId: user.uid,
+          uid: activeUid,
+          userId: activeUid,
+          userEmail: activeEmail,
           customerId: snap.customer.id,
           customerName: snap.customer.name,
           customerPhone: snap.customer.phone || '',
@@ -1821,8 +1932,9 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
             docId: `ctx_${invoiceId}`,
             invoiceId,
             invoiceNo,
-            uid: user.uid,
-            userId: user.uid,
+            uid: activeUid,
+            userId: activeUid,
+            userEmail: activeEmail,
             type: 'in',
             category: 'sales',
             amount: actualCashReceived,
@@ -1836,8 +1948,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           });
         }
 
-        // Universal Single JSON Auto-Save & Electron File Save
-        autoSaveSingleJsonDebounced(user.uid);
+        autoSaveSingleJsonDebounced?.(activeUid, activeEmail, 300);
         if (typeof window !== 'undefined' && window.electronAPI?.saveInvoiceToJson) {
           window.electronAPI.saveInvoiceToJson(localInvoiceData);
         }
@@ -1845,77 +1956,77 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     } catch (diskErr) {
       console.warn('[POSInvoice] Immediate disk save warning:', diskErr);
     }
-
     clearForm();
     showToast(`✅ ${t.successMsg}`);
     savingRef.current = false;
     setSaving(false);
 
-    // Background Cloud Sync
-    (async () => {
-      if (!navigator.onLine) return;
-      try {
-        const fbBatch = writeBatch(db);
-        const invDocRef = doc(collection(db, actionType === 'draft' ? 'drafts' : 'invoices'), invoiceId);
-        fbBatch.set(invDocRef, buildInvoicePayload({ user, snap, invoiceNo, actionType, mode, isFullCredit }));
-        
-        if (actionType !== 'draft') {
-          Object.entries(deductions).forEach(([id, qty]) => {
-            fbBatch.update(doc(db, 'items', id), {
-              stock: increment(-qty),
-              currentStock: increment(-qty),
-              'stocks.Main_Store': increment(-qty)
-            });
-          });
+    // Background Cloud Sync (Strictly for Pro / Admin)
+    if (isCloudEnabled && navigator.onLine) {
+      (async () => {
+        try {
+          const fbBatch = writeBatch(db);
+          const invDocRef = doc(collection(db, actionType === 'draft' ? 'drafts' : 'invoices'), invoiceId);
+          fbBatch.set(invDocRef, buildInvoicePayload({ user: { uid: activeUid, email: activeEmail }, activeEmail, snap, invoiceNo, actionType, mode, isFullCredit }));
           
-          await applyBatchSourceUpdates(fbBatch, batchUpdates);
-          
-          if (isPersistedCustomer(snap.customer) && snap.balance < -0.01) {
-            fbBatch.update(doc(db, 'customers', snap.customer.id), {
-              currentBalance: increment(Math.abs(snap.balance))
+          if (actionType !== 'draft') {
+            Object.entries(deductions).forEach(([id, qty]) => {
+              fbBatch.update(doc(db, 'items', id), {
+                stock: increment(-qty),
+                currentStock: increment(-qty),
+                'stocks.Main_Store': increment(-qty)
+              });
             });
+            
+            await applyBatchSourceUpdates(fbBatch, batchUpdates);
+            
+            if (isPersistedCustomer(snap.customer) && snap.balance < -0.01) {
+              fbBatch.update(doc(db, 'customers', snap.customer.id), {
+                currentBalance: increment(Math.abs(snap.balance))
+              });
+            }
+            
+            if (snap.paymentMethod === 'etransfer' && snap.bankAccountId && snap.bankAccount) {
+              fbBatch.update(doc(db, `users/${activeUid}/bankAccounts`, snap.bankAccountId), {
+                currentBalance: increment(R2(snap.payAmount)),
+                updatedAt: serverTimestamp()
+              });
+              fbBatch.set(doc(collection(db, `users/${activeUid}/bankTransactions`)), {
+                type: 'deposit',
+                accountId: snap.bankAccountId,
+                amount: R2(snap.payAmount),
+                date: serverTimestamp(),
+                description: `Invoice - ${snap.customer.name}`,
+                createdAt: serverTimestamp(),
+                source: 'pos-invoice',
+                invoiceId
+              });
+            }
+            
+            if (snap.netAmount > 0) {
+              fbBatch.set(
+                doc(collection(db, `users/${activeUid}/cashTransactions`)),
+                buildCashTransactionPayload({
+                  user: { uid: activeUid, email: activeEmail }, activeEmail, snap, invoiceId, invoiceNo, mode, actualCashReceived,
+                  totalSellingRevenue, totalCost, hasCost, isCreditSale, creditAmount, isFullCredit
+                })
+              );
+            }
           }
-          
-          if (snap.paymentMethod === 'etransfer' && snap.bankAccountId && snap.bankAccount) {
-            fbBatch.update(doc(db, `users/${user.uid}/bankAccounts`, snap.bankAccountId), {
-              currentBalance: increment(R2(snap.payAmount)),
-              updatedAt: serverTimestamp()
-            });
-            fbBatch.set(doc(collection(db, `users/${user.uid}/bankTransactions`)), {
-              type: 'deposit',
-              accountId: snap.bankAccountId,
-              amount: R2(snap.payAmount),
-              date: serverTimestamp(),
-              description: `Invoice - ${snap.customer.name}`,
-              createdAt: serverTimestamp(),
-              source: 'pos-invoice',
-              invoiceId
-            });
+          await fbBatch.commit();
+          if (lDb?.invoices) {
+            await lDb.invoices.update(invoiceId, { synced: 1, _synced: true, _isPendingSync: false, _localSaved: false, syncedAt: new Date().toISOString() });
           }
-          
-          if (snap.netAmount > 0) {
-            fbBatch.set(
-              doc(collection(db, `users/${user.uid}/cashTransactions`)),
-              buildCashTransactionPayload({
-                user, snap, invoiceId, invoiceNo, mode, actualCashReceived,
-                totalSellingRevenue, totalCost, hasCost, isCreditSale, creditAmount, isFullCredit
-              })
-            );
-          }
+        } catch (cloudErr) {
+          console.error('[POSInvoice] Background Cloud Sync deferred to offline sync:', cloudErr);
         }
-        await fbBatch.commit();
-        if (lDb?.invoices) {
-          await lDb.invoices.update(invoiceId, { synced: 1, _synced: true, _isPendingSync: false, _localSaved: false, syncedAt: new Date().toISOString() });
-        }
-      } catch (cloudErr) {
-        console.error('[POSInvoice] Background Cloud Sync deferred to offline sync:', cloudErr);
-      }
-    })();
+      })();
+    }
   }, [
     safeInvoiceItems, paymentMethod, selectedBankAccountId, selectedCustomer,
     isFullyPaid, finalNetAmount, payAmount, balance, subTotal, billDiscountPercent,
     billDiscount, exchangeAmount, totalDiscount, invoiceRemark, selectedBankAccount,
-    user, mode, clearForm, showToast, t
+    activeUid, activeEmail, isCloudEnabled, mode, clearForm, showToast, t
   ]);
 
   /* ── Keyboard Shortcuts ── */
@@ -1944,9 +2055,9 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   const handleItemSearchKeyDown = useCallback((e) => {
     if (e.key === 'ArrowDown') { e.preventDefault(); if (!showItemDropdown && itemSearch) { setShowItemDropdown(true); setActiveItemIdx(0); return; } setActiveItemIdx(prev => Math.min(prev + 1, filteredItems.length - 1)); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); setActiveItemIdx(prev => Math.max(prev - 1, 0)); return; }
-    if (e.key === 'Enter') { e.preventDefault(); if (showItemDropdown && filteredItems.length > 0) { addItemToInvoice(filteredItems[Math.max(0, activeItemIdx < filteredItems.length ? activeItemIdx : 0)]); setActiveItemIdx(-1); } else if (itemSearch) { const sv = itemSearch.trim().toLowerCase(); const em = allItems.find(i => i.barcode?.trim().toLowerCase() === sv || i.itemCode?.trim().toLowerCase() === sv); if (em) addItemToInvoice(em); else if (filteredItems.length === 1) addItemToInvoice(filteredItems[0]); } return; }
+    if (e.key === 'Enter') { e.preventDefault(); if (showItemDropdown && filteredItems.length > 0) { addItemToInvoice(filteredItems[Math.max(0, activeItemIdx < filteredItems.length ? activeItemIdx : 0)]); setActiveItemIdx(-1); } else if (itemSearch) { const sv = itemSearch.trim().toLowerCase(); const em = userScopedItems.find(i => i.barcode?.trim().toLowerCase() === sv || i.itemCode?.trim().toLowerCase() === sv); if (em) addItemToInvoice(em); else if (filteredItems.length === 1) addItemToInvoice(filteredItems[0]); } return; }
     if (e.key === 'Escape') { setShowItemDropdown(false); setActiveItemIdx(-1); }
-  }, [showItemDropdown, filteredItems, activeItemIdx, itemSearch, allItems, addItemToInvoice]);
+  }, [showItemDropdown, filteredItems, activeItemIdx, itemSearch, userScopedItems, addItemToInvoice]);
 
   const handleCustSearchKeyDown = useCallback((e) => {
     if (e.key === 'ArrowDown') { e.preventDefault(); if (!showCustomerDropdown) { setShowCustomerDropdown(true); setActiveCustIdx(0); return; } setActiveCustIdx(prev => Math.min(prev + 1, filteredCustomers.length - 1)); return; }
@@ -1982,7 +2093,9 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   /* ── Dropdown styles ── */
   const dropdownStyle = { position: 'absolute', width: '100%', background: 'white', border: '1px solid #cbd5e1', borderRadius: 8, zIndex: 100, maxHeight: '55vh', overflowY: 'auto', overflowX: 'hidden', boxShadow: '0 4px 20px rgba(0,0,0,0.15)', WebkitOverflowScrolling: 'touch', overscrollBehavior: 'contain' };
   const stickyHeaderStyle = { position: 'sticky', top: 0, zIndex: 2, padding: '6px 12px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', fontSize: 12, color: '#64748b', fontWeight: 600, display: 'flex', justifyContent: 'space-between', alignItems: 'center' };
-  const dropdownRowStyle = { padding: '12px 12px', borderBottom: '1px solid #f1f5f9', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 10, minHeight: 56, userSelect: 'none', WebkitUserSelect: 'none', WebkitTapHighlightColor: 'rgba(59,130,246,0.1)' };  /* ══════════════════════════════════════════════════════════
+  const dropdownRowStyle = { padding: '12px 12px', borderBottom: '1px solid #f1f5f9', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 10, minHeight: 56, userSelect: 'none', WebkitUserSelect: 'none', WebkitTapHighlightColor: 'rgba(59,130,246,0.1)' };
+
+  /* ══════════════════════════════════════════════════════════
      RENDER
      ══════════════════════════════════════════════════════════ */
   return (
