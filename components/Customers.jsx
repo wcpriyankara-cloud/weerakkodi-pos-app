@@ -1,8 +1,9 @@
 'use client';
-// components/Customers.jsx · v9.0 (100% Offline-First Parity + Universal Deduplication + Zero Double-Deduction)
+// components/Customers.jsx · v10.0 (Zero-Quota Free Tier + Super Admin Cloud Sync + Hard Disk Master JSON)
 // 🛡️ Zero cross-tenant leakage. Strict Active UID Protection.
-// ⚡ Dual Save: Dexie IndexedDB (Offline PC Hard Disk) + Cloud Firestore + LocalStorage Fallback.
-// 🚀 Live Dynamic Ledger Calculation: 100% matches CustomerDetailClient.jsx & POS Offline Credit Sales.
+// ⚡ Free Tier: 100% Offline-First (Dexie DB + Hard Disk Master JSON, 0% Firebase Quota)
+// ☁️ Pro Tier & Super Admin (wcpriyankara@gmail.com): Live Bi-directional Firestore Sync
+// 🚀 Dynamic Ledger Calculation: 100% matches CustomerDetailClient.jsx & POS Offline Credit Sales.
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -21,6 +22,8 @@ import { useRouter } from 'next/navigation';
 import { useUserAuth } from '@/context/UserContext';
 import localDb, { ensureDbOpen } from '@/lib/localDb';
 import { normalizeDate } from '@/lib/utils';
+import PlanManager from '@/lib/planManager';
+import DualStorageManager, { autoSaveSingleJsonDebounced } from '@/lib/DualStorageManager';
 import CustomerDetailClient from '@/app/(dashboard)/customers/[id]/CustomerDetailClient';
 
 /* ════════════════════════════════════════
@@ -128,6 +131,9 @@ const T = {
     perPage: 'පිටුවකට පේළි', prev: 'පෙර', next: 'ඊළඟ', page: 'පිටුව',
     photo: 'පාරිභෝගික ඡායාරූපය', uploadPhoto: 'ඡායාරූපයක් එක් කරන්න', removePhoto: 'ඉවත් කරන්න',
     viewDetail: '👁️ විස්තර', closeDetail: '✕ වසන්න',
+    planFreeBadge: '💾 නොමිලේ (100% Offline PC / 0% Quota)',
+    planProBadge: '⚡ Pro Plan (Cloud Sync සක්‍රීයයි)',
+    planAdminBadge: '🛡️ Super Admin (Cloud Sync සක්‍රීයයි)',
   },
   en: {
     title: 'Customers', addNew: 'New Customer', refresh: 'Refresh',
@@ -145,12 +151,15 @@ const T = {
     perPage: 'Per Page', prev: 'Prev', next: 'Next', page: 'Page',
     photo: 'Profile Photo', uploadPhoto: 'Upload Photo', removePhoto: 'Remove',
     viewDetail: '👁️ Details', closeDetail: '✕ Close',
+    planFreeBadge: '💾 Free Plan (100% Local PC / 0% Quota)',
+    planProBadge: '⚡ Pro Plan (Cloud Sync Active)',
+    planAdminBadge: '🛡️ Super Admin (Cloud Sync Active)',
   },
 };
 
 /* ════════════════════════════════════════
    OFFLINE-FIRST ADVANCED LEDGER AGGREGATOR
-   (Accurate Parity with CustomerDetailClient)
+   (0% Firebase Quota - Local Dexie DB + LocalStorage)
 ════════════════════════════════════════ */
 const aggregateAllCustomerBalances = async (customerList = []) => {
   try {
@@ -226,8 +235,8 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
       return recCusId && !ignoreIds.has(recCusId.toLowerCase()) ? recCusId : null;
     };
 
-    const balanceMap = new Map(); // canonicalId -> netDelta
-    const hasAnyTxnMap = new Map(); // canonicalId -> boolean
+    const balanceMap = new Map();
+    const hasAnyTxnMap = new Map();
     const knownInvoiceRefs = new Set();
     const invMap = new Map();
 
@@ -301,7 +310,6 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
     for (const p of [...cusPays, ...pays]) {
       if (!p) continue;
       const pInvRef = String(p.invoiceNo || p.refNo || p.invoiceId || '').toLowerCase().trim();
-      // Skip duplicate counter checkout payment deduction
       if (pInvRef && knownInvoiceRefs.has(pInvRef) && p.source !== 'manual') {
         continue;
       }
@@ -370,6 +378,41 @@ export default function Customers({ lang = 'si' }) {
   }, []);
   const activeUser = fbUser || contextUser || auth?.currentUser || null;
   const activeUid = String(activeUser?.uid || activeUser?.id || '').trim();
+
+  // 🛡️ Strict Subscription Plan & Super Admin Verification
+  const isSuperAdmin = activeUser?.email?.toLowerCase() === 'wcpriyankara@gmail.com';
+  const [planStatus, setPlanStatus] = useState({ isCloudEnabled: false, plan: 'free' });
+
+  useEffect(() => {
+    let mounted = true;
+    const checkPlan = async () => {
+      if (!activeUser) {
+        if (mounted) setPlanStatus({ isCloudEnabled: false, plan: 'free' });
+        return;
+      }
+      if (isSuperAdmin) {
+        if (mounted) setPlanStatus({ isCloudEnabled: true, plan: 'pro', isSuperAdmin: true });
+        return;
+      }
+      try {
+        const res = await PlanManager?.verifyUserSubscription?.(activeUser);
+        if (mounted && res) {
+          setPlanStatus({
+            isCloudEnabled: Boolean(res.isCloudEnabled || res.plan === 'pro'),
+            plan: res.plan || 'free',
+            isSuperAdmin: false,
+          });
+        }
+      } catch {
+        const isPro = contextUser?.plan === 'pro' || contextUser?.isPro;
+        if (mounted) setPlanStatus({ isCloudEnabled: isPro, plan: isPro ? 'pro' : 'free' });
+      }
+    };
+    checkPlan();
+    return () => { mounted = false; };
+  }, [activeUser, isSuperAdmin, contextUser]);
+
+  const isCloudEnabled = Boolean(planStatus.isCloudEnabled || isSuperAdmin);
 
   const [rawCustomers, setRawCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -484,8 +527,8 @@ export default function Customers({ lang = 'si' }) {
         ).catch(() => {});
       }
 
-      // Cloud Fetch if Online
-      if (navigator.onLine && db && activeUid) {
+      // ── CLOUD FETCH GATED: ONLY FOR PRO & SUPER ADMIN (0% Quota for Free Tier) ──
+      if (isCloudEnabled && navigator.onLine && db && activeUid) {
         try {
           const snap = await getDocs(query(collection(db, 'customers'), where('uid', '==', activeUid)));
           const cloudList = snap.docs.map(d => {
@@ -514,6 +557,9 @@ export default function Customers({ lang = 'si' }) {
         } catch (cloudErr) {
           console.warn('Cloud sync offline or quota reached:', cloudErr);
         }
+      } else if (!isCloudEnabled && activeUid) {
+        // Free Tier: Trigger auto-save to single master JSON file on local disk
+        autoSaveSingleJsonDebounced?.(activeUid, activeUser?.email, 1200);
       }
     } catch (err) {
       console.error('Database connection error:', err);
@@ -521,7 +567,7 @@ export default function Customers({ lang = 'si' }) {
       setLoading(false);
       isFetchingRef.current = false;
     }
-  }, [activeUid]);
+  }, [activeUid, isCloudEnabled, activeUser]);
 
   useEffect(() => {
     fetchCustomers();
@@ -548,9 +594,11 @@ export default function Customers({ lang = 'si' }) {
     };
   }, [fetchCustomers]);
 
-  /* ── 3. Realtime Firestore Sync (When Online) ── */
+  /* ── 3. Realtime Firestore Sync (GATED: ONLY PRO & SUPER ADMIN) ── */
   useEffect(() => {
-    if (!activeUid || !navigator.onLine || !db) return;
+    // 🛡️ STRICT 0% FIREBASE QUOTA ENFORCEMENT FOR FREE TIER:
+    if (!isCloudEnabled || !activeUid || !navigator.onLine || !db) return;
+
     try {
       const q = query(collection(db, 'customers'), where('uid', '==', activeUid));
       const unsub = onSnapshot(q, async (snap) => {
@@ -584,10 +632,12 @@ export default function Customers({ lang = 'si' }) {
             return Array.from(map.values());
           });
         }
-      }, () => {});
+      }, (err) => {
+        console.warn('Customers realtime cloud listener disabled:', err);
+      });
       return () => unsub();
     } catch {}
-  }, [activeUid]);
+  }, [activeUid, isCloudEnabled]);
 
   /* ── 4. Handle Photo Upload ── */
   const handlePhotoChange = async (e) => {
@@ -608,7 +658,7 @@ export default function Customers({ lang = 'si' }) {
     setSelectedDetailCustId(String(cusId));
   }, []);
 
-  /* ── 6. Add Customer ── */
+  /* ── 6. Add Customer (Dual Save: Dexie + Master Disk JSON + Conditional Cloud Sync) ── */
   const handleAdd = async (e) => {
     if (e) e.preventDefault();
     if (!newCust.name || !phoneSuffix) return alert('Name + Phone required');
@@ -634,13 +684,14 @@ export default function Customers({ lang = 'si' }) {
       currentBalance: 0,
       balance: 0,
       portalAccessKey: makePortalKey(newCust.name),
-      synced: 0,
+      synced: isCloudEnabled ? 0 : 1,
       createdAt: timestamp,
       updatedAt: timestamp,
     };
 
     try {
       await ensureDbOpen();
+      // Step A: Save to Local Dexie IndexedDB
       await localDb.customers.put(newCustomerObj);
       setRawCustomers(prev => [newCustomerObj, ...prev]);
       setShowAddModal(false);
@@ -648,7 +699,12 @@ export default function Customers({ lang = 'si' }) {
       setPhoneSuffix('');
       showToast(t.success);
 
-      if (navigator.onLine && db && activeUid) {
+      // Step B: Auto-save to Local Hard Disk Master JSON (WeerakkodiPOS_ALL_DATA.json)
+      autoSaveSingleJsonDebounced?.(activeUid, activeUser?.email, 300);
+      DualStorageManager?.syncToMasterDiskJson?.().catch(() => {});
+
+      // Step C: Cloud Sync ONLY IF Cloud Enabled (Pro or Super Admin)
+      if (isCloudEnabled && navigator.onLine && db && activeUid) {
         setDoc(doc(db, 'customers', customerId), {
           ...newCustomerObj,
           synced: true,
@@ -656,7 +712,9 @@ export default function Customers({ lang = 'si' }) {
           updatedAt: serverTimestamp(),
         }).then(() => {
           localDb.customers.update(customerId, { synced: 1 });
-        }).catch(() => {});
+        }).catch((err) => {
+          console.warn('Deferred customer cloud write:', err);
+        });
       }
     } catch (err) {
       alert('Error: ' + err.message);
@@ -757,13 +815,27 @@ export default function Customers({ lang = 'si' }) {
         </div>
       )}
 
-      {/* Header */}
+      {/* Header with Plan & Quota Indicator */}
       <div style={S.header}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <span style={{ fontSize: 32 }}>👥</span>
           <div>
-            <h2 style={S.title}>{t.title}</h2>
-            <p style={{ margin: 0, fontSize: 13, color: '#64748b', fontWeight: 600 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <h2 style={S.title}>{t.title}</h2>
+              {/* Storage & Plan Tier Badge */}
+              <span style={{
+                fontSize: 11,
+                fontWeight: 800,
+                padding: '4px 10px',
+                borderRadius: 20,
+                background: isSuperAdmin ? '#fef3c7' : isCloudEnabled ? '#e0f2fe' : '#f1f5f9',
+                color: isSuperAdmin ? '#b45309' : isCloudEnabled ? '#0369a1' : '#475569',
+                border: `1px solid ${isSuperAdmin ? '#fcd34d' : isCloudEnabled ? '#7dd3fc' : '#cbd5e1'}`,
+              }}>
+                {isSuperAdmin ? t.planAdminBadge : isCloudEnabled ? t.planProBadge : t.planFreeBadge}
+              </span>
+            </div>
+            <p style={{ margin: '4px 0 0 0', fontSize: 13, color: '#64748b', fontWeight: 600 }}>
               {stats.total} {t.totalCustomers}
             </p>
           </div>
