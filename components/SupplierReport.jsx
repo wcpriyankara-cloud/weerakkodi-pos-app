@@ -1,19 +1,51 @@
 'use client';
 
-// src/components/SupplierReport.jsx
 // ═══════════════════════════════════════════════════════════════
-// v2.2 — Offline-First IndexedDB + Firestore Supplier Report
+// v5.4 — Dual-Tier Multi-Tenant Offline-First Supplier Report
+// Free: 0% Firebase Quota (PC IndexedDB + Hard Disk Master JSON)
+// Pro & Super Admin: Firebase Cloud Sync
 // ═══════════════════════════════════════════════════════════════
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { db, auth } from "@/shared/firebase-config";
-import { onAuthStateChanged } from "firebase/auth";
+import { db, auth } from "@/lib/firebase";
+import { getAuth, onAuthStateChanged } from "firebase/auth";
 import {
   doc, getDoc, collection, query, where,
   getDocs, updateDoc, arrayUnion, deleteDoc
 } from "firebase/firestore";
 import localDb, { ensureDbOpen } from "@/lib/localDb";
+
+// ─── Constants & Super Admin ───
+const SUPER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
+
+// ─── Pro / Super Admin Checker ───
+const checkIsProUser = (authUser, userProfile = null) => {
+  if (!authUser) return false;
+  if (authUser.email && authUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) {
+    return true;
+  }
+  if (authUser.isPro === true || authUser.customClaims?.isPro === true) {
+    return true;
+  }
+  if (userProfile) {
+    if (userProfile.isPro === true || userProfile.tier === 'pro' || userProfile.plan === 'pro') {
+      return true;
+    }
+  }
+  return false;
+};
+
+// ─── Hard Disk Master JSON Mirror Event Trigger ───
+const notifyMasterJsonUpdate = (tableName, detail = {}) => {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('dexie-data-mutated', {
+        detail: { table: tableName, timestamp: Date.now(), ...detail },
+      })
+    );
+  }
+};
 
 const toNum = (v) => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
 
@@ -162,15 +194,48 @@ export default function SupplierReport() {
   const id     = rawId ? decodeURIComponent(rawId) : null;
   const router = useRouter();
 
-  // Native Firebase Auth + Local Fallback State
-  const [user, setUser] = useState({ uid: 'pos_local_user', email: 'admin@pos.local' });
+  // Native Firebase Auth + Pro Status State
+  const [user, setUser] = useState(null);
+  const [userProfile, setUserProfile] = useState(null);
+  const [isPro, setIsPro] = useState(false);
+  const [authLoading, setAuthLoading] = useState(true);
 
   useEffect(() => {
-    if (!auth) return;
-    const unsub = onAuthStateChanged(auth, (u) => {
-      if (u) setUser(u);
-      else setUser({ uid: 'pos_local_user', email: 'admin@pos.local' });
-    });
+    let unsub = () => {};
+    try {
+      const activeAuth = auth || getAuth();
+      if (activeAuth) {
+        unsub = onAuthStateChanged(activeAuth, async (u) => {
+          if (u) {
+            setUser(u);
+            let profile = null;
+            try {
+              await ensureDbOpen();
+              if (localDb.users) {
+                profile = await localDb.users.get(u.uid);
+              }
+            } catch (pErr) {
+              console.warn('User profile fetch error:', pErr);
+            }
+            setUserProfile(profile);
+            const proStatus = checkIsProUser(u, profile);
+            setIsPro(proStatus);
+          } else {
+            setUser({ uid: 'pos_local_user', email: 'admin@pos.local' });
+            setIsPro(false);
+          }
+          setAuthLoading(false);
+        });
+      } else {
+        setUser({ uid: 'pos_local_user', email: 'admin@pos.local' });
+        setIsPro(false);
+        setAuthLoading(false);
+      }
+    } catch (err) {
+      setUser({ uid: 'pos_local_user', email: 'admin@pos.local' });
+      setIsPro(false);
+      setAuthLoading(false);
+    }
     return () => unsub();
   }, []);
 
@@ -194,10 +259,11 @@ export default function SupplierReport() {
 
     try {
       await ensureDbOpen();
+      const currentUid = user?.uid || 'pos_local_user';
       const idStr = String(id);
       const idNum = Number(id);
 
-      // ── 1. Fetch Supplier (Dexie Local -> Firestore Fallback) ──
+      // ── 1. Fetch Supplier (Strict Tenant Scoped from Dexie Local DB) ──
       let supData = null;
 
       if (!isNaN(idNum) && idNum > 0) {
@@ -207,18 +273,31 @@ export default function SupplierReport() {
         supData = await localDb.suppliers.where('docId').equals(idStr).first();
       }
       if (!supData) {
-        supData = await localDb.suppliers.filter(s =>
-          String(s.id) === idStr || String(s.docId) === idStr || String(s.supplierId) === idStr
-        ).first();
+        supData = await localDb.suppliers.filter(s => {
+          const matchId = String(s.id) === idStr || String(s.docId) === idStr || String(s.supplierId) === idStr;
+          const matchTenant = currentUid === 'pos_local_user' || s.uid === currentUid || s.userId === currentUid || (!s.uid && !s.userId);
+          return matchId && matchTenant;
+        }).first();
       }
 
-      // If not in Dexie, try Firestore online
-      if (!supData && db) {
+      // Check tenant validity if found
+      if (supData && currentUid !== 'pos_local_user') {
+        const isTenant = supData.uid === currentUid || supData.userId === currentUid || (!supData.uid && !supData.userId);
+        if (!isTenant) {
+          supData = null; // Foreign supplier record blocked
+        }
+      }
+
+      // If not in Dexie AND user is PRO, try Firestore online (0% Quota for Free users)
+      if (!supData && isPro && db && currentUid !== 'pos_local_user') {
         try {
           const supSnap = await getDoc(doc(db, 'suppliers', idStr));
           if (supSnap.exists()) {
-            supData = { id: supSnap.id, docId: supSnap.id, ...supSnap.data() };
-            try { await localDb.suppliers.put(supData); } catch {}
+            const remoteData = supSnap.data();
+            if (remoteData.uid === currentUid || remoteData.userId === currentUid) {
+              supData = { id: supSnap.id, docId: supSnap.id, ...remoteData };
+              try { await localDb.suppliers.put(supData); } catch {}
+            }
           }
         } catch (e) {
           console.warn("Firestore supplier fetch error:", e.message);
@@ -241,8 +320,10 @@ export default function SupplierReport() {
         Number(supData.id)
       ].filter(n => !isNaN(n) && n > 0));
 
-      const matchesSupplier = (rec) => {
+      const matchesSupplierAndTenant = (rec) => {
         if (!rec) return false;
+        const tenantMatch = currentUid === 'pos_local_user' || rec.uid === currentUid || rec.userId === currentUid || (!rec.uid && !rec.userId);
+        if (!tenantMatch) return false;
         const sId = String(rec.supplierId || rec.supplier_id || rec.entityId || '');
         const sNum = Number(rec.supplierId || rec.supplier_id || rec.entityId);
         return supIdSet.has(sId) || (!isNaN(sNum) && supIdNums.has(sNum));
@@ -252,23 +333,28 @@ export default function SupplierReport() {
       const txns = [];
       const seenKeys = new Set();
 
-      // ── 2. Fetch Purchases (Dexie Local) ──
+      // ── 2. Fetch Purchases (Dexie Local DB) ──
       const dexiePurchases = [];
       try {
-        const p1 = await localDb.purchases.filter(matchesSupplier).toArray();
-        const p2 = await localDb.purchaseInvoices.filter(matchesSupplier).toArray();
-        dexiePurchases.push(...p1, ...p2);
+        if (localDb.purchases) {
+          const p1 = await localDb.purchases.filter(matchesSupplierAndTenant).toArray();
+          dexiePurchases.push(...p1);
+        }
+        if (localDb.purchaseInvoices) {
+          const p2 = await localDb.purchaseInvoices.filter(matchesSupplierAndTenant).toArray();
+          dexiePurchases.push(...p2);
+        }
       } catch (e) {
         console.warn("Dexie purchases fetch warning:", e.message);
       }
 
-      // ── 3. Fetch Purchases (Firestore Online) ──
+      // ── 3. Fetch Purchases (Firestore Online ONLY for Pro Users) ──
       const firestorePurchases = [];
-      if (db && user?.uid && user.uid !== 'pos_local_user') {
+      if (isPro && db && currentUid !== 'pos_local_user') {
         const purchaseCollection = collection(db, 'purchaseInvoices');
         for (const fld of ['supplierId', 'supplier_id']) {
           try {
-            const snap = await getDocs(query(purchaseCollection, where(fld, '==', idStr), where('uid', '==', user.uid)));
+            const snap = await getDocs(query(purchaseCollection, where(fld, '==', idStr), where('uid', '==', currentUid)));
             snap.forEach(d => {
               firestorePurchases.push({ id: d.id, _path: d.ref.path, ...d.data() });
             });
@@ -285,7 +371,7 @@ export default function SupplierReport() {
         if (seenKeys.has(uniqueKey)) return;
         seenKeys.add(uniqueKey);
 
-        const amt = toNum(dt.grandTotal || dt.total || dt.amount || dt.netTotal);
+        const amt = toNum(dt.grandTotal || dt.total || dt.amount || dt.totalAmount || dt.netTotal);
         if (amt <= 0) return;
 
         const ri = extractAllImages(dt);
@@ -309,19 +395,25 @@ export default function SupplierReport() {
       dexiePurchases.forEach(p => addPurchaseTxn(p, p.id, p._path, 'purchaseInvoices'));
       firestorePurchases.forEach(p => addPurchaseTxn(p, null, p._path, 'purchaseInvoices'));
 
-      // ── 4. Fetch Cash Transactions (Dexie Local) ──
+      // ── 4. Fetch Cash / Supplier Transactions (Dexie Local DB) ──
       const dexieCash = [];
       try {
-        const c1 = await localDb.cashTransactions.filter(matchesSupplier).toArray();
-        dexieCash.push(...c1);
+        if (localDb.cashTransactions) {
+          const c1 = await localDb.cashTransactions.filter(matchesSupplierAndTenant).toArray();
+          dexieCash.push(...c1);
+        }
+        if (localDb.supplierTransactions) {
+          const c2 = await localDb.supplierTransactions.filter(matchesSupplierAndTenant).toArray();
+          dexieCash.push(...c2);
+        }
       } catch (e) {
         console.warn("Dexie cash fetch warning:", e.message);
       }
 
-      // ── 5. Fetch Cash Transactions (Firestore Online) ──
+      // ── 5. Fetch Cash Transactions (Firestore Online ONLY for Pro Users) ──
       const firestoreCash = [];
-      if (db && user?.uid && user.uid !== 'pos_local_user') {
-        const cashCol = collection(db, 'users', user.uid, 'cashTransactions');
+      if (isPro && db && currentUid !== 'pos_local_user') {
+        const cashCol = collection(db, 'users', currentUid, 'cashTransactions');
         for (const fld of ['supplierId', 'supplier_id']) {
           try {
             const snap = await getDocs(query(cashCol, where(fld, '==', idStr)));
@@ -332,7 +424,7 @@ export default function SupplierReport() {
         }
       }
 
-      const addCashTxn = (dt, localId = null, path = null) => {
+      const addCashTxn = (dt, localId = null, path = null, dbTable = 'cashTransactions') => {
         if (isPurchaseInvoiceDoc(dt)) return;
         const docId = dt.docId || dt.id || path || localId;
         const uniqueKey = `cash_${docId}_${dt.amount || dt.paymentAmount || 0}_${dt.timestamp || dt.date || ''}`;
@@ -358,7 +450,7 @@ export default function SupplierReport() {
           receiptUrl: ri[0] || null,
           _path: path || dt._path || null,
           _localId: localId || dt.id || null,
-          _table: 'cashTransactions',
+          _table: dbTable,
           _paymentMethod: method,
           _bankName: dt.bankName || dt.bank || dt.bankAccountName || '',
           _accountNo: dt.accountNo || dt.accountNumber || '',
@@ -370,8 +462,8 @@ export default function SupplierReport() {
         });
       };
 
-      dexieCash.forEach(c => addCashTxn(c, c.id, c._path));
-      firestoreCash.forEach(c => addCashTxn(c, null, c._path));
+      dexieCash.forEach(c => addCashTxn(c, c.id, c._path, c._table || 'cashTransactions'));
+      firestoreCash.forEach(c => addCashTxn(c, null, c._path, 'cashTransactions'));
 
       // ── 6. Aggregate Stats & Running Balances ──
       const txnsAsc = [...txns].sort((a, b) => a.date.getTime() - b.date.getTime());
@@ -391,11 +483,11 @@ export default function SupplierReport() {
     } finally {
       setLoading(false);
     }
-  }, [id, user]);
+  }, [id, user, isPro]);
 
   useEffect(() => { fetchReport(); }, [fetchReport]);
 
-  // ── Image Upload (Local DB + Firestore) ──
+  // ── Image Upload (Free: Local Base64 & JSON / Pro: Cloud Firestore) ──
   const handleUpload = async (txn, file) => {
     if (!file) return;
     try {
@@ -406,19 +498,20 @@ export default function SupplierReport() {
       await ensureDbOpen();
       const updatedImages = [...(txn.receiptImages || []), b64];
 
-      // Update Local Dexie
+      // 1. Update Local Dexie (0% Quota Drain)
       if (txn._table && txn._localId && localDb[txn._table]) {
         try {
           await localDb[txn._table].update(Number(txn._localId) || txn._localId, {
             receiptImages: updatedImages,
             receiptUrl: b64,
-            syncStatus: 'pending'
+            synced: isPro ? false : true,
           });
+          notifyMasterJsonUpdate(txn._table);
         } catch (e) { console.warn("Dexie receipt update error:", e.message); }
       }
 
-      // Update Firestore if online
-      if (txn._path && db) {
+      // 2. Pro / Super Admin Cloud Sync
+      if (isPro && txn._path && db && typeof window !== 'undefined' && navigator.onLine) {
         try {
           await updateDoc(doc(db, txn._path), {
             receiptImages: arrayUnion(b64),
@@ -430,7 +523,7 @@ export default function SupplierReport() {
       setTxns(p => p.map(t =>
         t.key === txn.key ? { ...t, receiptImages: updatedImages, receiptUrl: b64 } : t
       ));
-      alert('✅ Save කරන ලදී!');
+      alert('✅ රිසිට්පත සාර්ථකව Save කරන ලදී!');
     } catch (e) {
       alert('❌ ' + e.message);
     } finally {
@@ -438,28 +531,29 @@ export default function SupplierReport() {
     }
   };
 
-  // ── Delete Transaction (Local DB + Firestore + Balance Update) ──
+  // ── Delete Transaction (Free: Local DB & JSON / Pro: Cloud Firestore) ──
   const handleDelete = async (txn) => {
-    if (!window.confirm(`මෙම ගනුදෙනුව මකන්න?\n${formatCurrency(txn.amount)}`)) return;
+    if (!window.confirm(`මෙම ගනුදෙනුව මකා දැමීමට ඔබට විශ්වාසද?\n${formatCurrency(txn.amount)}`)) return;
     try {
       setDeletingId(txn.key);
       await ensureDbOpen();
 
-      // 1. Delete from Dexie Local DB
+      // 1. Delete from Dexie Local DB (0% Quota Drain)
       if (txn._table && txn._localId && localDb[txn._table]) {
         try {
           await localDb[txn._table].delete(Number(txn._localId) || txn._localId);
+          notifyMasterJsonUpdate(txn._table);
         } catch (e) { console.warn("Dexie delete error:", e.message); }
       }
 
-      // 2. Delete from Firestore if online
-      if (txn._path && db) {
+      // 2. Pro / Super Admin Delete from Firestore
+      if (isPro && txn._path && db && typeof window !== 'undefined' && navigator.onLine) {
         try {
           await deleteDoc(doc(db, txn._path));
         } catch (e) { console.warn("Firestore delete error:", e.message); }
       }
 
-      // 3. Update Supplier Balance
+      // 3. Update Supplier Balance Locally
       const bal = getSupBalance(supplier);
       let newBal = bal;
       if (txn.type === 'purchase') newBal = bal - txn.amount;
@@ -470,16 +564,19 @@ export default function SupplierReport() {
         ...supplier,
         balance: newBal,
         currentBalance: newBal,
+        synced: isPro ? false : true,
         updatedAt: new Date().toISOString()
       };
 
       if (supplier.id) {
         try {
           await localDb.suppliers.put(updatedSupData);
+          notifyMasterJsonUpdate('suppliers');
         } catch (e) { console.warn("Dexie supplier update error:", e.message); }
       }
 
-      if (supplier.id && db) {
+      // 4. Update Supplier Balance in Firestore (Pro Only)
+      if (isPro && supplier.id && db && typeof window !== 'undefined' && navigator.onLine) {
         try {
           await updateDoc(doc(db, 'suppliers', String(supplier.id)), {
             balance: newBal,
@@ -491,7 +588,7 @@ export default function SupplierReport() {
 
       setSupplier(updatedSupData);
       await fetchReport();
-      alert('✅ මකා දමන ලදී!');
+      alert('✅ සාර්ථකව මකා දමන ලදී!');
     } catch (e) {
       alert('❌ ' + e.message);
     } finally {
@@ -507,10 +604,10 @@ export default function SupplierReport() {
   const paymentCount  = transactions.filter(t => t.type === 'payment' || t.type === 'receipt').length;
 
   /* ── Loading ── */
-  if (loading) return (
+  if (loading || authLoading) return (
     <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', height: '100vh', background: '#f5f3ff', gap: 20 }}>
       <div style={{ width: 60, height: 60, border: '5px solid #e2e8f0', borderTop: '5px solid #7c3aed', borderRadius: '50%', animation: 'spin 1s linear infinite' }} />
-      <h2 style={{ color: '#7c3aed', margin: 0 }}>දත්ත පූරණය වෙමින්...</h2>
+      <h2 style={{ color: '#7c3aed', margin: 0 }}>වාර්තාව පූරණය වෙමින්...</h2>
       <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
     </div>
   );
@@ -536,6 +633,32 @@ export default function SupplierReport() {
      ════════════════════════════════════════════════════════ */
   return (
     <div style={{ background: '#f0e7ff', minHeight: '100vh', padding: 20, fontFamily: 'sans-serif' }}>
+
+      {/* Plan Status Banner */}
+      <div
+        style={{
+          maxWidth: 900,
+          margin: '0 auto 15px auto',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          padding: '8px 16px',
+          borderRadius: 8,
+          background: isPro ? '#f0fdf4' : '#f8fafc',
+          border: isPro ? '1px solid #86efac' : '1px solid #e2e8f0',
+          fontSize: 12,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span>{isPro ? '💎 Pro Cloud Sync සක්‍රීයයි' : '🖥️ Free Tier — 0% Firebase Quota (PC Local Storage & Master JSON)'}</span>
+          {user?.email === SUPER_ADMIN_EMAIL && (
+            <span style={{ background: '#7c3aed', color: '#fff', padding: '2px 6px', borderRadius: 4, fontWeight: 'bold' }}>
+              SUPER ADMIN
+            </span>
+          )}
+        </div>
+        <div style={{ color: '#64748b' }}>User UID: <b>{user?.uid || 'pos_local_user'}</b></div>
+      </div>
 
       {/* Action buttons */}
       <div style={{ maxWidth: 900, margin: '0 auto', display: 'flex', gap: 10, marginBottom: 20, flexWrap: 'wrap' }} className="no-print">
