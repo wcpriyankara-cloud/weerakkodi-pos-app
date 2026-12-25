@@ -1,12 +1,6 @@
-﻿node_modules
+dist
+dist-electron
+release
+*.exe
 .next
-src
-build
-catalog
-public_old_react
-src_old_react
-*.backup.json
-*.md
-.firebase
-functions
-dataconnect
+node_modules
