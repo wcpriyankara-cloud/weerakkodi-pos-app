@@ -1,9 +1,11 @@
 'use client';
 
+// ═══════════════════════════════════════════════════════════════
 // src/components/Suppliers.jsx
-// ═══════════════════════════════════════════════════════════════
-// v2.2 — Next.js App Router + Multi-user Data Security + Debt Calculations
-// ═══════════════════════════════════════════════════════════════
+// v3.0 — Strict Multi-Tenant Data Isolation + Dual-Tier Architecture
+// Free: 0% Firebase Quota (Dexie LocalDB + Master JSON)
+// Pro & Super Admin (wcpriyankara@gmail.com): Live Cloud Sync
+// ═══════════════════════════════════════════════════════════
 
 import React, {
   useState, useEffect, useRef, useCallback, useMemo, memo
@@ -12,6 +14,8 @@ import { useRouter } from "next/navigation";
 import { db, auth } from "@/lib/firebase";
 import { getAuth, onAuthStateChanged } from "firebase/auth";
 import { localDb, ensureDbOpen } from "@/lib/localDb";
+import { dualStorageManager } from "@/lib/dualStorageManager";
+import { useUserAuth } from "@/context/UserAuthContext";
 import {
   collection, doc, setDoc, updateDoc, deleteDoc,
   getDocs, onSnapshot, query, where,
@@ -64,31 +68,44 @@ const valAmt = (v) => {
   return null;
 };
 
-const fmtCur = (v) => `Rs. ${(parseFloat(v) || 0).toLocaleString("en-LK", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+const fmtCur = (v) =>
+  `Rs. ${(parseFloat(v) || 0).toLocaleString("en-LK", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2
+  })}`;
 
 // ═══════════════════════════════════════════════════════════
-// REPAIR / RECALCULATE SUPPLIER DEBTS (USER-SCOPED)
+// REPAIR / RECALCULATE SUPPLIER DEBTS (STRICT USER & CLOUD GATED)
 // ═══════════════════════════════════════════════════════════
-const repairFromPurchaseInvoices = async (userUid) => {
-  if (!userUid) {
+const repairFromPurchaseInvoices = async (activeUid, activeEmail, isCloudEnabled) => {
+  if (!activeUid) {
     alert("❌ කරුණාකර පළමුව Log වන්න.");
     return;
   }
 
   try {
     await ensureDbOpen();
-    console.log("🔧 Repairing supplier debt balances for user:", userUid);
+    console.log("🔧 Recalculating supplier balances for user:", activeUid, "Cloud Sync:", isCloudEnabled);
 
-    // Fetch user-only invoices
     let allInvoices = [];
+
+    // 1. Fetch strictly local user-scoped invoices
     for (const colName of PURCHASE_COLLECTIONS) {
       if (localDb[colName]) {
         const localInvs = await localDb[colName].toArray();
-        allInvoices.push(...localInvs.filter(inv => inv.userId === userUid));
+        const userScopedInvs = localInvs.filter((inv) => {
+          if (!inv) return false;
+          const rUid = String(inv.userId || inv.uid || "").trim();
+          const rEmail = String(inv.userEmail || inv.email_owner || "").trim().toLowerCase();
+          return rUid === activeUid || (activeEmail && rEmail === activeEmail);
+        });
+        allInvoices.push(...userScopedInvs);
       }
-      if (navigator.onLine && db) {
+
+      // 2. Only fetch from Firestore IF user is PRO / Super Admin
+      if (isCloudEnabled && navigator.onLine && db) {
         try {
-          const q = query(collection(db, colName), where("userId", "==", userUid));
+          const q = query(collection(db, colName), where("userId", "==", activeUid));
           const invSnap = await getDocs(q);
           invSnap.docs.forEach((d) => allInvoices.push({ id: d.id, ...d.data() }));
         } catch (e) {
@@ -113,7 +130,13 @@ const repairFromPurchaseInvoices = async (userUid) => {
     });
 
     const localSuppliers = await localDb.suppliers.toArray();
-    const userSuppliers = localSuppliers.filter(s => s.userId === userUid);
+    const userSuppliers = localSuppliers.filter((s) => {
+      if (!s) return false;
+      const rUid = String(s.userId || s.uid || "").trim();
+      const rEmail = String(s.userEmail || s.email_owner || "").trim().toLowerCase();
+      return rUid === activeUid || (activeEmail && rEmail === activeEmail);
+    });
+
     let fixed = 0;
 
     for (const sup of userSuppliers) {
@@ -130,8 +153,8 @@ const repairFromPurchaseInvoices = async (userUid) => {
         updatedAt: new Date().toISOString()
       });
 
-      // Update Firestore
-      if (navigator.onLine && db) {
+      // Update Firestore ONLY for Cloud Users
+      if (isCloudEnabled && navigator.onLine && db) {
         try {
           await updateDoc(doc(db, "suppliers", String(sid)), {
             balance: correct,
@@ -176,6 +199,8 @@ const TT = {
     errSave: "සුරැකීමේ දෝෂයක්", errDel: "මකාදැමීමේ දෝෂයක්",
     errPay: "ගෙවීමේ දෝෂයක්", errRecv: "ලැබීමේ දෝෂයක්",
     nameReq: "නම ඇතුළත් කිරීම අනිවාර්යයි",
+    cloudOn: "🟢 Cloud Sync සක්‍රීයයි (Pro Plan)",
+    localOn: "💻 Local Mode (Free Plan - 0% Firebase Quota)",
   },
   en: {
     title: "🏭 Suppliers", newSup: "+ New Supplier",
@@ -195,6 +220,8 @@ const TT = {
     errSave: "Save error", errDel: "Delete error",
     errPay: "Payment error", errRecv: "Receipt error",
     nameReq: "Name required",
+    cloudOn: "🟢 Cloud Sync Active (Pro Plan)",
+    localOn: "💻 Local Mode (Free Plan - 0% Firebase Quota)",
   }
 };
 
@@ -234,13 +261,13 @@ function useToast() {
   return { toast, show, hide };
 }
 
-// 🛡️ USER SCOPED SUPPLIERS HOOK
-function useSuppliers(userId) {
+// 🛡️ STRICT USER-SCOPED & DUAL-STORAGE SUPPLIERS HOOK
+function useSuppliers(activeUid, activeEmail, isCloudEnabled) {
   const [suppliers, setSup] = useState([]);
   const [loading, setL] = useState(true);
 
   const fetchSuppliers = useCallback(async () => {
-    if (!userId) {
+    if (!activeUid) {
       setSup([]);
       setL(false);
       return;
@@ -248,27 +275,55 @@ function useSuppliers(userId) {
 
     try {
       await ensureDbOpen();
-      // Load user-only data from local db
+
+      // 1. Local Dexie DB query (strictly user-isolated)
       const localData = await localDb.suppliers.toArray();
-      const userLocal = localData.filter(s => s.userId === userId);
+      const userLocal = localData.filter((s) => {
+        if (!s) return false;
+        const rUid = String(s.userId || s.uid || "").trim();
+        const rEmail = String(s.userEmail || s.email_owner || "").trim().toLowerCase();
+        return rUid === activeUid || (activeEmail && rEmail === activeEmail);
+      });
+
       setSup(userLocal.sort((a, b) => getTS(b) - getTS(a)));
       setL(false);
 
+      // 2. Free Users Bypass: NEVER connect Firestore snapshot (0% Quota)
+      if (!isCloudEnabled) {
+        return;
+      }
+
+      // 3. Pro / Super Admin Only: Connect Firestore live listener
       if (navigator.onLine && db) {
-        // Query Firestore ONLY for the current authenticated user
-        const q = query(collection(db, "suppliers"), where("userId", "==", userId));
-        const unsubscribe = onSnapshot(q, (snap) => {
-          const cloudData = snap.docs.map((d) => ({ id: d.id, docId: d.id, ...d.data() }));
-          setSup(cloudData.sort((a, b) => getTS(b) - getTS(a)));
-          localDb.suppliers.bulkPut(cloudData).catch(() => {});
-        });
+        const q = query(collection(db, "suppliers"), where("userId", "==", activeUid));
+        const unsubscribe = onSnapshot(
+          q,
+          (snap) => {
+            const cloudData = snap.docs.map((d) => ({
+              id: d.id,
+              docId: d.id,
+              ...d.data()
+            }));
+
+            // Strictly double-check that cloud data matches current user
+            const filteredCloud = cloudData.filter(
+              (c) => String(c.userId || c.uid) === activeUid
+            );
+
+            setSup(filteredCloud.sort((a, b) => getTS(b) - getTS(a)));
+            localDb.suppliers.bulkPut(filteredCloud).catch(() => {});
+          },
+          (err) => {
+            console.warn("Firestore suppliers snapshot error:", err);
+          }
+        );
         return unsubscribe;
       }
     } catch (e) {
       console.warn("Suppliers load warning:", e);
       setL(false);
     }
-  }, [userId]);
+  }, [activeUid, activeEmail, isCloudEnabled]);
 
   useEffect(() => {
     let unsub;
@@ -289,8 +344,21 @@ function useSuppliers(userId) {
 const Toast = memo(({ toast, onClose }) => {
   if (!toast) return null;
   return (
-    <div style={{ position: "fixed", top: 20, right: 20, zIndex: 9999, padding: "14px 24px", borderRadius: 12, color: "white", fontWeight: 700, fontSize: 14, maxWidth: 350, boxShadow: "0 8px 24px rgba(0,0,0,.15)", background: toast.type === "success" ? "linear-gradient(135deg,#10b981,#059669)" : "linear-gradient(135deg,#ef4444,#dc2626)", cursor: "pointer", display: "flex", alignItems: "center", gap: 10 }} onClick={onClose}>
-      <span style={{ flex: 1 }}>{toast.msg}</span><span>✕</span>
+    <div
+      style={{
+        position: "fixed", top: 20, right: 20, zIndex: 9999,
+        padding: "14px 24px", borderRadius: 12, color: "white",
+        fontWeight: 700, fontSize: 14, maxWidth: 350,
+        boxShadow: "0 8px 24px rgba(0,0,0,.15)",
+        background: toast.type === "success"
+          ? "linear-gradient(135deg,#10b981,#059669)"
+          : "linear-gradient(135deg,#ef4444,#dc2626)",
+        cursor: "pointer", display: "flex", alignItems: "center", gap: 10
+      }}
+      onClick={onClose}
+    >
+      <span style={{ flex: 1 }}>{toast.msg}</span>
+      <span>✕</span>
     </div>
   );
 });
@@ -301,7 +369,9 @@ const PayModal = memo(({ show, type, supplier, onClose, onConfirm, busy, t }) =>
   const [ref, setRef] = useState("");
   const [aErr, setAErr] = useState("");
 
-  useEffect(() => { if (show) { setAmt(""); setMeth("cash"); setRef(""); setAErr(""); } }, [show]);
+  useEffect(() => {
+    if (show) { setAmt(""); setMeth("cash"); setRef(""); setAErr(""); }
+  }, [show]);
 
   if (!show || !supplier) return null;
   const curBal = getSupBal(supplier);
@@ -328,13 +398,24 @@ const PayModal = memo(({ show, type, supplier, onClose, onConfirm, busy, t }) =>
             <div style={{ fontWeight: 700, fontSize: 16 }}>{supplier.name}</div>
             <div style={{ marginTop: 8, display: "flex", justifyContent: "space-between" }}>
               <span style={{ fontSize: 13, color: "#64748b" }}>{t.balance}:</span>
-              <span style={{ fontWeight: 800, fontSize: 18, color: curBal > 0 ? "#dc2626" : "#16a34a" }}>{fmtCur(curBal)}</span>
+              <span style={{ fontWeight: 800, fontSize: 18, color: curBal > 0 ? "#dc2626" : "#16a34a" }}>
+                {fmtCur(curBal)}
+              </span>
             </div>
           </div>
 
           <div style={{ marginBottom: 16 }}>
             <label style={SS.lbl}>{isPay ? t.amtPay : t.amtRecv} (Rs.) *</label>
-            <input type="number" step="0.01" style={{ ...SS.inp, width: "100%", fontSize: 22, fontWeight: 800, color: hc }} value={amt} onChange={(e) => setAmt(e.target.value)} placeholder="0.00" autoFocus disabled={busy} />
+            <input
+              type="number"
+              step="0.01"
+              style={{ ...SS.inp, width: "100%", fontSize: 22, fontWeight: 800, color: hc }}
+              value={amt}
+              onChange={(e) => setAmt(e.target.value)}
+              placeholder="0.00"
+              autoFocus
+              disabled={busy}
+            />
             {aErr && <p style={SS.err}>{aErr}</p>}
           </div>
 
@@ -342,14 +423,32 @@ const PayModal = memo(({ show, type, supplier, onClose, onConfirm, busy, t }) =>
             <label style={SS.lbl}>{t.payMeth}</label>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 8 }}>
               {PAY_METHODS.map((pm) => (
-                <button key={pm.value} onClick={() => setMeth(pm.value)} style={{ padding: 10, borderRadius: 8, border: meth === pm.value ? "2px solid #2563eb" : "1px solid #cbd5e1", background: meth === pm.value ? "#eff6ff" : "white", cursor: "pointer" }}>
+                <button
+                  key={pm.value}
+                  type="button"
+                  onClick={() => setMeth(pm.value)}
+                  style={{
+                    padding: 10, borderRadius: 8,
+                    border: meth === pm.value ? "2px solid #2563eb" : "1px solid #cbd5e1",
+                    background: meth === pm.value ? "#eff6ff" : "white",
+                    cursor: "pointer", fontWeight: meth === pm.value ? 700 : 500
+                  }}
+                >
                   {pm.label} {t[pm.value] || pm.en}
                 </button>
               ))}
             </div>
           </div>
 
-          <button onClick={confirm} disabled={busy || !amt} style={{ width: "100%", padding: 14, background: hc, color: "white", border: "none", borderRadius: 10, fontWeight: "bold", fontSize: 16, cursor: "pointer" }}>
+          <button
+            onClick={confirm}
+            disabled={busy || !amt}
+            style={{
+              width: "100%", padding: 14, background: hc, color: "white",
+              border: "none", borderRadius: 10, fontWeight: "bold", fontSize: 16,
+              cursor: busy || !amt ? "not-allowed" : "pointer", opacity: busy || !amt ? 0.6 : 1
+            }}
+          >
             {busy ? t.loading : isPay ? t.payNow : t.recvNow}
           </button>
         </div>
@@ -367,17 +466,21 @@ const SupRow = memo(({ sup, idx, t, onNav, onRecv, onPay, onEdit, onDel }) => {
         <div style={SS.avatar}>{sup.name?.[0]?.toUpperCase() ?? "?"}</div>
       </td>
       <td style={SS.td}>
-        <div onClick={() => onNav(sup.id)} style={{ fontWeight: 600, color: "#7c3aed", cursor: "pointer" }}>{sup.name}</div>
+        <div onClick={() => onNav(sup.id)} style={{ fontWeight: 600, color: "#7c3aed", cursor: "pointer" }}>
+          {sup.name}
+        </div>
         {sup.companyName && <div style={{ fontSize: 11, color: "#64748b" }}>{sup.companyName}</div>}
       </td>
       <td style={SS.td}>{sup.phone || "-"}</td>
       <td style={SS.td}>{sup.city || sup.address || "-"}</td>
-      <td style={{ ...SS.td, textAlign: "right", fontWeight: "bold", color: bal > 0 ? "#dc2626" : "#16a34a" }}>{fmtCur(bal)}</td>
+      <td style={{ ...SS.td, textAlign: "right", fontWeight: "bold", color: bal > 0 ? "#dc2626" : "#16a34a" }}>
+        {fmtCur(bal)}
+      </td>
       <td style={{ ...SS.td, textAlign: "center" }}>
-        <button onClick={() => onRecv(sup)} style={{ ...SS.aBtn, background: "#dbeafe" }}>📥</button>
-        <button onClick={() => onPay(sup)} style={{ ...SS.aBtn, background: "#dcfce7" }}>💸</button>
-        <button onClick={() => onEdit(sup)} style={SS.aBtn}>✏️</button>
-        <button onClick={() => onDel(sup.id)} style={{ ...SS.aBtn, background: "#fef2f2", color: "red" }}>🗑️</button>
+        <button title={t.recvPay} onClick={() => onRecv(sup)} style={{ ...SS.aBtn, background: "#dbeafe" }}>📥</button>
+        <button title={t.makePay} onClick={() => onPay(sup)} style={{ ...SS.aBtn, background: "#dcfce7" }}>💸</button>
+        <button title={t.editSup} onClick={() => onEdit(sup)} style={SS.aBtn}>✏️</button>
+        <button title={t.delete} onClick={() => onDel(sup.id)} style={{ ...SS.aBtn, background: "#fef2f2", color: "red" }}>🗑️</button>
       </td>
     </tr>
   );
@@ -391,21 +494,28 @@ export default function Suppliers({ lang: externalLang }) {
   const { t } = useLanguage(externalLang);
   const { toast, show: showToast, hide: hideToast } = useToast();
 
-  const [user, setUser] = useState(null);
+  // 🛡️ USER CONTEXT & CLOUD STATUS
+  const { user: authUser, planStatus } = useUserAuth();
+  const [firebaseUser, setFirebaseUser] = useState(null);
   const [authChecking, setAuthChecking] = useState(true);
 
-  // Authenticate listener
   useEffect(() => {
     const activeAuth = auth || getAuth();
     const unsub = onAuthStateChanged(activeAuth, (u) => {
-      setUser(u);
+      setFirebaseUser(u);
       setAuthChecking(false);
     });
     return () => unsub();
   }, []);
 
-  // Pass user?.uid so suppliers are restricted ONLY to the current user
-  const { suppliers, loading, refresh } = useSuppliers(user?.uid);
+  const currentUser = authUser || firebaseUser;
+  const activeUid = currentUser?.uid || "";
+  const activeEmail = (currentUser?.email || "").trim().toLowerCase();
+  const isSuperAdmin = activeEmail === "wcpriyankara@gmail.com";
+  const isCloudEnabled = Boolean(planStatus?.isCloudEnabled || isSuperAdmin);
+
+  // Load suppliers strictly scoped to activeUid
+  const { suppliers, loading, refresh } = useSuppliers(activeUid, activeEmail, isCloudEnabled);
 
   const [srch, setSrch] = useState("");
   const [credOnly, setCredOnly] = useState(false);
@@ -414,7 +524,16 @@ export default function Suppliers({ lang: externalLang }) {
   const [payMod, setPayMod] = useState({ show: false, type: "pay", sup: null });
   const [busy, setBusy] = useState(false);
 
-  const [form, setForm] = useState({ id: null, name: "", companyName: "", phone: "", email: "", address: "", city: "", openingBalance: "" });
+  const [form, setForm] = useState({
+    id: null,
+    name: "",
+    companyName: "",
+    phone: "",
+    email: "",
+    address: "",
+    city: "",
+    openingBalance: ""
+  });
 
   const filtered = useMemo(() => {
     const lo = srch.toLowerCase().trim();
@@ -427,30 +546,49 @@ export default function Suppliers({ lang: externalLang }) {
   const totalBal = useMemo(() => filtered.reduce((s, sup) => s + getSupBal(sup), 0), [filtered]);
 
   const openForm = useCallback((sup = null) => {
-    if (sup) { setForm({ ...sup, openingBalance: sup.openingBalance ?? "" }); setIsEdit(true); }
-    else { setForm({ id: null, name: "", companyName: "", phone: "", email: "", address: "", city: "", openingBalance: "" }); setIsEdit(false); }
+    if (sup) {
+      setForm({ ...sup, openingBalance: sup.openingBalance ?? "" });
+      setIsEdit(true);
+    } else {
+      setForm({
+        id: null,
+        name: "",
+        companyName: "",
+        phone: "",
+        email: "",
+        address: "",
+        city: "",
+        openingBalance: ""
+      });
+      setIsEdit(false);
+    }
     setShowForm(true);
   }, []);
 
-  // 🛡️ SAVE WITH USER ID
+  // 🛡️ SAVE (SUPPORTS BOTH DEXIE AND GATED CLOUD SYNC)
   const doSave = useCallback(async (e) => {
     e?.preventDefault();
-    if (!user?.uid) {
+    if (!activeUid) {
       alert("පළමුව Log වන්න!");
       return;
     }
-    if (!form.name.trim()) { alert(t.nameReq); return; }
+    if (!form.name.trim()) {
+      alert(t.nameReq);
+      return;
+    }
 
     try {
       await ensureDbOpen();
       const now = new Date().toISOString();
-      const supId = form.id || `sup_${Date.now()}`;
+      const supId = form.id || `sup_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
       const ob = parseFloat(form.openingBalance) || 0;
 
       const supPayload = {
         id: supId,
         docId: supId,
-        userId: user.uid, // 🔑 වැදගත්ම කොටස: අයිතිකරුගේ User ID එක මෙහි සටහන් වේ
+        userId: activeUid,
+        uid: activeUid,
+        userEmail: activeEmail,
         name: form.name.trim(),
         companyName: form.companyName?.trim() || "",
         phone: form.phone?.trim() || "",
@@ -458,19 +596,30 @@ export default function Suppliers({ lang: externalLang }) {
         address: form.address?.trim() || "",
         city: form.city?.trim() || "",
         openingBalance: ob,
-        balance: isEdit ? form.balance : ob,
-        currentBalance: isEdit ? (form.currentBalance ?? form.balance) : ob,
+        balance: isEdit ? (form.balance ?? ob) : ob,
+        currentBalance: isEdit ? (form.currentBalance ?? form.balance ?? ob) : ob,
         updatedAt: now,
-        synced: false
+        createdAt: isEdit ? (form.createdAt || now) : now,
+        synced: isCloudEnabled,
+        _isPendingSync: !isCloudEnabled
       };
 
-      // Local Dexie save
+      // 1. Save to Local Dexie DB
       await localDb.suppliers.put(supPayload);
 
-      // Firestore save using setDoc (with merge: true)
-      if (navigator.onLine && db) {
+      // 2. Trigger DualStorageManager local master backup if available
+      try {
+        if (dualStorageManager?.saveRecord) {
+          await dualStorageManager.saveRecord("suppliers", supPayload);
+        }
+      } catch (dmErr) {
+        console.warn("DualStorage save notice:", dmErr);
+      }
+
+      // 3. Save to Firestore ONLY if Cloud Sync is Enabled (Pro / Super Admin)
+      if (isCloudEnabled && navigator.onLine && db) {
         try {
-          await setDoc(doc(db, "suppliers", supId), { ...supPayload, synced: true }, { merge: true });
+          await setDoc(doc(db, "suppliers", supId), supPayload, { merge: true });
         } catch (e) {
           console.warn("Firestore save error:", e);
         }
@@ -479,12 +628,15 @@ export default function Suppliers({ lang: externalLang }) {
       showToast(t.save + " ✅");
       setShowForm(false);
       refresh();
-    } catch (err) { showToast(t.errSave + ": " + err.message, "error"); }
-  }, [form, isEdit, user, t, showToast, refresh]);
+    } catch (err) {
+      showToast(t.errSave + ": " + err.message, "error");
+    }
+  }, [form, isEdit, activeUid, activeEmail, isCloudEnabled, t, showToast, refresh]);
 
+  // 🛡️ HANDLE PAYMENTS / RECEIPTS (DUAL-STORAGE SAFE)
   const handlePay = useCallback(async ({ amount }) => {
     const { type, sup } = payMod;
-    if (!sup || busy || !user?.uid) return;
+    if (!sup || busy || !activeUid) return;
     setBusy(true);
     const isPay = type === "pay";
 
@@ -494,16 +646,17 @@ export default function Suppliers({ lang: externalLang }) {
       const cur = getSupBal(sup);
       const newB = isPay ? cur - amount : cur + amount;
 
-      // Local Update
+      // 1. Update Local Dexie DB
       await localDb.suppliers.update(sup.id, {
         balance: newB,
         currentBalance: newB,
         updatedAt: nowIso,
-        synced: false
+        synced: isCloudEnabled,
+        _isPendingSync: !isCloudEnabled
       });
 
-      // Firestore Update
-      if (navigator.onLine && db) {
+      // 2. Update Firestore ONLY for Pro / Super Admin
+      if (isCloudEnabled && navigator.onLine && db) {
         try {
           await updateDoc(doc(db, "suppliers", String(sup.id)), {
             balance: newB,
@@ -520,14 +673,16 @@ export default function Suppliers({ lang: externalLang }) {
       refresh();
     } catch (err) {
       showToast((isPay ? t.errPay : t.errRecv) + ": " + err.message, "error");
-    } finally { setBusy(false); }
-  }, [payMod, busy, user, t, showToast, refresh]);
+    } finally {
+      setBusy(false);
+    }
+  }, [payMod, busy, activeUid, isCloudEnabled, t, showToast, refresh]);
 
   if (authChecking) {
     return <div style={{ padding: 40, textAlign: "center" }}>⏳ Authenticating...</div>;
   }
 
-  if (!user) {
+  if (!activeUid) {
     return (
       <div style={{ padding: 40, textAlign: "center", color: "#ef4444" }}>
         ⚠️ මෙම පිටුව බැලීමට කරුණාකර Log වන්න (Please Login).
@@ -539,15 +694,44 @@ export default function Suppliers({ lang: externalLang }) {
     <div style={SS.wrap}>
       <Toast toast={toast} onClose={hideToast} />
 
+      {/* Cloud Status Banner */}
+      <div style={{
+        marginBottom: 16,
+        padding: "8px 16px",
+        borderRadius: 8,
+        fontSize: 12,
+        fontWeight: 700,
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 8,
+        background: isCloudEnabled ? "#ecfdf5" : "#f1f5f9",
+        color: isCloudEnabled ? "#065f46" : "#475569",
+        border: isCloudEnabled ? "1px solid #a7f3d0" : "1px solid #cbd5e1"
+      }}>
+        {isCloudEnabled ? t.cloudOn : t.localOn}
+      </div>
+
       <div style={SS.header}>
         <div>
           <h1 style={SS.title}>{t.title}</h1>
-          <div style={{ fontSize: 12, color: "#64748b" }}>
-            එකතුව: {suppliers.length} | ණය ඇති අය: {suppliers.filter(s => getSupBal(s) > 0).length}
+          <div style={{ fontSize: 12, color: "#64748b", marginTop: 4 }}>
+            එකතුව: {suppliers.length} | ණය ඇති අය: {suppliers.filter((s) => getSupBal(s) > 0).length}
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          <button onClick={() => repairFromPurchaseInvoices(user.uid)} style={{ background: "linear-gradient(135deg,#f59e0b,#d97706)", color: "white", padding: "10px 14px", border: "none", borderRadius: 10, cursor: "pointer", fontWeight: "bold", fontSize: 13 }}>
+          <button
+            onClick={() => repairFromPurchaseInvoices(activeUid, activeEmail, isCloudEnabled)}
+            style={{
+              background: "linear-gradient(135deg,#f59e0b,#d97706)",
+              color: "white",
+              padding: "10px 14px",
+              border: "none",
+              borderRadius: 10,
+              cursor: "pointer",
+              fontWeight: "bold",
+              fontSize: 13
+            }}
+          >
             🔄 Recalculate Balances
           </button>
           <button onClick={() => openForm()} style={SS.addBtn}>{t.newSup}</button>
@@ -555,14 +739,26 @@ export default function Suppliers({ lang: externalLang }) {
       </div>
 
       <div style={SS.fBar}>
-        <input type="text" placeholder={t.search} style={SS.sInp} value={srch} onChange={(e) => setSrch(e.target.value)} />
+        <input
+          type="text"
+          placeholder={t.search}
+          style={SS.sInp}
+          value={srch}
+          onChange={(e) => setSrch(e.target.value)}
+        />
         <label style={SS.chk}>
-          <input type="checkbox" checked={credOnly} onChange={(e) => setCredOnly(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={credOnly}
+            onChange={(e) => setCredOnly(e.target.checked)}
+          />
           <span>{t.creditOnly}</span>
         </label>
         <div style={SS.totBox}>
           <span style={{ color: "#64748b", fontSize: 12 }}>{t.total}:</span>
-          <span style={{ fontWeight: "bold", fontSize: 18, color: totalBal > 0 ? "#dc2626" : "#16a34a" }}>{fmtCur(totalBal)}</span>
+          <span style={{ fontWeight: "bold", fontSize: 18, color: totalBal > 0 ? "#dc2626" : "#16a34a" }}>
+            {fmtCur(totalBal)}
+          </span>
         </div>
       </div>
 
@@ -585,15 +781,23 @@ export default function Suppliers({ lang: externalLang }) {
             ) : !filtered.length ? (
               <tr><td colSpan="7" style={{ ...SS.td, textAlign: "center", padding: 30, color: "#94a3b8" }}>{t.noData}</td></tr>
             ) : filtered.map((sup, i) => (
-              <SupRow key={sup.id || i} sup={sup} idx={i} t={t}
+              <SupRow
+                key={sup.id || i}
+                sup={sup}
+                idx={i}
+                t={t}
                 onNav={(id) => router.push(`/suppliers/${id}`)}
                 onRecv={(s) => setPayMod({ show: true, type: "receive", sup: s })}
                 onPay={(s) => setPayMod({ show: true, type: "pay", sup: s })}
                 onEdit={openForm}
                 onDel={async (id) => {
                   if (confirm(t.confirmDel)) {
+                    // Local delete
                     await localDb.suppliers.delete(id);
-                    if (navigator.onLine && db) await deleteDoc(doc(db, "suppliers", String(id)));
+                    // Cloud delete only if enabled
+                    if (isCloudEnabled && navigator.onLine && db) {
+                      await deleteDoc(doc(db, "suppliers", String(id))).catch(() => {});
+                    }
                     refresh();
                   }
                 }}
@@ -603,18 +807,66 @@ export default function Suppliers({ lang: externalLang }) {
         </table>
       </div>
 
-      <PayModal show={payMod.show} type={payMod.type} supplier={payMod.sup} onClose={() => setPayMod({ show: false, type: "pay", sup: null })} onConfirm={handlePay} busy={busy} t={t} />
+      <PayModal
+        show={payMod.show}
+        type={payMod.type}
+        supplier={payMod.sup}
+        onClose={() => setPayMod({ show: false, type: "pay", sup: null })}
+        onConfirm={handlePay}
+        busy={busy}
+        t={t}
+      />
 
       {showForm && (
         <div style={SS.overlay} onClick={() => setShowForm(false)}>
           <div style={SS.modal} onClick={(e) => e.stopPropagation()}>
             <div style={SS.mHead}><h3 style={{ margin: 0 }}>{isEdit ? t.editSup : t.addSup}</h3></div>
             <div style={{ padding: 20 }}>
-              <input style={{ ...SS.inp, width: "100%", marginBottom: 10 }} placeholder={t.supName} value={form.name} onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))} autoFocus />
-              <input style={{ ...SS.inp, width: "100%", marginBottom: 10 }} placeholder={t.phone} value={form.phone} onChange={(e) => setForm((p) => ({ ...p, phone: e.target.value }))} />
-              <input style={{ ...SS.inp, width: "100%", marginBottom: 10 }} placeholder={t.company} value={form.companyName} onChange={(e) => setForm((p) => ({ ...p, companyName: e.target.value }))} />
-              <input style={{ ...SS.inp, width: "100%", marginBottom: 10 }} placeholder={t.addr} value={form.address} onChange={(e) => setForm((p) => ({ ...p, address: e.target.value }))} />
-              {!isEdit && <input style={{ ...SS.inp, width: "100%", marginBottom: 10 }} type="number" placeholder={t.openBal} value={form.openingBalance} onChange={(e) => setForm((p) => ({ ...p, openingBalance: e.target.value }))} />}
+              <label style={SS.lbl}>{t.supName}</label>
+              <input
+                style={{ ...SS.inp, width: "100%", marginBottom: 10 }}
+                placeholder={t.supName}
+                value={form.name}
+                onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
+                autoFocus
+              />
+
+              <label style={SS.lbl}>{t.phone}</label>
+              <input
+                style={{ ...SS.inp, width: "100%", marginBottom: 10 }}
+                placeholder={t.phone}
+                value={form.phone}
+                onChange={(e) => setForm((p) => ({ ...p, phone: e.target.value }))}
+              />
+
+              <label style={SS.lbl}>{t.company}</label>
+              <input
+                style={{ ...SS.inp, width: "100%", marginBottom: 10 }}
+                placeholder={t.company}
+                value={form.companyName}
+                onChange={(e) => setForm((p) => ({ ...p, companyName: e.target.value }))}
+              />
+
+              <label style={SS.lbl}>{t.addr}</label>
+              <input
+                style={{ ...SS.inp, width: "100%", marginBottom: 10 }}
+                placeholder={t.addr}
+                value={form.address}
+                onChange={(e) => setForm((p) => ({ ...p, address: e.target.value }))}
+              />
+
+              {!isEdit && (
+                <>
+                  <label style={SS.lbl}>{t.openBal}</label>
+                  <input
+                    style={{ ...SS.inp, width: "100%", marginBottom: 10 }}
+                    type="number"
+                    placeholder={t.openBal}
+                    value={form.openingBalance}
+                    onChange={(e) => setForm((p) => ({ ...p, openingBalance: e.target.value }))}
+                  />
+                </>
+              )}
             </div>
             <div style={SS.mFoot}>
               <button onClick={() => setShowForm(false)} style={SS.canBtn}>{t.cancel}</button>
