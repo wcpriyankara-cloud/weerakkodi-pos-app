@@ -1,23 +1,64 @@
 'use client';
-
 // components/VehicleIncomeManager.jsx
-// ═══════════════════════════════════════════════════════════════
-// v35.0 — Real-Time App-Wide Language Sync with Sidebar Integration
-//        + POS-Style Searchable Vehicle Types + Inline Custom Type
-//        + Edit Vehicle Modal + Focus Bug Fixed + POS Cargo Picker 
-//        + Enhanced Quick Purchase Modal + Stock ON/OFF Toggle
-// ═══════════════════════════════════════════════════════════════
-
+// ═══════════════════════════════════════════════════════════════════════════════
+// v36.0 — Dual-Tier Architecture: Free (0% Firebase Quota) vs Pro Cloud Sync
+//        + Strict Multi-Tenant Data Isolation (Filtered by uid / userId)
+//        + Super Admin Bypass (wcpriyankara@gmail.com)
+//        + Local Dexie IndexedDB + Hard Disk JSON Auto-Mirroring (dexie-data-mutated)
+//        + POS-Style Searchable Vehicle Types + Quick Stock Refill + Cargo Picker
+// ═══════════════════════════════════════════════════════════════════════════════
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
-  collection, addDoc, updateDoc, doc,
+  collection, addDoc, updateDoc, doc, setDoc,
   onSnapshot, query, where, orderBy, getDoc,
   Timestamp, serverTimestamp, increment, writeBatch
 } from 'firebase/firestore';
 import { db } from '@/shared/firebase-config';
+import * as dexieModule from '@/shared/dexie-db';
 import { useUserAuth } from '@/context/UserContext';
 import VehicleExpenseTab from './VehicleExpenseTab';
 import InvoiceOutputManager from './InvoiceOutputManager';
+
+// Safe Dexie Local DB instance getter
+const localDb = dexieModule.db || dexieModule.default || dexieModule;
+
+const getTable = (tableName) => {
+  try {
+    if (localDb?.table) return localDb.table(tableName);
+    if (localDb?.[tableName]) return localDb[tableName];
+  } catch (e) {
+    console.warn(`[Dexie] Table '${tableName}' lookup error:`, e);
+  }
+  return null;
+};
+
+// Dispatch mutation event for Hard Disk Master JSON auto-mirroring
+const notifyDataMutation = (table, action, data) => {
+  try {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('dexie-data-mutated', {
+          detail: { table, action, data, timestamp: Date.now() },
+        })
+      );
+    }
+  } catch (e) {
+    console.warn('Failed to dispatch dexie-data-mutated:', e);
+  }
+};
+
+const generateLocalId = (prefix = 'id') =>
+  `${prefix}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+
+// Strictly defined Super Admin & Pro checker
+const SUPER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
+const checkIsProUser = (user, userProfile) => {
+  if (!user) return false;
+  if (user.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) return true;
+  if (userProfile?.role === 'super_admin' || userProfile?.role === 'admin') return true;
+  if (userProfile?.isPro === true || userProfile?.subscriptionPlan === 'pro' || userProfile?.tier === 'pro') return true;
+  return false;
+};
 
 /* ═══════════════════════════════════════
    1. CONSTANTS & TRANSLATIONS
@@ -290,47 +331,37 @@ const TRANSLATIONS = {
 };
 
 /* ════════════════════════════════════════
-   2. useLanguage HOOK — ★ REAL-TIME SIDEBAR SYNC ★
+   2. useLanguage HOOK
    ════════════════════════════════════════ */
 function useLanguage() {
   const [lang, setLang] = useState('si');
-
   useEffect(() => {
-    // Initial load from localStorage
     try {
       const saved = localStorage.getItem('language');
       if (saved === 'en' || saved === 'si') setLang(saved);
     } catch {}
 
-    // Listen for Sidebar language changes (dispatched via CustomEvent)
     const handleLangEvent = (e) => {
       const newLang = e.detail || 'si';
-      if (newLang === 'si' || newLang === 'en') {
-        setLang(newLang);
-      }
+      if (newLang === 'si' || newLang === 'en') setLang(newLang);
     };
 
-    // Listen for cross-tab language changes (via localStorage 'storage' event)
     const handleStorage = (e) => {
       if (e.key === 'language') {
         try {
           const newLang = e.newValue;
-          if (newLang === 'si' || newLang === 'en') {
-            setLang(newLang);
-          }
+          if (newLang === 'si' || newLang === 'en') setLang(newLang);
         } catch {}
       }
     };
 
     window.addEventListener('app-language-change', handleLangEvent);
     window.addEventListener('storage', handleStorage);
-
     return () => {
       window.removeEventListener('app-language-change', handleLangEvent);
       window.removeEventListener('storage', handleStorage);
     };
   }, []);
-
   const t = useMemo(() => TRANSLATIONS[lang] || TRANSLATIONS.si, [lang]);
   return { lang, t };
 }
@@ -360,7 +391,6 @@ const S = {
    4. HELPER UTILITIES
    ═══════════════════════════════════════ */
 const todayStr = () => new Date().toISOString().split('T')[0];
-
 const toMs = (src) => {
   if (!src) return 0;
   if (typeof src?.toDate === 'function') return src.toDate().getTime();
@@ -370,7 +400,6 @@ const toMs = (src) => {
   const d = new Date(src);
   return isNaN(d.getTime()) ? 0 : d.getTime();
 };
-
 const formatDate = (src, lang = 'si') => {
   if (!src) return '-';
   const ms = toMs(src);
@@ -382,18 +411,15 @@ const formatDate = (src, lang = 'si') => {
   }
   return '-';
 };
-
 const formatCurrency = (v) =>
   'Rs. ' + (Number(v) || 0).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-
 const R2 = (v) => {
   const n = parseFloat(String(v ?? 0).replace(/,/g, ''));
   return isNaN(n) || !isFinite(n) ? 0 : Math.round(n * 100) / 100;
 };
-
 const normalizePhone = (raw) => {
   if (!raw) return '';
   let p = String(raw).replace(/[\s\-\(\)]/g, '');
@@ -402,22 +428,17 @@ const normalizePhone = (raw) => {
   else if (/^\d{9}$/.test(p)) p = '0' + p;
   return p;
 };
-
 const getCustomerPicture = (c) =>
   c?.profilePicture || c?.picture || c?.photoURL || c?.photo || '';
-
 const getCustomerBalance = (c) =>
   R2(c?.currentBalance ?? c?.balance ?? 0);
-
 const getItemImg = (i) => {
   if (!i) return DP;
   const u = i.picture || i.images?.[0] || i.photoURL || i.imageUrl || '';
   return u?.trim()?.length > 10 ? u.trim() : DP;
 };
-
 const getSinhala = (i) => i?.sinhalaName || i?.nameSi || '';
 const getRack = (i) => i?.rackName || i?.rack || i?.rackNo || i?.location || '';
-
 const getDocStock = (item) => {
   if (!item) return 0;
   if (item.stocks && typeof item.stocks === 'object') {
@@ -431,15 +452,12 @@ const getDocStock = (item) => {
   if (item.stock != null && item.stock !== '') return R2(item.stock);
   return 0;
 };
-
 const getOriginalPrice = (item) => {
   if (!item) return 0;
   return R2(item.sellingPriceRetail || item.retailPrice || item.sellingPrice || item.price || item.mrp || 0);
 };
-
 const getItemSearchStr = (i) =>
   [i?.name, i?.sinhalaName, i?.nameSi, i?.itemCode, i?.barcode, getRack(i)].filter(Boolean).join(' ');
-
 const fuzzyMatch = (target, searchText) => {
   if (!searchText || !searchText.trim()) return true;
   if (!target) return false;
@@ -447,11 +465,9 @@ const fuzzyMatch = (target, searchText) => {
   const tokens = String(searchText).toLowerCase().trim().split(/\s+/).filter(Boolean);
   return tokens.every((tok) => hay.includes(tok));
 };
-
 const customerSearchStr = (c) =>
   [c?.name, c?.customerName, c?.displayName, c?.phone, c?.mobile, c?.address, c?.email, c?.nic]
     .filter(Boolean).join(' ');
-
 const tripSearchStr = (tr) =>
   [tr?.customerName, tr?.customerPhone, tr?.vehicleName, tr?.fromLocation, tr?.toLocation, tr?.notes, tr?.paymentMethod]
     .filter(Boolean).join(' ');
@@ -477,7 +493,7 @@ const StockBadge = ({ stock, uom }) => {
 const buildTripInvoice = (trip, vehicles = [], t = TRANSLATIONS.si) => {
   if (!trip) return null;
   const tripId = trip.id || trip.receiptId || Date.now().toString(36);
-  const invoiceNo = `TRP-${String(tripId).slice(0, 6).toUpperCase()}`;
+  const invoiceNo = `TRP-${String(tripId).slice(-6).toUpperCase()}`;
   const vehicleNo = trip.vehicleName || vehicles.find((v) => v.id === trip.vehicleId)?.vehicleNo || '';
   const totalBill = R2(trip.totalBillAmount || 0);
   const paidAmt = R2(trip.paidAmount || 0);
@@ -485,7 +501,6 @@ const buildTripInvoice = (trip, vehicles = [], t = TRANSLATIONS.si) => {
   const methodMap = { cash: 'cash', bank: 'etransfer', card: 'card', credit: 'credit' };
   const payMethod = methodMap[trip.paymentMethod] || 'cash';
   const items = [];
-
   if (R2(trip.fare) > 0) {
     items.push({ name: `${t.baseFare}${vehicleNo ? ` (${vehicleNo})` : ''}`, nameSi: t.baseFare, qty: 1, sellingPrice: R2(trip.fare), yourPrice: R2(trip.fare), lineTotal: R2(trip.fare), uom: 'unit', warrantyCode: '' });
   }
@@ -518,10 +533,8 @@ const buildTripInvoice = (trip, vehicles = [], t = TRANSLATIONS.si) => {
   if (R2(trip.damageAmount) > 0) {
     items.push({ name: `${t.damage}${trip.damageNote ? ` — ${trip.damageNote}` : ''}`, nameSi: t.damage, qty: 1, sellingPrice: R2(trip.damageAmount), yourPrice: R2(trip.damageAmount), lineTotal: R2(trip.damageAmount), uom: 'unit', warrantyCode: '' });
   }
-
   const route = [trip.fromLocation, trip.toLocation].filter(Boolean).join(' → ');
   const remarks = [route, trip.notes, vehicleNo ? `${t.vehicle}: ${vehicleNo}` : ''].filter(Boolean).join(' | ');
-
   return {
     id: `trip-${tripId}`, invoiceNo, invoiceCode: invoiceNo,
     customerId: trip.customerId || '', customerName: trip.customerName || t.guestCustomer,
@@ -530,7 +543,7 @@ const buildTripInvoice = (trip, vehicles = [], t = TRANSLATIONS.si) => {
     billDiscount: 0, billDiscountPercent: 0, exchangeAmount: 0, returnAmount: 0,
     netAmount: totalBill, payAmount: paidAmt, balance: balDue > 0 ? balDue : 0,
     paymentMethod: payMethod, remarks, invoiceRemark: remarks,
-    createdAt: trip.tripDate || trip.createdAt || { toDate: () => new Date() },
+    createdAt: trip.tripDate || trip.createdAt || new Date().toISOString(),
     date: trip.tripDate
       ? (typeof trip.tripDate.toDate === 'function'
           ? trip.tripDate.toDate().toISOString().split('T')[0]
@@ -657,7 +670,6 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                 )}
               </div>
             </div>
-
             {item.goodsId && stockControlEnabled && (isOutOfStock || isStockInsufficient) && (
               <button
                 type="button"
@@ -671,7 +683,6 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                 {t.quickPurchase}
               </button>
             )}
-
             <button
               type="button"
               onClick={() => {
@@ -710,7 +721,6 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                 {t.manualEntry}
               </button>
             </div>
-
             {!isManual ? (
               <div>
                 <input
@@ -724,7 +734,6 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                     background: '#f8f9ff',
                   }}
                 />
-
                 {showDropdown && searchQ.trim() && (
                   <div style={{
                     position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 200,
@@ -801,7 +810,6 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
           </div>
         )}
       </div>
-
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr auto', gap: 8, alignItems: 'end' }}>
         <div>
           <label style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>{t.qty}</label>
@@ -848,65 +856,83 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
 }
 
 /* ════════════════════════════════════════
-   8. QUICK PURCHASE MODAL
+   8. QUICK PURCHASE MODAL (Dual-Tier Free 0% vs Pro)
    ════════════════════════════════════════ */
-function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
+function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
   const [qty, setQty] = useState('10');
   const [unitCost, setUnitCost] = useState('');
   const [suppliers, setSuppliers] = useState([]);
   const [selectedSupplierId, setSelectedSupplierId] = useState('');
   const [selectedSupplier, setSelectedSupplier] = useState(null);
   const [saving, setSaving] = useState(false);
-  
+
   const [supplierSearchQ, setSupplierSearchQ] = useState('');
   const [showSupplierDropdown, setShowSupplierDropdown] = useState(false);
   const [showAddNewSupplier, setShowAddNewSupplier] = useState(false);
   const [newSupplierForm, setNewSupplierForm] = useState({ name: '', phone: '', company: '', address: '' });
   const [savingSupplier, setSavingSupplier] = useState(false);
   const supplierRef = useRef(null);
-
   const [paymentMethod, setPaymentMethod] = useState('cash');
   const [paidAmount, setPaidAmount] = useState('');
   const [bankAccounts, setBankAccounts] = useState([]);
   const [selectedBankId, setSelectedBankId] = useState('');
 
+  // Dual-Tier Data Fetching: Free -> Dexie only, Pro -> Firestore
   useEffect(() => {
-    if (!isOpen || !item) return;
+    if (!isOpen || !item || !user?.uid) return;
     setUnitCost(String(item.buyingNetPrice || item.buyingPrice || ''));
-    
-    const unsubSuppliers = onSnapshot(
-      query(collection(db, 'suppliers'), where('uid', '==', user.uid)),
-      (snap) => {
-        const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        setSuppliers(list);
-      }
-    ,
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
-      }
-    }
-  );
 
-    const unsubBanks = onSnapshot(
-      collection(db, `users/${user.uid}/bankAccounts`),
-      (snap) => {
-        const banks = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(b => b.isActive !== false);
-        setBankAccounts(banks);
-        if (banks.length > 0 && !selectedBankId) setSelectedBankId(banks[0].id);
-      }
-    ,
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
-      }
-    }
-  );
+    if (!isPro) {
+      // Free User: 0% Firebase Quota
+      const loadDexieData = async () => {
+        const supTable = getTable('suppliers');
+        if (supTable) {
+          const list = await supTable.filter(s => s.uid === user.uid || s.userId === user.uid).toArray();
+          setSuppliers(list || []);
+        }
+        const bankTable = getTable('bankAccounts');
+        if (bankTable) {
+          const banks = await bankTable.filter(b => (b.uid === user.uid || b.userId === user.uid) && b.isActive !== false).toArray();
+          setBankAccounts(banks || []);
+          if (banks && banks.length > 0 && !selectedBankId) setSelectedBankId(banks[0].id);
+        }
+      };
+      loadDexieData();
 
-    return () => { unsubSuppliers(); unsubBanks(); };
-  }, [isOpen, item, user?.uid, selectedBankId]);
+      const handleMutation = (e) => {
+        if (e.detail?.table === 'suppliers' || e.detail?.table === 'bankAccounts') {
+          loadDexieData();
+        }
+      };
+      window.addEventListener('dexie-data-mutated', handleMutation);
+      return () => window.removeEventListener('dexie-data-mutated', handleMutation);
+    } else {
+      // Pro User: Firebase Cloud Sync
+      const unsubSuppliers = onSnapshot(
+        query(collection(db, 'suppliers'), where('uid', '==', user.uid)),
+        (snap) => {
+          const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          setSuppliers(list);
+          const supTable = getTable('suppliers');
+          if (supTable) list.forEach(s => supTable.put(s).catch(() => {}));
+        },
+        (error) => console.warn("Firestore suppliers error:", error?.code)
+      );
+
+      const unsubBanks = onSnapshot(
+        collection(db, `users/${user.uid}/bankAccounts`),
+        (snap) => {
+          const banks = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(b => b.isActive !== false);
+          setBankAccounts(banks);
+          if (banks.length > 0 && !selectedBankId) setSelectedBankId(banks[0].id);
+          const bankTable = getTable('bankAccounts');
+          if (bankTable) banks.forEach(b => bankTable.put(b).catch(() => {}));
+        },
+        (error) => console.warn("Firestore bankAccounts error:", error?.code)
+      );
+      return () => { unsubSuppliers(); unsubBanks(); };
+    }
+  }, [isOpen, item, user?.uid, selectedBankId, isPro]);
 
   useEffect(() => {
     if (selectedSupplierId) {
@@ -930,7 +956,7 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
   const filteredSuppliers = useMemo(() => {
     if (!supplierSearchQ.trim()) return suppliers.slice(0, 10);
     const q = supplierSearchQ.toLowerCase().trim();
-    return suppliers.filter(s => 
+    return suppliers.filter(s =>
       (s.name || '').toLowerCase().includes(q) ||
       (s.phone || '').includes(q) ||
       (s.company || '').toLowerCase().includes(q) ||
@@ -968,18 +994,33 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
     try {
       const payload = {
         uid: user.uid,
+        userId: user.uid,
         name: newSupplierForm.name.trim(),
         phone: normalizePhone(newSupplierForm.phone),
         company: newSupplierForm.company.trim(),
         address: newSupplierForm.address.trim(),
         balance: 0, currentBalance: 0, openingBalance: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
         source: 'quick_purchase',
       };
-      const docRef = await addDoc(collection(db, 'suppliers'), payload);
-      const newSup = { id: docRef.id, ...payload };
-      setSelectedSupplierId(docRef.id);
+
+      let newSupId = generateLocalId('sup');
+      if (isPro && navigator.onLine) {
+        const docRef = await addDoc(collection(db, 'suppliers'), {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        newSupId = docRef.id;
+      }
+
+      const newSup = { id: newSupId, ...payload };
+      const supTable = getTable('suppliers');
+      if (supTable) await supTable.put(newSup);
+      notifyDataMutation('suppliers', 'add', newSup);
+
+      setSelectedSupplierId(newSupId);
       setSelectedSupplier(newSup);
       setShowAddNewSupplier(false);
       setShowSupplierDropdown(false);
@@ -997,17 +1038,18 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
     if (R2(qty) <= 0) return alert(t.validQtyErr);
     if (!selectedSupplierId) return alert(t.supplierErr);
     if (paymentMethod === 'bank' && !selectedBankId) return alert(t.bankAccErr);
-    
+
     setSaving(true);
     try {
-      const batch = writeBatch(db);
       const supplier = suppliers.find(s => s.id === selectedSupplierId);
       const selBank = bankAccounts.find(b => b.id === selectedBankId);
       const billNo = `PUR-QP-${Date.now().toString().slice(-5).toUpperCase()}`;
-      const purchaseRef = doc(collection(db, `users/${user.uid}/purchases`));
-      
+      const purchaseId = generateLocalId('pur');
+
       const purchasePayload = {
+        id: purchaseId,
         uid: user.uid,
+        userId: user.uid,
         supplierId: selectedSupplierId,
         supplierName: supplier?.name || 'Unknown',
         billNo,
@@ -1031,95 +1073,233 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
         bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
         notes: `Quick purchase for: ${item.name}`,
         date: todayStr(),
-        createdAt: serverTimestamp(),
+        createdAt: new Date().toISOString(),
       };
 
-      batch.set(purchaseRef, purchasePayload);
+      // 1. Local Dexie Updates (Guaranteed for both Free & Pro)
+      const purchasesTable = getTable('purchases');
+      if (purchasesTable) await purchasesTable.put(purchasePayload);
+      notifyDataMutation('purchases', 'add', purchasePayload);
 
-      const itemRef = doc(db, 'items', item.id);
-      batch.update(itemRef, {
-        stock: increment(R2(qty)),
-        currentStock: increment(R2(qty)),
-        'stocks.Main_Store': increment(R2(qty)),
-        buyingPrice: R2(unitCost),
-        buyingNetPrice: R2(unitCost),
-        updatedAt: serverTimestamp(),
-      });
+      const itemsTable = getTable('items');
+      if (itemsTable) {
+        const existingItem = await itemsTable.get(item.id);
+        const curStock = getDocStock(existingItem || item);
+        const updatedItem = {
+          ...(existingItem || item),
+          stock: curStock + R2(qty),
+          currentStock: curStock + R2(qty),
+          stocks: {
+            ...((existingItem || item).stocks || {}),
+            Main_Store: (R2((existingItem || item).stocks?.Main_Store) || 0) + R2(qty),
+          },
+          buyingPrice: R2(unitCost),
+          buyingNetPrice: R2(unitCost),
+          updatedAt: new Date().toISOString(),
+        };
+        await itemsTable.put(updatedItem);
+        notifyDataMutation('items', 'update', updatedItem);
+      }
 
       if (balanceDue > 0.01) {
-        const supRef = doc(db, 'suppliers', selectedSupplierId);
-        batch.update(supRef, {
-          balance: increment(balanceDue),
-          currentBalance: increment(balanceDue),
-          updatedAt: serverTimestamp(),
-        });
+        const supTable = getTable('suppliers');
+        if (supTable) {
+          const sup = await supTable.get(selectedSupplierId);
+          if (sup) {
+            const updatedSup = {
+              ...sup,
+              balance: (Number(sup.balance) || 0) + balanceDue,
+              currentBalance: (Number(sup.currentBalance) || 0) + balanceDue,
+              updatedAt: new Date().toISOString(),
+            };
+            await supTable.put(updatedSup);
+            notifyDataMutation('suppliers', 'update', updatedSup);
+          }
+        }
       }
 
       if (paid > 0) {
-        const paymentRef = doc(collection(db, 'payments'));
-        batch.set(paymentRef, {
-          invoiceId: purchaseRef.id,
-          supplierId: selectedSupplierId,
-          supplierName: supplier?.name || '',
-          amount: paid,
-          method: paymentMethod,
-          bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
-          bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
-          uid: user.uid,
-          type: 'purchase',
-          note: 'Quick purchase payment',
-          date: todayStr(),
-          createdAt: serverTimestamp(),
-        });
+        const payTable = getTable('payments');
+        if (payTable) {
+          const payRec = {
+            id: generateLocalId('pay'),
+            invoiceId: purchaseId,
+            supplierId: selectedSupplierId,
+            supplierName: supplier?.name || '',
+            amount: paid,
+            method: paymentMethod,
+            bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
+            bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
+            uid: user.uid,
+            userId: user.uid,
+            type: 'purchase',
+            note: 'Quick purchase payment',
+            date: todayStr(),
+            createdAt: new Date().toISOString(),
+          };
+          await payTable.put(payRec);
+          notifyDataMutation('payments', 'add', payRec);
+        }
+
+        if (paymentMethod === 'bank' && selectedBankId) {
+          const bankTable = getTable('bankAccounts');
+          if (bankTable) {
+            const b = await bankTable.get(selectedBankId);
+            if (b) {
+              const updatedBank = {
+                ...b,
+                currentBalance: (Number(b.currentBalance) || 0) - paid,
+                updatedAt: new Date().toISOString(),
+              };
+              await bankTable.put(updatedBank);
+              notifyDataMutation('bankAccounts', 'update', updatedBank);
+            }
+          }
+          const bTxnTable = getTable('bankTransactions');
+          if (bTxnTable) {
+            const bTxn = {
+              id: generateLocalId('btxn'),
+              type: 'withdrawal',
+              accountId: selectedBankId,
+              amount: paid,
+              date: new Date().toISOString(),
+              description: `Quick Purchase — ${supplier?.name || ''}`,
+              reference: billNo,
+              source: 'purchase',
+              invoiceId: purchaseId,
+              uid: user.uid,
+              userId: user.uid,
+              createdAt: new Date().toISOString(),
+            };
+            await bTxnTable.put(bTxn);
+            notifyDataMutation('bankTransactions', 'add', bTxn);
+          }
+        }
+
+        const cashTable = getTable('cashTransactions');
+        if (cashTable) {
+          const cashTxn = {
+            id: generateLocalId('ctxn'),
+            type: 'out',
+            category: 'supplierPayment',
+            source: 'purchase',
+            amount: paid,
+            supplierId: selectedSupplierId,
+            supplierName: supplier?.name || '',
+            invoiceId: purchaseId,
+            invoiceNo: billNo,
+            paymentMethod,
+            bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
+            bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
+            description: `📦 ${supplier?.name || 'Supplier'} — Rs.${(Number(paid) || 0).toFixed(2)} (Quick Purchase)`,
+            notes: purchasePayload.notes,
+            date: todayStr(),
+            time: new Date().toTimeString().slice(0, 5),
+            createdAt: new Date().toISOString(),
+            isAutomatic: true,
+            uid: user.uid,
+            userId: user.uid,
+          };
+          await cashTable.put(cashTxn);
+          notifyDataMutation('cashTransactions', 'add', cashTxn);
+        }
       }
 
-      if (paymentMethod === 'bank' && selectedBankId && paid > 0) {
-        const bankRef = doc(db, `users/${user.uid}/bankAccounts`, selectedBankId);
-        batch.update(bankRef, {
-          currentBalance: increment(-paid),
-          updatedAt: serverTimestamp(),
-        });
+      // 2. Cloud Sync if Pro User and Online
+      if (isPro && navigator.onLine) {
+        try {
+          const batch = writeBatch(db);
+          const purchaseRef = doc(collection(db, `users/${user.uid}/purchases`), purchaseId);
+          batch.set(purchaseRef, {
+            ...purchasePayload,
+            createdAt: serverTimestamp(),
+          });
 
-        const bankTxnRef = doc(collection(db, `users/${user.uid}/bankTransactions`));
-        batch.set(bankTxnRef, {
-          type: 'withdrawal',
-          accountId: selectedBankId,
-          amount: paid,
-          date: Timestamp.now(),
-          description: `Quick Purchase — ${supplier?.name || ''}`,
-          reference: billNo,
-          source: 'purchase',
-          invoiceId: purchaseRef.id,
-          createdAt: serverTimestamp(),
-        });
+          const itemRef = doc(db, 'items', item.id);
+          batch.update(itemRef, {
+            stock: increment(R2(qty)),
+            currentStock: increment(R2(qty)),
+            'stocks.Main_Store': increment(R2(qty)),
+            buyingPrice: R2(unitCost),
+            buyingNetPrice: R2(unitCost),
+            updatedAt: serverTimestamp(),
+          });
+
+          if (balanceDue > 0.01) {
+            const supRef = doc(db, 'suppliers', selectedSupplierId);
+            batch.update(supRef, {
+              balance: increment(balanceDue),
+              currentBalance: increment(balanceDue),
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          if (paid > 0) {
+            const paymentRef = doc(collection(db, 'payments'));
+            batch.set(paymentRef, {
+              invoiceId: purchaseRef.id,
+              supplierId: selectedSupplierId,
+              supplierName: supplier?.name || '',
+              amount: paid,
+              method: paymentMethod,
+              bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
+              bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
+              uid: user.uid,
+              type: 'purchase',
+              note: 'Quick purchase payment',
+              date: todayStr(),
+              createdAt: serverTimestamp(),
+            });
+
+            if (paymentMethod === 'bank' && selectedBankId) {
+              const bankRef = doc(db, `users/${user.uid}/bankAccounts`, selectedBankId);
+              batch.update(bankRef, {
+                currentBalance: increment(-paid),
+                updatedAt: serverTimestamp(),
+              });
+              const bankTxnRef = doc(collection(db, `users/${user.uid}/bankTransactions`));
+              batch.set(bankTxnRef, {
+                type: 'withdrawal',
+                accountId: selectedBankId,
+                amount: paid,
+                date: Timestamp.now(),
+                description: `Quick Purchase — ${supplier?.name || ''}`,
+                reference: billNo,
+                source: 'purchase',
+                invoiceId: purchaseRef.id,
+                createdAt: serverTimestamp(),
+              });
+            }
+
+            const cashTxnRef = doc(collection(db, `users/${user.uid}/cashTransactions`));
+            batch.set(cashTxnRef, {
+              type: 'out',
+              category: 'supplierPayment',
+              source: 'purchase',
+              amount: paid,
+              supplierId: selectedSupplierId,
+              supplierName: supplier?.name || '',
+              invoiceId: purchaseRef.id,
+              invoiceNo: billNo,
+              paymentMethod,
+              bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
+              bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
+              description: `📦 ${supplier?.name || 'Supplier'} — Rs.${(Number(paid) || 0).toFixed(2)} (Quick Purchase)`,
+              notes: purchasePayload.notes,
+              date: todayStr(),
+              time: new Date().toTimeString().slice(0, 5),
+              createdAt: serverTimestamp(),
+              isAutomatic: true,
+              uid: user.uid,
+            });
+          }
+
+          await batch.commit();
+        } catch (cloudErr) {
+          console.warn('Pro cloud sync deferment:', cloudErr.message);
+        }
       }
 
-      if (paid > 0) {
-        const cashTxnRef = doc(collection(db, `users/${user.uid}/cashTransactions`));
-        batch.set(cashTxnRef, {
-          type: 'out',
-          category: 'supplierPayment',
-          source: 'purchase',
-          amount: paid,
-          supplierId: selectedSupplierId,
-          supplierName: supplier?.name || '',
-          invoiceId: purchaseRef.id,
-          invoiceNo: billNo,
-          paymentMethod,
-          bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
-          bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
-          description: `📦 ${supplier?.name || 'Supplier'} — Rs.${(Number(paid) || 0).toFixed(2)} (Quick Purchase)`,
-          notes: purchasePayload.notes,
-          date: todayStr(),
-          time: new Date().toTimeString().slice(0, 5),
-          createdAt: serverTimestamp(),
-          isAutomatic: true,
-          uid: user.uid,
-        });
-      }
-
-      await batch.commit();
-      
       const msg = balanceDue > 0.01
         ? `✅ ${item.name} ${t.stockUpdatedMsg}\n💵 Rs.${paid.toLocaleString()} ${t.paidAmountText}\n🔴 ${t.creditBalText}: Rs.${balanceDue.toLocaleString()}`
         : `✅ ${item.name} ${t.stockUpdatedMsg}\n💵 ${t.fullyPaidText} (Rs.${paid.toLocaleString()})`;
@@ -1144,19 +1324,17 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
           </div>
           <button type="button" onClick={onClose} style={{ background: 'rgba(255,255,255,0.2)', border: 'none', color: 'white', borderRadius: '50%', width: 28, height: 28, cursor: 'pointer' }}>✕</button>
         </div>
-
         <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div style={{ background: '#f0f9ff', padding: 12, borderRadius: 10, border: '1px solid #bfdbfe' }}>
             <div style={{ fontSize: 11, color: '#0369a1', fontWeight: 'bold' }}>📦 {t.itemToPurchase}</div>
             <div style={{ fontWeight: 'bold', fontSize: 15, color: '#0369a1', marginTop: 2 }}>{item?.name}</div>
             {getSinhala(item) && <div style={{ fontSize: 12, color: '#0284c7', marginTop: 2 }}>{getSinhala(item)}</div>}
           </div>
-
           <div ref={supplierRef} style={{ position: 'relative' }}>
             <label style={S.label}>🏪 {t.supplier} *</label>
-            
+
             {selectedSupplier ? (
-              <div style={{ 
+              <div style={{
                 padding: 12, borderRadius: 12, border: '2px solid #10b981',
                 background: '#f0fdf4', display: 'flex', alignItems: 'center', gap: 12,
               }}>
@@ -1224,7 +1402,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
                 style={{ ...S.input, border: '2px solid #cbd5e1' }}
               />
             )}
-
             {showSupplierDropdown && !selectedSupplier && (
               <div style={{
                 position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 300,
@@ -1282,7 +1459,7 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
                           {bal !== 0 && (
                             <div style={{ textAlign: 'right' }}>
                               <div style={{ fontSize: 9, color: '#94a3b8' }}>{t.credit}</div>
-                              <div style={{ 
+                              <div style={{
                                 fontSize: 12, fontWeight: 800,
                                 color: bal > 0 ? '#dc2626' : '#16a34a',
                               }}>
@@ -1293,7 +1470,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
                         </div>
                       );
                     })}
-
                     {supplierSearchQ.trim() && filteredSuppliers.length === 0 && (
                       <div style={{ padding: 20, textAlign: 'center' }}>
                         <div style={{ fontSize: 30, marginBottom: 6 }}>🔍</div>
@@ -1316,11 +1492,10 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
                         </button>
                       </div>
                     )}
-
                     <div
                       onClick={() => {
-                        setNewSupplierForm({ 
-                          name: supplierSearchQ.trim(), phone: '', company: '', address: '' 
+                        setNewSupplierForm({
+                          name: supplierSearchQ.trim(), phone: '', company: '', address: ''
                         });
                         setShowAddNewSupplier(true);
                       }}
@@ -1342,7 +1517,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
                     </div>
                   </div>
                 )}
-
                 {showAddNewSupplier && (
                   <div style={{ padding: 16, background: '#f0fdf4', borderTop: '2px solid #10b981' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
@@ -1389,8 +1563,8 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
                           type="button"
                           onClick={handleSaveNewSupplier}
                           disabled={savingSupplier || !newSupplierForm.name.trim()}
-                          style={{ 
-                            ...S.btn(savingSupplier ? '#94a3b8' : '#10b981'), 
+                          style={{
+                            ...S.btn(savingSupplier ? '#94a3b8' : '#10b981'),
                             flex: 2, padding: '8px 14px', fontSize: 12,
                             cursor: savingSupplier ? 'not-allowed' : 'pointer',
                           }}
@@ -1404,7 +1578,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
               </div>
             )}
           </div>
-
           <div style={S.grid2}>
             <div>
               <label style={S.label}>{t.qtyPurchase}</label>
@@ -1427,7 +1600,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
               />
             </div>
           </div>
-
           <div style={{
             padding: 12, background: 'linear-gradient(135deg,#eff6ff,#dbeafe)',
             borderRadius: 10, border: '1px solid #bfdbfe',
@@ -1436,7 +1608,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
             <span style={{ fontWeight: 'bold', fontSize: 14, color: '#1e40af' }}>{t.totalBillLbl}:</span>
             <span style={{ fontWeight: 900, fontSize: 22, color: '#1e40af' }}>Rs. {totalCost.toLocaleString()}</span>
           </div>
-
           <div>
             <label style={S.label}>{t.paymentMethodLbl}</label>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
@@ -1463,7 +1634,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
               ))}
             </div>
           </div>
-
           {paymentMethod === 'bank' && bankAccounts.length > 0 && (
             <div>
               <label style={S.label}>{t.selectBankAcc}</label>
@@ -1481,7 +1651,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
               </select>
             </div>
           )}
-
           {paymentMethod !== 'credit' && (
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
@@ -1508,7 +1677,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
               />
             </div>
           )}
-
           {balanceDue > 0.01 && (
             <div style={{
               padding: '10px 14px', borderRadius: 10, border: '2px solid #fecaca',
@@ -1519,7 +1687,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
               <span style={{ fontWeight: 900, color: '#dc2626', fontSize: 18 }}>Rs. {balanceDue.toLocaleString()}</span>
             </div>
           )}
-
           <div style={{ display: 'flex', gap: 10, marginTop: 6 }}>
             <button
               type="button"
@@ -1541,7 +1708,6 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
               {saving ? `⏳ ${t.savingIn}` : `💾 ${t.confirmBtn} (Rs.${paid.toLocaleString()})`}
             </button>
           </div>
-
         </div>
       </div>
     </div>
@@ -1551,19 +1717,50 @@ function QuickPurchaseModal({ isOpen, item, user, onClose, t }) {
 /* ════════════════════════════════════════
    9. ADD NEW CUSTOMER MINI FORM
    ════════════════════════════════════════ */
-function AddNewCustomerInline({ uid, initialName, initialPhone, onSaved, onCancel, t }) {
+function AddNewCustomerInline({ uid, isPro, initialName, initialPhone, onSaved, onCancel, t }) {
   const [form, setForm] = useState({ name: initialName || '', phone: initialPhone || '', address: '' });
   const [saving, setSaving] = useState(false);
+
   const handleSave = async () => {
     if (!form.name.trim() && !form.phone.trim()) return;
     setSaving(true);
     try {
-      const customerData = { uid, name: form.name.trim(), phone: normalizePhone(form.phone), address: form.address.trim(), currentBalance: 0, createdAt: serverTimestamp(), updatedAt: serverTimestamp(), source: 'vehicleTrip' };
-      const docRef = await addDoc(collection(db, 'customers'), customerData);
-      onSaved({ id: docRef.id, ...customerData });
-    } catch (e) { console.error('Save customer error:', e); alert((t.customerSaveError || 'Error') + ': ' + e.message); }
-    finally { setSaving(false); }
+      const customerData = {
+        uid,
+        userId: uid,
+        name: form.name.trim(),
+        phone: normalizePhone(form.phone),
+        address: form.address.trim(),
+        currentBalance: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        source: 'vehicleTrip',
+      };
+
+      let newCustId = generateLocalId('cust');
+      if (isPro && navigator.onLine) {
+        const docRef = await addDoc(collection(db, 'customers'), {
+          ...customerData,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        newCustId = docRef.id;
+      }
+
+      const savedCust = { id: newCustId, ...customerData };
+      const custTable = getTable('customers');
+      if (custTable) await custTable.put(savedCust);
+      notifyDataMutation('customers', 'add', savedCust);
+
+      onSaved(savedCust);
+    } catch (e) {
+      console.error('Save customer error:', e);
+      alert((t.customerSaveError || 'Error') + ': ' + e.message);
+    } finally {
+      setSaving(false);
+    }
   };
+
   return (
     <div style={{ padding: 16, background: '#f0fdf4', borderTop: '2px solid #10b981' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
@@ -1588,7 +1785,7 @@ function AddNewCustomerInline({ uid, initialName, initialPhone, onSaved, onCance
 /* ════════════════════════════════════════
    10. CUSTOMER SEARCH COMPONENT
    ════════════════════════════════════════ */
-function CustomerSearch({ uid, value, onChange, placeholder, t }) {
+function CustomerSearch({ uid, isPro, value, onChange, placeholder, t }) {
   const [customers, setCustomers] = useState([]);
   const [q, setQ] = useState('');
   const [open, setOpen] = useState(false);
@@ -1597,16 +1794,38 @@ function CustomerSearch({ uid, value, onChange, placeholder, t }) {
 
   useEffect(() => {
     if (!uid) return;
-    const unsub = onSnapshot(query(collection(db, 'customers'), where('uid', '==', uid)), (s) => setCustomers(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
-      }
+
+    if (!isPro) {
+      // Free User: strictly local Dexie
+      const loadDexieCustomers = async () => {
+        const table = getTable('customers');
+        if (table) {
+          const rows = await table.filter(c => c.uid === uid || c.userId === uid).toArray();
+          setCustomers(rows || []);
+        }
+      };
+      loadDexieCustomers();
+
+      const handleMutation = (e) => {
+        if (e.detail?.table === 'customers') loadDexieCustomers();
+      };
+      window.addEventListener('dexie-data-mutated', handleMutation);
+      return () => window.removeEventListener('dexie-data-mutated', handleMutation);
+    } else {
+      // Pro User: Firebase Cloud Sync
+      const unsub = onSnapshot(
+        query(collection(db, 'customers'), where('uid', '==', uid)),
+        (s) => {
+          const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+          setCustomers(list);
+          const table = getTable('customers');
+          if (table) list.forEach(c => table.put(c).catch(() => {}));
+        },
+        (error) => console.warn("Firestore customers listener error:", error?.code)
+      );
+      return unsub;
     }
-  );
-    return unsub;
-  }, [uid]);
+  }, [uid, isPro]);
 
   useEffect(() => {
     const h = (e) => { if (ref.current && !ref.current.contains(e.target)) { setOpen(false); setShowAddNew(false); } };
@@ -1626,7 +1845,12 @@ function CustomerSearch({ uid, value, onChange, placeholder, t }) {
 
   const selected = customers.find((c) => c.id === value);
 
-  const handleNewCustomerSaved = (newCust) => { onChange(newCust.id, newCust); setShowAddNew(false); setOpen(false); setQ(''); };
+  const handleNewCustomerSaved = (newCust) => {
+    onChange(newCust.id, newCust);
+    setShowAddNew(false);
+    setOpen(false);
+    setQ('');
+  };
 
   return (
     <div ref={ref} style={{ position: 'relative' }}>
@@ -1680,7 +1904,7 @@ function CustomerSearch({ uid, value, onChange, placeholder, t }) {
               )}
             </div>
           )}
-          {showAddNew && (<AddNewCustomerInline uid={uid} initialName={isPhoneSearch ? '' : q} initialPhone={isPhoneSearch ? q : ''} onSaved={handleNewCustomerSaved} onCancel={() => setShowAddNew(false)} t={t} />)}
+          {showAddNew && (<AddNewCustomerInline uid={uid} isPro={isPro} initialName={isPhoneSearch ? '' : q} initialPhone={isPhoneSearch ? q : ''} onSaved={handleNewCustomerSaved} onCancel={() => setShowAddNew(false)} t={t} />)}
         </div>
       )}
     </div>
@@ -1688,9 +1912,9 @@ function CustomerSearch({ uid, value, onChange, placeholder, t }) {
 }
 
 /* ════════════════════════════════════════
-   11. ADD / EDIT VEHICLE MODAL
+   11. ADD / EDIT VEHICLE MODAL (Dual-Tier)
    ════════════════════════════════════════ */
-function VehicleModal({ basePath, vehicle, vehicles, onClose, onSaved, t }) {
+function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSaved, t }) {
   const [form, setForm] = useState({
     vehicleNo: '',
     vehicleType: 'truck',
@@ -1758,8 +1982,8 @@ function VehicleModal({ basePath, vehicle, vehicles, onClose, onSaved, t }) {
   const filteredTypes = useMemo(() => {
     if (!typeSearchQ.trim()) return vehicleTypesOptions;
     const q = typeSearchQ.toLowerCase().trim();
-    return vehicleTypesOptions.filter(opt => 
-      opt.label.toLowerCase().includes(q) || 
+    return vehicleTypesOptions.filter(opt =>
+      opt.label.toLowerCase().includes(q) ||
       opt.value.toLowerCase().includes(q)
     );
   }, [vehicleTypesOptions, typeSearchQ]);
@@ -1777,17 +2001,46 @@ function VehicleModal({ basePath, vehicle, vehicles, onClose, onSaved, t }) {
     if (!form.vehicleNo.trim()) return alert(t.vehicleNo + '!');
     setSaving(true);
     try {
+      const payload = {
+        ...form,
+        uid,
+        userId: uid,
+        updatedAt: new Date().toISOString(),
+      };
+
+      const vehTable = getTable('vehicles');
+
       if (vehicle?.id) {
-        await updateDoc(doc(db, `${basePath}/vehicles`, vehicle.id), {
-          ...form,
-          updatedAt: serverTimestamp()
-        });
+        // Update existing vehicle
+        const updatedVeh = { ...vehicle, ...payload };
+        if (vehTable) await vehTable.put(updatedVeh);
+        notifyDataMutation('vehicles', 'update', updatedVeh);
+
+        if (isPro && navigator.onLine) {
+          await updateDoc(doc(db, `${basePath}/vehicles`, vehicle.id), {
+            ...form,
+            updatedAt: serverTimestamp(),
+          });
+        }
       } else {
-        await addDoc(collection(db, `${basePath}/vehicles`), {
-          ...form,
-          createdAt: serverTimestamp()
-        });
+        // Add new vehicle
+        let newVehId = generateLocalId('veh');
+        if (isPro && navigator.onLine) {
+          const docRef = await addDoc(collection(db, `${basePath}/vehicles`), {
+            ...form,
+            uid,
+            userId: uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          newVehId = docRef.id;
+        }
+
+        const newVeh = { id: newVehId, ...payload, createdAt: new Date().toISOString() };
+        if (vehTable) await vehTable.put(newVeh);
+        notifyDataMutation('vehicles', 'add', newVeh);
       }
+
       onSaved?.();
       onClose();
     } catch (e) {
@@ -1815,11 +2068,11 @@ function VehicleModal({ basePath, vehicle, vehicles, onClose, onSaved, t }) {
 
             <div ref={typeDropdownRef} style={{ position: 'relative' }}>
               <label style={S.label}>{t.vehicleType}</label>
-              <div 
+              <div
                 onClick={() => setShowTypeDropdown(!showTypeDropdown)}
-                style={{ 
+                style={{
                   ...S.input, cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                  background: '#f0fdf4', borderColor: '#10b981', fontWeight: 'bold' 
+                  background: '#f0fdf4', borderColor: '#10b981', fontWeight: 'bold'
                 }}
               >
                 <span>{displayTypeLabel}</span>
@@ -1833,7 +2086,7 @@ function VehicleModal({ basePath, vehicle, vehicles, onClose, onSaved, t }) {
                   boxShadow: '0 8px 24px rgba(0,0,0,0.15)', marginTop: 4, overflow: 'hidden'
                 }}>
                   <div style={{ padding: 8, borderBottom: '1px solid #e2e8f0' }}>
-                    <input 
+                    <input
                       autoFocus
                       placeholder={t.searchVehicleType}
                       value={typeSearchQ}
@@ -1841,7 +2094,7 @@ function VehicleModal({ basePath, vehicle, vehicles, onClose, onSaved, t }) {
                       style={{ ...S.input, padding: '8px 10px', fontSize: 13 }}
                     />
                   </div>
-                  
+
                   <div style={{ maxHeight: 200, overflowY: 'auto' }}>
                     {filteredTypes.map(opt => (
                       <div
@@ -1860,17 +2113,17 @@ function VehicleModal({ basePath, vehicle, vehicles, onClose, onSaved, t }) {
                     ))}
 
                     {typeSearchQ.trim() && !exactMatchExists && (
-                      <div 
+                      <div
                         onClick={() => {
                           const val = typeSearchQ.trim();
                           setForm(p => ({ ...p, vehicleType: val }));
                           setShowTypeDropdown(false);
                           setTypeSearchQ('');
                         }}
-                        style={{ 
-                          padding: '12px 14px', background: '#f0fdf4', color: '#059669', 
+                        style={{
+                          padding: '12px 14px', background: '#f0fdf4', color: '#059669',
                           fontWeight: 'bold', cursor: 'pointer', borderTop: '2px solid #e2e8f0',
-                          fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 
+                          fontSize: 13, display: 'flex', alignItems: 'center', gap: 6
                         }}
                       >
                         <span>➕</span>
@@ -1923,9 +2176,9 @@ function VehicleModal({ basePath, vehicle, vehicles, onClose, onSaved, t }) {
 }
 
 /* ════════════════════════════════════════
-   12. ADD TRIP MODAL
+   12. ADD TRIP MODAL (Dual-Tier Free 0% vs Pro)
    ════════════════════════════════════════ */
-function AddTripModal({ basePath, uid, vehicles, onClose, onSaved, t, lang }) {
+function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lang }) {
   const [form, setForm] = useState({
     tripDate: todayStr(), vehicleId: '', customerId: '', customerName: '', customerPhone: '',
     fromLocation: '', toLocation: '', fare: '', paidAmount: '', paymentMethod: 'cash', notes: '',
@@ -1939,23 +2192,41 @@ function AddTripModal({ basePath, uid, vehicles, onClose, onSaved, t, lang }) {
   const [saving, setSaving] = useState(false);
   const [stockControlEnabled, setStockControlEnabled] = useState(true);
   const [quickPurchaseItem, setQuickPurchaseItem] = useState(null);
-
   const [allItems, setAllItems] = useState([]);
+
+  // Fetch Items: Free -> Dexie only, Pro -> Firestore
   useEffect(() => {
     if (!uid) return;
-    const unsub = onSnapshot(
-      query(collection(db, 'items'), where('uid', '==', uid)),
-      (snap) => setAllItems(snap.docs.map((d) => ({ id: d.id, ...d.data() })))
-    ,
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
-      }
+
+    if (!isPro) {
+      const loadDexieItems = async () => {
+        const table = getTable('items');
+        if (table) {
+          const rows = await table.filter(i => i.uid === uid || i.userId === uid).toArray();
+          setAllItems(rows || []);
+        }
+      };
+      loadDexieItems();
+
+      const handleMutation = (e) => {
+        if (e.detail?.table === 'items') loadDexieItems();
+      };
+      window.addEventListener('dexie-data-mutated', handleMutation);
+      return () => window.removeEventListener('dexie-data-mutated', handleMutation);
+    } else {
+      const unsub = onSnapshot(
+        query(collection(db, 'items'), where('uid', '==', uid)),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          setAllItems(list);
+          const table = getTable('items');
+          if (table) list.forEach(i => table.put(i).catch(() => {}));
+        },
+        (error) => console.warn("Firestore items listener error:", error?.code)
+      );
+      return unsub;
     }
-  );
-    return unsub;
-  }, [uid]);
+  }, [uid, isPro]);
 
   const fare = R2(form.fare);
   const meterTotal = form.useMeter ? R2(R2(form.meterUnits) * R2(form.meterRate)) : 0;
@@ -2004,57 +2275,211 @@ function AddTripModal({ basePath, uid, vehicles, onClose, onSaved, t, lang }) {
     setSaving(true);
     try {
       const vehicle = vehicles.find((v) => v.id === form.vehicleId);
+      const tripId = generateLocalId('trp');
+
       const tripData = {
-        uid, tripDate: Timestamp.fromDate(new Date(form.tripDate + 'T12:00:00')),
-        vehicleId: form.vehicleId, vehicleName: vehicle?.vehicleNo || '', vehicleType: vehicle?.vehicleType || '',
-        customerId: form.customerId || null, customerName: form.customerName || t.guestCustomer, customerPhone: form.customerPhone || '',
-        fromLocation: form.fromLocation, toLocation: form.toLocation, fare,
-        meterUnits: form.useMeter ? R2(form.meterUnits) : 0, meterRate: form.useMeter ? R2(form.meterRate) : 0, meterKmTotal: meterTotal,
-        meterHours: form.useHours ? R2(form.meterHours) : 0, hourlyRate: form.useHours ? R2(form.hourlyRate) : 0, meterHoursTotal: hoursTotal,
-        meterDays: form.useDays ? R2(form.meterDays) : 0, dailyRate: form.useDays ? R2(form.dailyRate) : 0, meterDaysTotal: daysTotal,
-        meterMonths: form.useMonths ? R2(form.meterMonths) : 0, monthlyRate: form.useMonths ? R2(form.monthlyRate) : 0, meterMonthsTotal: monthsTotal,
-        damageAmount: damageAmt, damageNote: form.useDamage ? form.damageNote.trim() : '',
+        id: tripId,
+        uid,
+        userId: uid,
+        tripDate: new Date(form.tripDate + 'T12:00:00').toISOString(),
+        vehicleId: form.vehicleId,
+        vehicleName: vehicle?.vehicleNo || '',
+        vehicleType: vehicle?.vehicleType || '',
+        customerId: form.customerId || null,
+        customerName: form.customerName || t.guestCustomer,
+        customerPhone: form.customerPhone || '',
+        fromLocation: form.fromLocation,
+        toLocation: form.toLocation,
+        fare,
+        meterUnits: form.useMeter ? R2(form.meterUnits) : 0,
+        meterRate: form.useMeter ? R2(form.meterRate) : 0,
+        meterKmTotal: meterTotal,
+        meterHours: form.useHours ? R2(form.meterHours) : 0,
+        hourlyRate: form.useHours ? R2(form.hourlyRate) : 0,
+        meterHoursTotal: hoursTotal,
+        meterDays: form.useDays ? R2(form.meterDays) : 0,
+        dailyRate: form.useDays ? R2(form.dailyRate) : 0,
+        meterDaysTotal: daysTotal,
+        meterMonths: form.useMonths ? R2(form.meterMonths) : 0,
+        monthlyRate: form.useMonths ? R2(form.monthlyRate) : 0,
+        meterMonthsTotal: monthsTotal,
+        damageAmount: damageAmt,
+        damageNote: form.useDamage ? form.damageNote.trim() : '',
         cargoItems: cargoItems.map((ci) => ({
-          goodsId: ci.goodsId || '', goodsName: ci.goodsName, goodsNameSi: ci.goodsNameSi || '',
-          qty: R2(ci.qty), unitPrice: R2(ci.unitPrice), originalPrice: R2(ci.originalPrice || ci.unitPrice), total: R2(ci.total),
+          goodsId: ci.goodsId || '',
+          goodsName: ci.goodsName,
+          goodsNameSi: ci.goodsNameSi || '',
+          qty: R2(ci.qty),
+          unitPrice: R2(ci.unitPrice),
+          originalPrice: R2(ci.originalPrice || ci.unitPrice),
+          total: R2(ci.total),
         })),
-        totalBillAmount: totalBill, paidAmount: paid, balanceDue, paymentMethod: form.paymentMethod, notes: form.notes, createdAt: serverTimestamp(),
+        totalBillAmount: totalBill,
+        paidAmount: paid,
+        balanceDue,
+        paymentMethod: form.paymentMethod,
+        notes: form.notes,
+        createdAt: new Date().toISOString(),
       };
 
-      const batch = writeBatch(db);
-      const tripRef = doc(collection(db, `${basePath}/vehicleTrips`));
-      batch.set(tripRef, tripData);
+      // 1. Dexie Local DB Mutation (Instant Offline Guarantee)
+      const tripsTable = getTable('vehicleTrips');
+      if (tripsTable) await tripsTable.put(tripData);
+      notifyDataMutation('vehicleTrips', 'add', tripData);
 
-      cargoItems.forEach((ci) => {
-        if (ci.goodsId) {
-          const itemRef = doc(db, 'items', ci.goodsId);
-          batch.update(itemRef, {
-            stock: increment(-R2(ci.qty)),
-            currentStock: increment(-R2(ci.qty)),
-            'stocks.Main_Store': increment(-R2(ci.qty)),
-          });
+      // Cargo stock reduction in Dexie
+      const itemsTable = getTable('items');
+      if (itemsTable) {
+        for (const ci of cargoItems) {
+          if (ci.goodsId) {
+            const currentItem = await itemsTable.get(ci.goodsId);
+            if (currentItem) {
+              const curStock = getDocStock(currentItem);
+              const updatedItem = {
+                ...currentItem,
+                stock: Math.max(0, curStock - R2(ci.qty)),
+                currentStock: Math.max(0, curStock - R2(ci.qty)),
+                stocks: {
+                  ...(currentItem.stocks || {}),
+                  Main_Store: Math.max(0, (R2(currentItem.stocks?.Main_Store) || 0) - R2(ci.qty)),
+                },
+                updatedAt: new Date().toISOString(),
+              };
+              await itemsTable.put(updatedItem);
+              notifyDataMutation('items', 'update', updatedItem);
+            }
+          }
         }
-      });
+      }
 
+      // Customer Balance & Transaction in Dexie
       if (form.customerId && balanceDue > 0) {
-        batch.update(doc(db, 'customers', form.customerId), { currentBalance: increment(balanceDue), updatedAt: serverTimestamp() });
-        const txnRef = doc(collection(db, 'customerTransactions'));
-        batch.set(txnRef, { uid, customerId: form.customerId, type: 'credit', amount: totalBill, date: form.tripDate, note: `${t.baseFare} (${vehicle?.vehicleNo || ''})`, source: 'vehicleTrip', tripId: tripRef.id, createdAt: serverTimestamp(), timestamp: Date.now() });
-        
-        if (paid > 0) {
-          const payTxnRef = doc(collection(db, 'customerTransactions'));
-          batch.set(payTxnRef, { uid, customerId: form.customerId, type: 'payment', amount: paid, date: form.tripDate, note: `${t.paidAmount} (${vehicle?.vehicleNo || ''})`, source: 'vehicleTrip', tripId: tripRef.id, paymentMethod: form.paymentMethod, createdAt: serverTimestamp(), timestamp: Date.now() + 100 });
+        const custTable = getTable('customers');
+        if (custTable) {
+          const cust = await custTable.get(form.customerId);
+          if (cust) {
+            const updatedCust = {
+              ...cust,
+              currentBalance: (Number(cust.currentBalance) || 0) + balanceDue,
+              updatedAt: new Date().toISOString(),
+            };
+            await custTable.put(updatedCust);
+            notifyDataMutation('customers', 'update', updatedCust);
+          }
+        }
+
+        const txnTable = getTable('customerTransactions');
+        if (txnTable) {
+          const txnCredit = {
+            id: generateLocalId('ctxn'),
+            uid, userId: uid, customerId: form.customerId, type: 'credit',
+            amount: totalBill, date: form.tripDate, note: `${t.baseFare} (${vehicle?.vehicleNo || ''})`,
+            source: 'vehicleTrip', tripId, createdAt: new Date().toISOString(), timestamp: Date.now()
+          };
+          await txnTable.put(txnCredit);
+          notifyDataMutation('customerTransactions', 'add', txnCredit);
+
+          if (paid > 0) {
+            const txnPay = {
+              id: generateLocalId('ctxn_pay'),
+              uid, userId: uid, customerId: form.customerId, type: 'payment',
+              amount: paid, date: form.tripDate, note: `${t.paidAmount} (${vehicle?.vehicleNo || ''})`,
+              source: 'vehicleTrip', tripId, paymentMethod: form.paymentMethod, createdAt: new Date().toISOString(), timestamp: Date.now() + 100
+            };
+            await txnTable.put(txnPay);
+            notifyDataMutation('customerTransactions', 'add', txnPay);
+          }
         }
       }
 
+      // Cash transaction in Dexie
       if (paid > 0) {
-        const cashTxnRef = doc(collection(db, `users/${uid}/cashTransactions`));
-        batch.set(cashTxnRef, { uid, type: 'in', category: 'vehicleIncome', source: 'vehicleTrip', description: `${t.title} - ${form.customerName || t.guestCustomer}`, amount: paid, paymentMethod: form.paymentMethod, customerId: form.customerId || null, customerName: form.customerName || t.guestCustomer, tripId: tripRef.id, date: form.tripDate, timestamp: Timestamp.fromDate(new Date(form.tripDate + 'T12:00:00')), createdAt: serverTimestamp(), isAutomatic: true });
+        const cashTable = getTable('cashTransactions');
+        if (cashTable) {
+          const cashTxn = {
+            id: generateLocalId('ctxn_cash'),
+            uid, userId: uid, type: 'in', category: 'vehicleIncome', source: 'vehicleTrip',
+            description: `${t.title} - ${form.customerName || t.guestCustomer}`,
+            amount: paid, paymentMethod: form.paymentMethod, customerId: form.customerId || null,
+            customerName: form.customerName || t.guestCustomer, tripId, date: form.tripDate,
+            createdAt: new Date().toISOString(), isAutomatic: true
+          };
+          await cashTable.put(cashTxn);
+          notifyDataMutation('cashTransactions', 'add', cashTxn);
+        }
       }
 
-      await batch.commit();
-      onSaved?.(); onClose();
-    } catch (e) { alert('Error: ' + e.message); } finally { setSaving(false); }
+      // 2. Cloud Sync if Pro User and Online
+      if (isPro && navigator.onLine) {
+        try {
+          const batch = writeBatch(db);
+          const tripRef = doc(collection(db, `${basePath}/vehicleTrips`), tripId);
+          batch.set(tripRef, {
+            ...tripData,
+            tripDate: Timestamp.fromDate(new Date(form.tripDate + 'T12:00:00')),
+            createdAt: serverTimestamp(),
+          });
+
+          cargoItems.forEach((ci) => {
+            if (ci.goodsId) {
+              const itemRef = doc(db, 'items', ci.goodsId);
+              batch.update(itemRef, {
+                stock: increment(-R2(ci.qty)),
+                currentStock: increment(-R2(ci.qty)),
+                'stocks.Main_Store': increment(-R2(ci.qty)),
+              });
+            }
+          });
+
+          if (form.customerId && balanceDue > 0) {
+            batch.update(doc(db, 'customers', form.customerId), {
+              currentBalance: increment(balanceDue),
+              updatedAt: serverTimestamp()
+            });
+
+            const txnRef = doc(collection(db, 'customerTransactions'));
+            batch.set(txnRef, {
+              uid, customerId: form.customerId, type: 'credit', amount: totalBill,
+              date: form.tripDate, note: `${t.baseFare} (${vehicle?.vehicleNo || ''})`,
+              source: 'vehicleTrip', tripId, createdAt: serverTimestamp(), timestamp: Date.now()
+            });
+
+            if (paid > 0) {
+              const payTxnRef = doc(collection(db, 'customerTransactions'));
+              batch.set(payTxnRef, {
+                uid, customerId: form.customerId, type: 'payment', amount: paid,
+                date: form.tripDate, note: `${t.paidAmount} (${vehicle?.vehicleNo || ''})`,
+                source: 'vehicleTrip', tripId, paymentMethod: form.paymentMethod,
+                createdAt: serverTimestamp(), timestamp: Date.now() + 100
+              });
+            }
+          }
+
+          if (paid > 0) {
+            const cashTxnRef = doc(collection(db, `users/${uid}/cashTransactions`));
+            batch.set(cashTxnRef, {
+              uid, type: 'in', category: 'vehicleIncome', source: 'vehicleTrip',
+              description: `${t.title} - ${form.customerName || t.guestCustomer}`,
+              amount: paid, paymentMethod: form.paymentMethod, customerId: form.customerId || null,
+              customerName: form.customerName || t.guestCustomer, tripId, date: form.tripDate,
+              timestamp: Timestamp.fromDate(new Date(form.tripDate + 'T12:00:00')),
+              createdAt: serverTimestamp(), isAutomatic: true
+            });
+          }
+
+          await batch.commit();
+        } catch (cloudErr) {
+          console.warn('Pro trip cloud sync deferment:', cloudErr.message);
+        }
+      }
+
+      onSaved?.();
+      onClose();
+    } catch (e) {
+      alert('Error: ' + e.message);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -2064,6 +2489,7 @@ function AddTripModal({ basePath, uid, vehicles, onClose, onSaved, t, lang }) {
           isOpen={!!quickPurchaseItem}
           item={quickPurchaseItem}
           user={{ uid }}
+          isPro={isPro}
           onClose={() => setQuickPurchaseItem(null)}
           t={t}
         />
@@ -2081,7 +2507,7 @@ function AddTripModal({ basePath, uid, vehicles, onClose, onSaved, t, lang }) {
             <div><label style={S.label}>{t.vehicle} *</label><select value={form.vehicleId} onChange={(e) => setForm((p) => ({ ...p, vehicleId: e.target.value }))} style={S.input}><option value="">{t.selectVehicle}</option>{vehicles.filter((v) => v.isActive !== false).map((v) => (<option key={v.id} value={v.id}>{v.vehicleNo} — {v.vehicleType}</option>))}</select></div>
           </div>
 
-          <div><label style={S.label}>{t.customer}</label><CustomerSearch uid={uid} value={form.customerId} onChange={handleCustomerChange} t={t} />
+          <div><label style={S.label}>{t.customer}</label><CustomerSearch uid={uid} isPro={isPro} value={form.customerId} onChange={handleCustomerChange} t={t} />
             {!form.customerId && (<div style={{ ...S.grid2, marginTop: 10 }}><input value={form.customerName} onChange={(e) => setForm((p) => ({ ...p, customerName: e.target.value }))} style={S.input} placeholder={`${t.customerName} (${t.guestCustomer})`} /><input value={form.customerPhone} onChange={(e) => setForm((p) => ({ ...p, customerPhone: e.target.value }))} style={S.input} placeholder={`${t.phone}`} /></div>)}
           </div>
 
@@ -2123,7 +2549,7 @@ function AddTripModal({ basePath, uid, vehicles, onClose, onSaved, t, lang }) {
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
               <label style={{ ...S.label, margin: 0, fontSize: 14 }}>📦 {t.cargo} ({t.optional})</label>
-              
+
               <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                 <button
                   type="button"
@@ -2293,10 +2719,10 @@ function ReportsTab({ trips, vehicles, t, lang }) {
 }
 
 /* ═══════════════════════════════════════════════════════════════
-   14. MAIN COMPONENT EXPORT
+   14. MAIN COMPONENT EXPORT (Dual-Tier Free 0% vs Pro)
    ═══════════════════════════════════════════════════════════════ */
 export default function VehicleIncomeManager() {
-  const { user } = useUserAuth();
+  const { user, userProfile } = useUserAuth();
   const { lang, t } = useLanguage();
 
   const [activeTab, setActiveTab] = useState('income');
@@ -2311,28 +2737,73 @@ export default function VehicleIncomeManager() {
   const [sortBy, setSortBy] = useState('dateDesc');
   const [payFilter, setPayFilter] = useState('all');
 
+  const isPro = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
   const basePath = useMemo(() => (user ? `users/${user.uid}` : null), [user]);
 
+  // Dual-Tier Data Sync: Free -> Dexie only, Pro -> Firestore Sync
   useEffect(() => {
-    if (!basePath) return;
-    const unsubV = onSnapshot(collection(db, `${basePath}/vehicles`), (s) => setVehicles(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
-      }
+    if (!user?.uid) {
+      setVehicles([]);
+      setTrips([]);
+      return;
     }
-  );
-    const unsubT = onSnapshot(query(collection(db, `${basePath}/vehicleTrips`), orderBy('tripDate', 'desc')), (s) => setTrips(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
-    (error) => {
-      console.warn("⚠️ Firestore listener error:", error?.code, error?.message);
-      if (error?.code === "resource-exhausted") {
-        console.warn("📊 Quota exceeded — offline data පමණක් භාවිතා වේ");
-      }
+
+    if (!isPro) {
+      // 🟢 FREE TIER: 0% FIREBASE QUOTA (Only IndexedDB + Hard Disk JSON)
+      const loadDexieData = async () => {
+        const vTable = getTable('vehicles');
+        if (vTable) {
+          const vList = await vTable.filter(v => v.uid === user.uid || v.userId === user.uid).toArray();
+          setVehicles(vList || []);
+        }
+
+        const tTable = getTable('vehicleTrips');
+        if (tTable) {
+          const tList = await tTable.filter(tr => tr.uid === user.uid || tr.userId === user.uid).toArray();
+          tList.sort((a, b) => toMs(b.tripDate) - toMs(a.tripDate));
+          setTrips(tList || []);
+        }
+      };
+
+      loadDexieData();
+
+      const handleMutation = (e) => {
+        if (e.detail?.table === 'vehicles' || e.detail?.table === 'vehicleTrips') {
+          loadDexieData();
+        }
+      };
+
+      window.addEventListener('dexie-data-mutated', handleMutation);
+      return () => window.removeEventListener('dexie-data-mutated', handleMutation);
+    } else {
+      // 🔵 PRO TIER & SUPER ADMIN: Firebase Cloud Sync
+      if (!basePath) return;
+
+      const unsubV = onSnapshot(
+        collection(db, `${basePath}/vehicles`),
+        (s) => {
+          const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+          setVehicles(list);
+          const vTable = getTable('vehicles');
+          if (vTable) list.forEach(v => vTable.put(v).catch(() => {}));
+        },
+        (error) => console.warn("Firestore vehicles listener error:", error?.code)
+      );
+
+      const unsubT = onSnapshot(
+        query(collection(db, `${basePath}/vehicleTrips`), orderBy('tripDate', 'desc')),
+        (s) => {
+          const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+          setTrips(list);
+          const tTable = getTable('vehicleTrips');
+          if (tTable) list.forEach(tr => tTable.put(tr).catch(() => {}));
+        },
+        (error) => console.warn("Firestore trips listener error:", error?.code)
+      );
+
+      return () => { unsubV(); unsubT(); };
     }
-  );
-    return () => { unsubV(); unsubT(); };
-  }, [basePath]);
+  }, [basePath, user?.uid, isPro]);
 
   const filteredTrips = useMemo(() => {
     let result = trips.filter((tr) => {
@@ -2365,30 +2836,46 @@ export default function VehicleIncomeManager() {
   return (
     <div style={S.container}>
       {outputInvoice && (<InvoiceOutputManager invoice={outputInvoice} initialMode="whatsapp" onClose={() => setOutputInvoice(null)} />)}
-      {showAddTrip && basePath && (<AddTripModal basePath={basePath} uid={user.uid} vehicles={vehicles} onClose={() => setShowAddTrip(false)} onSaved={() => setShowAddTrip(false)} t={t} lang={lang} />)}
-      
+      {showAddTrip && basePath && (
+        <AddTripModal
+          basePath={basePath}
+          uid={user.uid}
+          isPro={isPro}
+          vehicles={vehicles}
+          onClose={() => setShowAddTrip(false)}
+          onSaved={() => setShowAddTrip(false)}
+          t={t}
+          lang={lang}
+        />
+      )}
+
       {showAddVehicle && basePath && (
-        <VehicleModal 
-          basePath={basePath} 
+        <VehicleModal
+          basePath={basePath}
+          uid={user.uid}
+          isPro={isPro}
           vehicle={editingVehicle}
           vehicles={vehicles}
-          onClose={() => { setShowAddVehicle(false); setEditingVehicle(null); }} 
-          onSaved={() => { setShowAddVehicle(false); setEditingVehicle(null); }} 
-          t={t} 
+          onClose={() => { setShowAddVehicle(false); setEditingVehicle(null); }}
+          onSaved={() => { setShowAddVehicle(false); setEditingVehicle(null); }}
+          t={t}
         />
       )}
 
       <div style={S.header}>
         <div style={{ fontSize: 50, marginBottom: 10 }}>🚛</div>
         <h1 style={{ fontSize: 28, fontWeight: 900, margin: 0 }}>{t.title}</h1>
-        <p style={{ margin: '8px 0 0', opacity: 0.85, fontSize: 14 }}>{vehicles.length} {t.headerSubtitle} • {trips.length} {t.tripCountLabel}</p>
+        <p style={{ margin: '8px 0 0', opacity: 0.85, fontSize: 14 }}>
+          {vehicles.length} {t.headerSubtitle} • {trips.length} {t.tripCountLabel}
+          {!isPro && <span style={{ marginLeft: 10, background: 'rgba(255,255,255,0.2)', padding: '2px 8px', borderRadius: 6, fontSize: 11 }}>⚡ Free Offline Master Mode</span>}
+        </p>
       </div>
 
       <div style={S.tabs}>
         {tabs.map((tab) => (<button key={tab.key} onClick={() => setActiveTab(tab.key)} style={{ padding: '12px 24px', borderRadius: 12, border: 'none', cursor: 'pointer', fontWeight: 700, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8, background: activeTab === tab.key ? 'linear-gradient(135deg,#667eea,#764ba2)' : '#f8fafc', color: activeTab === tab.key ? 'white' : '#64748b', boxShadow: activeTab === tab.key ? '0 4px 12px rgba(102,126,234,0.3)' : 'none', transition: 'all 0.2s' }}><span>{tab.icon}</span><span>{tab.label}</span></button>))}
       </div>
 
-      {activeTab === 'expenses' && <VehicleExpenseTab vehicles={vehicles} lang={lang} />}
+      {activeTab === 'expenses' && <VehicleExpenseTab vehicles={vehicles} lang={lang} isPro={isPro} uid={user?.uid} />}
 
       {activeTab === 'income' && (
         <div style={S.card}>
@@ -2472,17 +2959,10 @@ export default function VehicleIncomeManager() {
                 const vTrips = trips.filter((x) => x.vehicleId === v.id);
                 const vIncome = vTrips.reduce((s, x) => s + R2(x.paidAmount || 0), 0);
                 const typeEmoji = {
-                  truck: '🚛',
-                  lorry: '🚚',
-                  van: '🚐',
-                  pickup: '🛻',
-                  threewheel: '🛺',
-                  car: '🚗',
-                  bus: '🚌',
-                  tractor: '🚜',
-                  bike: '🏍️'
+                  truck: '🚛', lorry: '🚚', van: '🚐', pickup: '🛻',
+                  threewheel: '🛺', car: '🚗', bus: '🚌', tractor: '🚜', bike: '🏍️'
                 }[v.vehicleType] || '🚗';
-                
+
                 return (
                   <div key={v.id} style={{ ...S.card, marginBottom: 0, border: '2px solid #e2e8f0', padding: 20, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
                     <div>
@@ -2494,13 +2974,13 @@ export default function VehicleIncomeManager() {
                       {v.driverName && <div style={{ fontSize: 13, color: '#475569', marginBottom: 6 }}>👨‍💼 {v.driverName} {v.driverPhone && `• ${v.driverPhone}`}</div>}
                       {v.capacity && <div style={{ fontSize: 12, color: '#64748b', marginBottom: 6 }}>⚖️ {t.weightCap}: {v.capacity}</div>}
                     </div>
-                    
+
                     <div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 12, paddingTop: 12, borderTop: '1px solid #e2e8f0', marginBottom: 12 }}>
                         <div style={{ textAlign: 'center' }}><div style={{ fontSize: 11, color: '#94a3b8' }}>{t.tripCount}</div><div style={{ fontWeight: 800, color: '#3b82f6' }}>{vTrips.length}</div></div>
                         <div style={{ textAlign: 'center' }}><div style={{ fontSize: 11, color: '#94a3b8' }}>{t.income}</div><div style={{ fontWeight: 800, color: '#16a34a', fontSize: 13 }}>Rs.{vIncome.toLocaleString()}</div></div>
                       </div>
-                      <button 
+                      <button
                         onClick={() => { setEditingVehicle(v); setShowAddVehicle(true); }}
                         style={{ ...S.btn('#3b82f6', 'white'), width: '100%', padding: '8px 12px', fontSize: 13, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
                       >
