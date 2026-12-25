@@ -1,5 +1,5 @@
 'use client';
-// components/Customers.jsx · v10.0 (Zero-Quota Free Tier + Super Admin Cloud Sync + Hard Disk Master JSON)
+// components/Customers.jsx · v10.1 (Fixed Import Casing + Zero-Quota Free Tier + Super Admin Cloud Sync)
 // 🛡️ Zero cross-tenant leakage. Strict Active UID Protection.
 // ⚡ Free Tier: 100% Offline-First (Dexie DB + Hard Disk Master JSON, 0% Firebase Quota)
 // ☁️ Pro Tier & Super Admin (wcpriyankara@gmail.com): Live Bi-directional Firestore Sync
@@ -23,7 +23,7 @@ import { useUserAuth } from '@/context/UserContext';
 import localDb, { ensureDbOpen } from '@/lib/localDb';
 import { normalizeDate } from '@/lib/utils';
 import PlanManager from '@/lib/planManager';
-import DualStorageManager, { autoSaveSingleJsonDebounced } from '@/lib/DualStorageManager';
+import DualStorageManager, { autoSaveSingleJsonDebounced } from '@/lib/dualStorageManager';
 import CustomerDetailClient from '@/app/(dashboard)/customers/[id]/CustomerDetailClient';
 
 /* ════════════════════════════════════════
@@ -165,7 +165,6 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
   try {
     await ensureDbOpen();
 
-    // 1. Safe scan of all offline storage tables in Dexie + LocalStorage fallback
     const [invs, sales, lns, debts, cusPays, pays, custTxns, genTxns] = await Promise.all([
       localDb.invoices ? localDb.invoices.toArray().catch(() => []) : [],
       localDb.sales ? localDb.sales.toArray().catch(() => []) : [],
@@ -179,7 +178,6 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
 
     const lsTxns = getLocalStorageTxns();
 
-    // 2. Build multi-field fast lookup mapping for all customers
     const idToCanonicalId = new Map();
     const phoneToCanonicalId = new Map();
     const nameToCanonicalId = new Map();
