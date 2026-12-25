@@ -1,37 +1,79 @@
 'use client';
+
 // app/(protected)/stock-adjustment/page.jsx
 // ✅ Synced with POS & ItemForm Canonical Database Fields
-// ✅ Real-time Purchased Batches (තොග) viewer (Array Guard Added)
-// ✅ Buying Price (Cost) Adjustment field
-// ✅ Robust error fallback & History Syncing
-// ✅ Adjust and Edit Old/Past/Active Batches directly with Auto-recalculated Item Stock
-// ✅ Reactive Live Sync for Edit Form Stock Fields with Dirty State Guard
-// ✅ Fixed Negative Stock Mismatch Bug on setting Batch Qty to 0
+// ✅ Dual-Tier Architecture: Free (0% Firebase Quota, Dexie + Hard Disk JSON Sync) vs Pro (Cloud Sync)
+// ✅ Strict Multi-tenant Data Isolation (strictly filtered by user.uid / userId)
+// ✅ Super Admin (wcpriyankara@gmail.com) & Pro Users: Full Firestore Cloud Sync
+// ✅ Real-time Purchased Batches (තොග) viewer & Virtual Deficit Batch injector
+// ✅ Cost, Retail, Wholesale & Loose Price & Discount Batch Adjustment
 // ✅ Full Real-time Sync for Stock Adjustments History
-// ✅ Expanded Batch Editor to Edit Retail, Wholesale & Loose Prices and Discounts directly!
-// ✅ FIXED: Virtual Deficit Batch injection to view and adjust POS Negative Stock directly!
-// ✅ Offline Capable: Works 100% without Internet using Dexie IndexedDB & Auto Syncs to Firestore on Reconnection
+// ✅ Safe Offline Fallback & Real-time Local Events (dexie-data-mutated)
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { db } from '@/lib/firebase';
-import {
-  collection, query, where, onSnapshot,
-  addDoc, doc, updateDoc, getDoc, serverTimestamp,
-  writeBatch
-} from 'firebase/firestore';
-import { localDb } from '@/lib/dexieDb';
 import { useUserAuth } from '@/context/UserContext';
 import { useLang } from '@/hooks/useLang';
 
-/* ═══════════════════════════════════════
-   DEXIE HELPER FUNCTIONS FOR OFFLINE SUPPORT
-═══════════════════════════════════════ */
+/* ══════════════════════════════════════════
+   SAFE FIREBASE IMPORTS — 100% OFFLINE SAFE
+══════════════════════════════════════════ */
+let db = null;
+let collection, query, where, onSnapshot, addDoc, doc, updateDoc, getDoc, serverTimestamp, writeBatch;
+
+try {
+  const firebaseMod = require('@/lib/firebase');
+  db = firebaseMod.db || null;
+} catch (e) {
+  console.warn('Firebase core offline:', e);
+}
+
+try {
+  const firestore = require('firebase/firestore');
+  collection = firestore.collection;
+  query = firestore.query;
+  where = firestore.where;
+  onSnapshot = firestore.onSnapshot;
+  addDoc = firestore.addDoc;
+  doc = firestore.doc;
+  updateDoc = firestore.updateDoc;
+  getDoc = firestore.getDoc;
+  serverTimestamp = firestore.serverTimestamp;
+  writeBatch = firestore.writeBatch;
+} catch (e) {
+  console.warn('Firestore SDK offline:', e);
+}
+
+/* ══════════════════════════════════════════
+   SAFE DEXIE LOCAL DB RESOLUTION
+══════════════════════════════════════════ */
+let localDb = null;
+try {
+  const dexieMod = require('@/lib/dexieDb');
+  localDb = dexieMod.localDb || dexieMod.dexieDb || dexieMod.default || null;
+} catch (e) {
+  if (typeof window !== 'undefined' && (window.localDb || window.dexieDb)) {
+    localDb = window.localDb || window.dexieDb;
+  }
+}
+
 const getTable = (tableName) => {
-  if (!localDb) return null;
-  if (localDb[tableName]) return localDb[tableName];
-  if (tableName === 'stockAdjustments' && localDb.adjustments) return localDb.adjustments;
-  if (tableName === 'stockAdjustments' && localDb.stock_adjustments) return localDb.stock_adjustments;
+  const dbInstance = localDb || (typeof window !== 'undefined' ? (window.localDb || window.dexieDb) : null);
+  if (!dbInstance) return null;
+  if (dbInstance[tableName]) return dbInstance[tableName];
+  if (tableName === 'stockAdjustments') {
+    return dbInstance.stockAdjustments || dbInstance.adjustments || dbInstance.stock_adjustments || null;
+  }
   return null;
+};
+
+const notifyDexieMutated = (table, action, data, id) => {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('dexie-data-mutated', {
+        detail: { table, action, data, id, timestamp: Date.now() },
+      })
+    );
+  }
 };
 
 const safePutLocal = async (tableName, item) => {
@@ -62,7 +104,7 @@ const safeGetAllLocal = async (tableName, uid) => {
     if (table) {
       const all = await table.toArray();
       if (uid) {
-        return all.filter(x => !x.uid || x.uid === uid);
+        return all.filter((x) => x.uid === uid || x.userId === uid);
       }
       return all;
     }
@@ -70,6 +112,25 @@ const safeGetAllLocal = async (tableName, uid) => {
     console.warn(`[Dexie] GetAll error on '${tableName}':`, err);
   }
   return [];
+};
+
+/* ══════════════════════════════════════════
+   TIER CHECK & MULTI-TENANT FILTER
+══════════════════════════════════════════ */
+const checkIsProUser = (user, profile) => {
+  if (!user) return false;
+  const email = (user.email || profile?.email || '').toLowerCase().trim();
+  if (email === 'wcpriyankara@gmail.com') return true;
+  if (profile?.role === 'super_admin' || user?.role === 'super_admin') return true;
+  if (profile?.isPro === true || user?.isPro === true) return true;
+  if (profile?.subscriptionPlan === 'pro' || user?.subscriptionPlan === 'pro') return true;
+  if (profile?.plan === 'pro' || user?.plan === 'pro') return true;
+  return false;
+};
+
+const filterByUid = (records, uid) => {
+  if (!Array.isArray(records) || !uid) return [];
+  return records.filter((r) => r.uid === uid || r.userId === uid);
 };
 
 /* ═══════════════════════════════════════
@@ -139,6 +200,8 @@ const TEXT = {
     saveBtn:          'සුරකින්න',
     offlineNotice:    'නොබැඳි මාදිලිය (Local Save)',
     syncedToast:      '🌐 Offline සිදුකළ සියලුම වෙනස්කම් Firestore වෙත සාර්ථකව Upload විය!',
+    freeModeBadge:    'Free Tier (0% Cloud Quota - Local Dexie & Hard Disk Sync)',
+    proModeBadge:     'Pro Tier (Cloud Sync Active)',
   },
   en: {
     pageTitle:        '📦 Stock & Price Adjustment',
@@ -203,6 +266,8 @@ const TEXT = {
     saveBtn:          'Save',
     offlineNotice:    'Offline Mode (Local Save)',
     syncedToast:      '🌐 Offline changes successfully synced to Firestore!',
+    freeModeBadge:    'Free Tier (0% Cloud Quota - Local Dexie & Hard Disk Sync)',
+    proModeBadge:     'Pro Tier (Cloud Sync Active)',
   },
 };
 
@@ -299,9 +364,11 @@ function ConfirmModal({ message, onConfirm, onCancel, t }) {
    MAIN COMPONENT
 ═══════════════════════════════════════ */
 export default function StockAdjustmentPage() {
-  const { user } = useUserAuth();
+  const { user, userProfile } = useUserAuth();
   const { lang } = useLang();
   const t = useMemo(() => TEXT[lang] || TEXT.si, [lang]);
+
+  const isPro = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
 
   const [items,       setItems]       = useState([]);
   const [adjustments, setAdjustments] = useState([]);
@@ -314,6 +381,7 @@ export default function StockAdjustmentPage() {
   const [selectedItem,   setSelectedItem]   = useState('');
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const dropdownRef = useRef(null);
+
   const [editData,      setEditData]      = useState(null);
   const [originalData,  setOriginalData]  = useState(null);
   const [isStockDirty,  setIsStockDirty]  = useState(false);
@@ -334,6 +402,7 @@ export default function StockAdjustmentPage() {
     looseDiscount: ''
   });
   const [isSavingBatch, setIsSavingBatch] = useState(false);
+
   const [toast,   setToast]   = useState(null);
   const [confirm, setConfirm] = useState(null);
 
@@ -380,7 +449,6 @@ export default function StockAdjustmentPage() {
     return (p - (p * d / 100)).toFixed(2);
   }, []);
 
-  // ✅ Modified to cleanly support and retain raw negative stock values
   const getActualStock = useCallback((item) => {
     if (!item) return 0;
     const s  = parseFloat(item.stock)        || 0;
@@ -398,20 +466,20 @@ export default function StockAdjustmentPage() {
 
   /* ── Find Live Selected Item ── */
   const liveSelectedItem = useMemo(() => {
-    return items.find(i => i.id === selectedItem) || null;
+    return items.find((i) => i.id === selectedItem) || null;
   }, [items, selectedItem]);
 
-  /* ── Reactively Sync stock when database updates (Guarded by Dirty State) ── */
+  /* ── Reactively Sync stock when database updates ── */
   useEffect(() => {
     if (!liveSelectedItem || !editData || isStockDirty) return;
     const liveStock = getActualStock(liveSelectedItem);
     if (editData.stock !== liveStock) {
-      setEditData(prev => ({ ...prev, stock: liveStock }));
-      setOriginalData(prev => ({ ...prev, stock: liveStock, _stock: liveStock }));
+      setEditData((prev) => ({ ...prev, stock: liveStock }));
+      setOriginalData((prev) => ({ ...prev, stock: liveStock, _stock: liveStock }));
     }
   }, [liveSelectedItem, isStockDirty, editData, getActualStock]);
 
-  /* ── Batch Helpers (allowing negative remaining quantities for sync) ── */
+  /* ── Batch Helpers ── */
   const getBatchRemainingInfo = useCallback((bi) => {
     if (!bi) return { remaining: 0, isTracked: false };
     const p = R2(bi.qty || bi.quantity || 0);
@@ -426,10 +494,10 @@ export default function StockAdjustmentPage() {
   const extractBatches = useCallback((itemId) => {
     if (!itemId || !purchaseSources) return [];
     const batches = [];
-    ['purchases', 'purchaseInvoices', 'stockIn'].forEach(col => {
+    ['purchases', 'purchaseInvoices', 'stockIn'].forEach((col) => {
       const invs = purchaseSources[col];
       if (!Array.isArray(invs)) return;
-      invs.forEach(inv => {
+      invs.forEach((inv) => {
         if (!inv || !Array.isArray(inv.items)) return;
         inv.items.forEach((item, idx) => {
           if (!item) return;
@@ -458,7 +526,6 @@ export default function StockAdjustmentPage() {
         });
       });
     });
-    // Sort Newest first
     batches.sort((a, b) => getBatchTime(b) - getBatchTime(a));
     return batches;
   }, [purchaseSources, getBatchRemainingInfo, getBatchTime, R2]);
@@ -467,7 +534,7 @@ export default function StockAdjustmentPage() {
   const selectedItemBatches = useMemo(() => {
     if (!selectedItem) return [];
     const res = extractBatches(selectedItem);
-    const parentItem = items.find(i => i.id === selectedItem);
+    const parentItem = items.find((i) => i.id === selectedItem);
     
     if (parentItem) {
       const parentStock = getActualStock(parentItem);
@@ -540,22 +607,23 @@ export default function StockAdjustmentPage() {
     return () => document.removeEventListener('mousedown', h);
   }, []);
 
-  /* ── Sync Worker Function for Reconnection ── */
+  /* ── Sync Worker Function for Reconnection (PRO ONLY) ── */
   const syncOfflineChanges = useCallback(async () => {
-    if (!navigator.onLine || !user) return;
+    // ★ FREE users must NEVER trigger Firestore writes!
+    if (!isPro || !navigator.onLine || !user?.uid || !db || !addDoc || !updateDoc) return;
+
     let syncedCount = 0;
     try {
       // 1. Sync un-uploaded Stock Adjustments
       const localAdjustments = await safeGetAllLocal('stockAdjustments', user.uid);
-      const pendingAdjustments = localAdjustments.filter(a => a.synced === false || a.offlinePending === true);
-
+      const pendingAdjustments = localAdjustments.filter((a) => a.synced === false || a.offlinePending === true);
       if (pendingAdjustments.length > 0) {
         for (const adj of pendingAdjustments) {
           try {
             const { synced, offlinePending, ...cleanAdj } = adj;
             const docRef = await addDoc(collection(db, 'stockAdjustments'), {
               ...cleanAdj,
-              createdAt: serverTimestamp(),
+              createdAt: serverTimestamp ? serverTimestamp() : new Date(),
             });
             await safePutLocal('stockAdjustments', {
               ...adj,
@@ -565,15 +633,14 @@ export default function StockAdjustmentPage() {
             });
             syncedCount++;
           } catch (e) {
-            console.warn("Individual adjustment sync failed:", e);
+            console.warn('[Sync Pro] Individual adjustment sync failed:', e);
           }
         }
       }
 
       // 2. Sync un-uploaded Item changes
       const localItems = await safeGetAllLocal('items', user.uid);
-      const pendingItems = localItems.filter(i => i.offlineUpdated === true || i.pendingSync === true);
-
+      const pendingItems = localItems.filter((i) => i.offlineUpdated === true || i.pendingSync === true);
       if (pendingItems.length > 0) {
         for (const item of pendingItems) {
           try {
@@ -588,7 +655,7 @@ export default function StockAdjustmentPage() {
             });
             syncedCount++;
           } catch (e) {
-            console.warn("Individual item sync failed:", e);
+            console.warn('[Sync Pro] Individual item sync failed:', e);
           }
         }
       }
@@ -596,7 +663,7 @@ export default function StockAdjustmentPage() {
       // 3. Sync un-uploaded Purchase Batch docs
       for (const col of ['purchases', 'purchaseInvoices', 'stockIn']) {
         const localDocs = await safeGetAllLocal(col, user.uid);
-        const pendingDocs = localDocs.filter(d => d.offlineUpdated === true);
+        const pendingDocs = localDocs.filter((d) => d.offlineUpdated === true);
         for (const pDoc of pendingDocs) {
           try {
             const { offlineUpdated, ...cleanDoc } = pDoc;
@@ -606,7 +673,7 @@ export default function StockAdjustmentPage() {
             await safePutLocal(col, { ...pDoc, offlineUpdated: false });
             syncedCount++;
           } catch (e) {
-            console.warn(`Batch invoice ${col} sync failed:`, e);
+            console.warn(`[Sync Pro] Batch invoice ${col} sync failed:`, e);
           }
         }
       }
@@ -615,91 +682,136 @@ export default function StockAdjustmentPage() {
         showToast(t.syncedToast);
       }
     } catch (err) {
-      console.warn("Offline auto-sync error:", err);
+      console.warn('[Sync Pro] Offline auto-sync error:', err);
     }
-  }, [user, showToast, t]);
+  }, [user?.uid, isPro, showToast, t]);
 
   /* ── Network Connection Listener ── */
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
-      syncOfflineChanges();
+      if (isPro) syncOfflineChanges();
     };
     const handleOffline = () => {
       setIsOnline(false);
     };
-
     if (typeof window !== 'undefined') {
       setIsOnline(navigator.onLine);
       window.addEventListener('online', handleOnline);
       window.addEventListener('offline', handleOffline);
     }
-
     return () => {
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
         window.removeEventListener('offline', handleOffline);
       }
     };
-  }, [syncOfflineChanges]);
+  }, [syncOfflineChanges, isPro]);
 
-  /* ── Load items, History, & Purchase streams real-time + Dexie Offline Cache ── */
-  useEffect(() => {
-    if (!user) return;
-
-    // Load from local IndexedDB cache first
-    const loadOfflineData = async () => {
-      try {
-        const localItems = await safeGetAllLocal('items', user.uid);
-        if (localItems && localItems.length > 0) {
-          setItems(localItems);
-        }
-
-        const localAdjustments = await safeGetAllLocal('stockAdjustments', user.uid);
-        if (localAdjustments && localAdjustments.length > 0) {
-          sortByDate(localAdjustments);
-          setAdjustments(localAdjustments);
-        }
-
-        const localPurchases = await safeGetAllLocal('purchases', user.uid);
-        const localPurchaseInvoices = await safeGetAllLocal('purchaseInvoices', user.uid);
-        const localStockIn = await safeGetAllLocal('stockIn', user.uid);
-
-        if (localPurchases.length || localPurchaseInvoices.length || localStockIn.length) {
-          setPurchaseSources({
-            purchases: localPurchases,
-            purchaseInvoices: localPurchaseInvoices,
-            stockIn: localStockIn,
-          });
-        }
-      } catch (e) {
-        console.warn('Error loading offline fallback data:', e);
-      } finally {
-        setLoading(false);
+  /* ── Load Offline/Local Dexie Data (Used by Free Tier & Pro Initial Cache) ── */
+  const loadLocalDexieData = useCallback(async () => {
+    if (!user?.uid) {
+      setLoading(false);
+      return;
+    }
+    try {
+      const localItems = await safeGetAllLocal('items', user.uid);
+      if (localItems && localItems.length > 0) {
+        setItems(localItems);
       }
-    };
+      const localAdjustments = await safeGetAllLocal('stockAdjustments', user.uid);
+      if (localAdjustments && localAdjustments.length > 0) {
+        sortByDate(localAdjustments);
+        setAdjustments(localAdjustments);
+      }
+      const localPurchases = await safeGetAllLocal('purchases', user.uid);
+      const localPurchaseInvoices = await safeGetAllLocal('purchaseInvoices', user.uid);
+      const localStockIn = await safeGetAllLocal('stockIn', user.uid);
+      setPurchaseSources({
+        purchases: localPurchases || [],
+        purchaseInvoices: localPurchaseInvoices || [],
+        stockIn: localStockIn || [],
+      });
+    } catch (e) {
+      console.warn('[StockAdjustment] Error loading local Dexie data:', e);
+    } finally {
+      setLoading(false);
+    }
+  }, [user?.uid, sortByDate]);
 
-    loadOfflineData();
+  /* ── Main Data Loading Effect (Dual-Tier Free vs Pro) ── */
+  useEffect(() => {
+    setItems([]);
+    setAdjustments([]);
+    setPurchaseSources({ purchases: [], purchaseInvoices: [], stockIn: [] });
+    setLoading(true);
 
-    // Firestore Live Listeners
+    if (!user?.uid) {
+      setLoading(false);
+      return;
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // 1. FREE USER TIER (0% Firebase Quota)
+    // ─────────────────────────────────────────────────────────────
+    if (!isPro) {
+      loadLocalDexieData();
+
+      const handleDexieMutation = (e) => {
+        const tbl = e?.detail?.table;
+        if (
+          !tbl ||
+          tbl === 'items' ||
+          tbl === 'stockAdjustments' ||
+          tbl === 'purchases' ||
+          tbl === 'purchaseInvoices' ||
+          tbl === 'stockIn'
+        ) {
+          loadLocalDexieData();
+        }
+      };
+
+      window.addEventListener('dexie-data-mutated', handleDexieMutation);
+      return () => {
+        window.removeEventListener('dexie-data-mutated', handleDexieMutation);
+      };
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // 2. PRO USER & SUPER ADMIN TIER (Firestore Cloud Sync + Dexie Cache)
+    // ─────────────────────────────────────────────────────────────
+    loadLocalDexieData();
+
+    if (!db || !collection || !query || !where || !onSnapshot) {
+      console.warn('[StockAdjustment Pro] Firestore offline, using Dexie cache');
+      setLoading(false);
+      return;
+    }
+
+    // A. Items Listener
     const unsubItems = onSnapshot(
       query(collection(db, 'items'), where('uid', '==', user.uid)),
       async (snap) => {
-        const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        const docs = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .filter((d) => d.uid === user.uid || d.userId === user.uid);
         setItems(docs);
         await safeBulkPutLocal('items', docs);
         setLoading(false);
       },
       (error) => {
-        console.warn("⚠️ Firestore items listener error:", error?.code, error?.message);
-        loadOfflineData();
+        console.warn('⚠️ Firestore items listener error:', error?.code, error?.message);
+        loadLocalDexieData();
       }
     );
 
+    // B. History Listener
     const unsubHistory = onSnapshot(
       query(collection(db, 'stockAdjustments'), where('uid', '==', user.uid)),
       async (snap) => {
-        const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        const data = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .filter((d) => d.uid === user.uid || d.userId === user.uid);
         sortByDate(data);
         setAdjustments(data);
         await safeBulkPutLocal('stockAdjustments', data);
@@ -707,32 +819,36 @@ export default function StockAdjustmentPage() {
       },
       (err) => {
         console.warn('History load error:', err);
-        loadOfflineData();
+        loadLocalDexieData();
       }
     );
 
-    // Stream Batch Sources (Purchases / Stock In)
-    const unsubsBatches = ['purchases', 'purchaseInvoices', 'stockIn'].map(col => {
+    // C. Stream Batch Sources (Purchases / Stock In)
+    const unsubsBatches = ['purchases', 'purchaseInvoices', 'stockIn'].map((col) => {
       return onSnapshot(
         query(collection(db, col), where('uid', '==', user.uid)),
         async (snap) => {
-          const docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-          setPurchaseSources(prev => ({ ...prev, [col]: docs }));
+          const docs = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() }))
+            .filter((d) => d.uid === user.uid || d.userId === user.uid);
+          setPurchaseSources((prev) => ({ ...prev, [col]: docs }));
           await safeBulkPutLocal(col, docs);
         },
         (error) => {
           console.warn(`⚠️ Firestore ${col} listener error:`, error?.code, error?.message);
-          loadOfflineData();
+          loadLocalDexieData();
         }
       );
     });
 
     return () => {
-      unsubItems();
-      unsubHistory();
-      unsubsBatches.forEach(unsubFn => unsubFn());
+      try { unsubItems(); } catch {}
+      try { unsubHistory(); } catch {}
+      unsubsBatches.forEach((unsubFn) => {
+        try { unsubFn(); } catch {}
+      });
     };
-  }, [user, sortByDate]);
+  }, [user?.uid, isPro, sortByDate, loadLocalDexieData]);
 
   /* ── Filtered items ── */
   const filteredItems = useMemo(() =>
@@ -795,7 +911,7 @@ export default function StockAdjustmentPage() {
     });
   };
 
-  /* ── Save canonical item fields (Offline Safe) ── */
+  /* ── Save Canonical Item Fields (Dual-Tier Free vs Pro) ── */
   const handleSaveEdit = async () => {
     if (!selectedItem || !editData) {
       showToast(t.selectItemError, 'error');
@@ -807,7 +923,6 @@ export default function StockAdjustmentPage() {
       const toNum = (val) =>
         val !== '' && val !== undefined && val !== null ? parseFloat(val) : '';
       const newStock = parseFloat(editData.stock) || 0;
-
       const updateFields = {
         discountReceived:         toNum(editData.discountReceived),
         buyingPrice:              toNum(editData.buyingPrice),
@@ -847,13 +962,16 @@ export default function StockAdjustmentPage() {
       const updatedItem = {
         ...item,
         ...updateFields,
-        offlineUpdated: isOfflineNow,
-        pendingSync: isOfflineNow,
+        uid: user.uid,
+        userId: user.uid,
+        offlineUpdated: isPro && isOfflineNow,
+        pendingSync: isPro && isOfflineNow,
       };
 
       // 1. Instant save to Dexie local DB & update React state
       await safePutLocal('items', updatedItem);
-      setItems(prev => prev.map(i => i.id === selectedItem ? updatedItem : i));
+      setItems((prev) => prev.map((i) => (i.id === selectedItem ? updatedItem : i)));
+      notifyDexieMutated('items', 'update', updatedItem, selectedItem);
 
       // 2. Adjustment history record creation
       const oldStock = originalData?._stock || 0;
@@ -861,10 +979,11 @@ export default function StockAdjustmentPage() {
       let newAdjRecord = null;
 
       if (diff !== 0) {
-        const adjId = doc(collection(db, 'stockAdjustments')).id;
+        const adjId = `adj_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
         newAdjRecord = {
           id: adjId,
           uid: user.uid,
+          userId: user.uid,
           itemId: selectedItem,
           itemName: item?.name || 'Unknown',
           type: diff > 0 ? 'add' : 'reduce',
@@ -872,20 +991,21 @@ export default function StockAdjustmentPage() {
           reason: 'Direct Edit (Stock Adjusted)',
           date: new Date().toISOString().split('T')[0],
           createdAt: new Date().toISOString(),
-          synced: !isOfflineNow,
-          offlinePending: isOfflineNow,
+          synced: isPro && !isOfflineNow,
+          offlinePending: isPro && isOfflineNow,
         };
 
         await safePutLocal('stockAdjustments', newAdjRecord);
-        setAdjustments(prev => {
+        setAdjustments((prev) => {
           const next = [newAdjRecord, ...prev];
           sortByDate(next);
           return next;
         });
+        notifyDexieMutated('stockAdjustments', 'create', newAdjRecord, adjId);
       }
 
-      // 3. Sync to Firestore if online
-      if (navigator.onLine) {
+      // 3. Pro Cloud Sync (FREE USERS NEVER SYNC TO FIRESTORE)
+      if (isPro && navigator.onLine && db && updateDoc && addDoc) {
         try {
           const itemRef = doc(db, 'items', selectedItem);
           await updateDoc(itemRef, updateFields);
@@ -895,12 +1015,12 @@ export default function StockAdjustmentPage() {
             const { id, synced, offlinePending, ...firestoreAdjData } = newAdjRecord;
             await addDoc(collection(db, 'stockAdjustments'), {
               ...firestoreAdjData,
-              createdAt: serverTimestamp(),
+              createdAt: serverTimestamp ? serverTimestamp() : new Date(),
             });
             await safePutLocal('stockAdjustments', { ...newAdjRecord, synced: true, offlinePending: false });
           }
         } catch (e) {
-          console.warn('Firestore write failed (queued offline):', e);
+          console.warn('[Pro Cloud Sync] Write failed (queued offline):', e);
         }
       }
 
@@ -914,40 +1034,45 @@ export default function StockAdjustmentPage() {
     }
   };
 
-  /* ── Batch Qty & Price Editor Save Handler (Offline Safe) ── */
+  /* ── Batch Qty & Price Editor Save Handler (Dual-Tier Free vs Pro) ── */
   const handleSaveBatchEdit = async (b) => {
     setIsSavingBatch(true);
     try {
-      const parentItem = items.find(i => i.id === selectedItem);
+      const parentItem = items.find((i) => i.id === selectedItem);
       const isOfflineNow = !navigator.onLine;
 
-      // ✅ Virtual Deficit Batch Adjustment
+      // ─────────────────────────────────────────────────────────────
+      // Case A: Virtual Deficit Batch Adjustment
+      // ─────────────────────────────────────────────────────────────
       if (b.isVirtualDeficit) {
         const nextRemaining = parseFloat(batchEditData.remainingQty) || 0;
         const otherBatchesSum = selectedItemBatches
-          .filter(x => x.batchId !== b.batchId)
+          .filter((x) => x.batchId !== b.batchId)
           .reduce((sum, x) => sum + parseFloat(x.remainingQty || 0), 0);
-
         const newTotalStock = otherBatchesSum + nextRemaining;
         const updatedItem = {
           ...parentItem,
           stock: newTotalStock,
           currentStock: newTotalStock,
           'stocks.Main_Store': newTotalStock,
-          offlineUpdated: isOfflineNow,
-          pendingSync: isOfflineNow,
+          uid: user.uid,
+          userId: user.uid,
+          offlineUpdated: isPro && isOfflineNow,
+          pendingSync: isPro && isOfflineNow,
         };
 
         await safePutLocal('items', updatedItem);
-        setItems(prev => prev.map(i => i.id === selectedItem ? updatedItem : i));
+        setItems((prev) => prev.map((i) => (i.id === selectedItem ? updatedItem : i)));
+        notifyDexieMutated('items', 'update', updatedItem, selectedItem);
 
         const diff = nextRemaining - b.remainingQty;
         let newAdjRecord = null;
         if (diff !== 0) {
-          const adjId = doc(collection(db, 'stockAdjustments')).id;
+          const adjId = `adj_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
           newAdjRecord = {
             id: adjId,
             uid: user.uid,
+            userId: user.uid,
             itemId: selectedItem,
             itemName: parentItem?.name || 'Unknown',
             type: diff > 0 ? 'add' : 'reduce',
@@ -955,19 +1080,20 @@ export default function StockAdjustmentPage() {
             reason: 'Adjusted POS Overdrawn Deficit Stock',
             date: new Date().toISOString().split('T')[0],
             createdAt: new Date().toISOString(),
-            synced: !isOfflineNow,
-            offlinePending: isOfflineNow,
+            synced: isPro && !isOfflineNow,
+            offlinePending: isPro && isOfflineNow,
           };
-
           await safePutLocal('stockAdjustments', newAdjRecord);
-          setAdjustments(prev => {
+          setAdjustments((prev) => {
             const next = [newAdjRecord, ...prev];
             sortByDate(next);
             return next;
           });
+          notifyDexieMutated('stockAdjustments', 'create', newAdjRecord, adjId);
         }
 
-        if (navigator.onLine) {
+        // Pro Cloud Sync
+        if (isPro && navigator.onLine && db && writeBatch) {
           try {
             const writeBt = writeBatch(db);
             const itemRef = doc(db, 'items', selectedItem);
@@ -981,7 +1107,7 @@ export default function StockAdjustmentPage() {
               const { id, synced, offlinePending, ...cleanAdj } = newAdjRecord;
               writeBt.set(adjRef, {
                 ...cleanAdj,
-                createdAt: serverTimestamp(),
+                createdAt: serverTimestamp ? serverTimestamp() : new Date(),
               });
             }
             await writeBt.commit();
@@ -990,7 +1116,7 @@ export default function StockAdjustmentPage() {
               await safePutLocal('stockAdjustments', { ...newAdjRecord, synced: true, offlinePending: false });
             }
           } catch (e) {
-            console.warn("Firestore batch edit commit failed (queued offline):", e);
+            console.warn('[Pro Batch Deficit Sync] commit failed (queued offline):', e);
           }
         }
 
@@ -999,12 +1125,13 @@ export default function StockAdjustmentPage() {
         return;
       }
 
-      // Regular Batch Adjustment
+      // ─────────────────────────────────────────────────────────────
+      // Case B: Regular Batch Adjustment
+      // ─────────────────────────────────────────────────────────────
       const invoiceCollection = b.invoiceCollection;
       const invoiceId = b.invoiceId;
       const invList = purchaseSources[invoiceCollection] || [];
-      const invDoc = invList.find(x => x.id === invoiceId);
-
+      const invDoc = invList.find((x) => x.id === invoiceId);
       if (!invDoc) {
         throw new Error('Invoice document not found in ' + invoiceCollection);
       }
@@ -1015,7 +1142,6 @@ export default function StockAdjustmentPage() {
         const currentRemaining = targetItem.remainingQty !== undefined ? parseFloat(targetItem.remainingQty) : parseFloat(targetItem.qty || targetItem.quantity || 0);
         const nextRemaining = parseFloat(batchEditData.remainingQty) || 0;
         const nextNetPrice = parseFloat(batchEditData.buyingNetPrice) || 0;
-
         const nextRetailPrice = parseFloat(batchEditData.retailPrice) || 0;
         const nextRetailDiscount = parseFloat(batchEditData.retailDiscount) || 0;
         const nextWholesalePrice = parseFloat(batchEditData.wholesalePrice) || 0;
@@ -1028,7 +1154,6 @@ export default function StockAdjustmentPage() {
         if (targetItem.netPrice !== undefined) targetItem.netPrice = nextNetPrice;
         if (targetItem.unitPrice !== undefined) targetItem.unitPrice = nextNetPrice;
         if (targetItem.qty !== undefined && targetItem.remainingQty === undefined) targetItem.qty = nextRemaining;
-
         targetItem.retailPrice = nextRetailPrice;
         targetItem.sellingPriceRetail = nextRetailPrice;
         targetItem.retailDiscount = nextRetailDiscount;
@@ -1044,39 +1169,46 @@ export default function StockAdjustmentPage() {
         const updatedInvoice = {
           ...invDoc,
           items: itemsArray,
-          offlineUpdated: isOfflineNow,
+          uid: user.uid,
+          userId: user.uid,
+          offlineUpdated: isPro && isOfflineNow,
         };
 
         await safePutLocal(invoiceCollection, updatedInvoice);
-        setPurchaseSources(prev => ({
+        setPurchaseSources((prev) => ({
           ...prev,
-          [invoiceCollection]: prev[invoiceCollection].map(x => x.id === invoiceId ? updatedInvoice : x)
+          [invoiceCollection]: prev[invoiceCollection].map((x) => (x.id === invoiceId ? updatedInvoice : x))
         }));
+        notifyDexieMutated(invoiceCollection, 'update', updatedInvoice, invoiceId);
 
         const otherBatchesSum = selectedItemBatches
-          .filter(x => x.batchId !== b.batchId)
+          .filter((x) => x.batchId !== b.batchId)
           .reduce((sum, x) => sum + parseFloat(x.remainingQty || 0), 0);
-
         const newTotalStock = otherBatchesSum + nextRemaining;
+
         const updatedParentItem = {
           ...parentItem,
           stock: newTotalStock,
           currentStock: newTotalStock,
           'stocks.Main_Store': newTotalStock,
-          offlineUpdated: isOfflineNow,
-          pendingSync: isOfflineNow,
+          uid: user.uid,
+          userId: user.uid,
+          offlineUpdated: isPro && isOfflineNow,
+          pendingSync: isPro && isOfflineNow,
         };
 
         await safePutLocal('items', updatedParentItem);
-        setItems(prev => prev.map(i => i.id === selectedItem ? updatedParentItem : i));
+        setItems((prev) => prev.map((i) => (i.id === selectedItem ? updatedParentItem : i)));
+        notifyDexieMutated('items', 'update', updatedParentItem, selectedItem);
 
         const diff = nextRemaining - currentRemaining;
         let newAdjRecord = null;
         if (diff !== 0) {
-          const adjId = doc(collection(db, 'stockAdjustments')).id;
+          const adjId = `adj_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
           newAdjRecord = {
             id: adjId,
             uid: user.uid,
+            userId: user.uid,
             itemId: selectedItem,
             itemName: parentItem?.name || 'Unknown',
             type: diff > 0 ? 'add' : 'reduce',
@@ -1084,25 +1216,26 @@ export default function StockAdjustmentPage() {
             reason: `Batch Qty Adjusted (Invoice #${b.invoiceId.slice(-6).toUpperCase()})`,
             date: new Date().toISOString().split('T')[0],
             createdAt: new Date().toISOString(),
-            synced: !isOfflineNow,
-            offlinePending: isOfflineNow,
+            synced: isPro && !isOfflineNow,
+            offlinePending: isPro && isOfflineNow,
           };
-
           await safePutLocal('stockAdjustments', newAdjRecord);
-          setAdjustments(prev => {
+          setAdjustments((prev) => {
             const next = [newAdjRecord, ...prev];
             sortByDate(next);
             return next;
           });
+          notifyDexieMutated('stockAdjustments', 'create', newAdjRecord, adjId);
         }
 
-        if (navigator.onLine) {
+        // Pro Cloud Sync
+        if (isPro && navigator.onLine && db && writeBatch) {
           try {
             const writeBt = writeBatch(db);
             const docRef = doc(db, invoiceCollection, invoiceId);
             writeBt.update(docRef, {
               items: itemsArray,
-              updatedAt: serverTimestamp()
+              updatedAt: serverTimestamp ? serverTimestamp() : new Date()
             });
             const itemRef = doc(db, 'items', selectedItem);
             writeBt.update(itemRef, {
@@ -1115,7 +1248,7 @@ export default function StockAdjustmentPage() {
               const { id, synced, offlinePending, ...cleanAdj } = newAdjRecord;
               writeBt.set(adjRef, {
                 ...cleanAdj,
-                createdAt: serverTimestamp(),
+                createdAt: serverTimestamp ? serverTimestamp() : new Date(),
               });
             }
             await writeBt.commit();
@@ -1125,7 +1258,7 @@ export default function StockAdjustmentPage() {
               await safePutLocal('stockAdjustments', { ...newAdjRecord, synced: true, offlinePending: false });
             }
           } catch (e) {
-            console.warn("Firestore batch edit write failed (queued offline):", e);
+            console.warn('[Pro Regular Batch Sync] write failed (queued offline):', e);
           }
         }
 
@@ -1154,7 +1287,7 @@ export default function StockAdjustmentPage() {
     });
   };
 
-  /* ── Sync Missing History (Offline Safe) ── */
+  /* ── Sync Missing History (Dual-Tier Free vs Pro) ── */
   const handleSyncMissingHistory = async () => {
     const confirmed = await showConfirm(t.syncConfirm);
     if (!confirmed) return;
@@ -1162,17 +1295,17 @@ export default function StockAdjustmentPage() {
     try {
       const existingIds = new Set(adjustments.map((a) => a.itemId));
       const newAdjustments = [];
-      const batch = writeBatch(db);
       let count = 0;
       const isOfflineNow = !navigator.onLine;
 
       items.forEach((item) => {
         const actualStock = getActualStock(item);
         if (actualStock > 0 && !existingIds.has(item.id)) {
-          const adjId = doc(collection(db, 'stockAdjustments')).id;
+          const adjId = `adj_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
           const adjData = {
             id: adjId,
             uid:       user.uid,
+            userId:    user.uid,
             itemId:    item.id,
             itemName:  item.name || 'Unknown',
             type:      'add',
@@ -1180,37 +1313,40 @@ export default function StockAdjustmentPage() {
             reason:    'Bulk Import (System Synced)',
             date:      new Date().toISOString().split('T')[0],
             createdAt: new Date().toISOString(),
-            synced: !isOfflineNow,
-            offlinePending: isOfflineNow,
+            synced: isPro && !isOfflineNow,
+            offlinePending: isPro && isOfflineNow,
           };
           newAdjustments.push(adjData);
-
-          if (!isOfflineNow) {
-            const ref = doc(db, 'stockAdjustments', adjId);
-            batch.set(ref, {
-              ...adjData,
-              createdAt: serverTimestamp(),
-            });
-          }
           count++;
         }
       });
 
       if (count > 0) {
         await safeBulkPutLocal('stockAdjustments', newAdjustments);
-        setAdjustments(prev => {
+        setAdjustments((prev) => {
           const merged = [...newAdjustments, ...prev];
           sortByDate(merged);
           return merged;
         });
+        notifyDexieMutated('stockAdjustments', 'bulk-create', newAdjustments);
 
-        if (!isOfflineNow) {
+        // Pro Cloud Sync
+        if (isPro && !isOfflineNow && db && writeBatch) {
           try {
+            const batch = writeBatch(db);
+            newAdjustments.forEach((adjData) => {
+              const ref = doc(db, 'stockAdjustments', adjData.id);
+              batch.set(ref, {
+                ...adjData,
+                createdAt: serverTimestamp ? serverTimestamp() : new Date(),
+              });
+            });
             await batch.commit();
           } catch (e) {
-            console.warn("Firestore batch commit failed (saved locally):", e);
+            console.warn('[Pro Sync Missing History] commit failed (saved locally):', e);
           }
         }
+
         showToast(`${count} ${t.syncDone}`);
       } else {
         showToast(t.syncNone, 'error');
@@ -1238,37 +1374,30 @@ export default function StockAdjustmentPage() {
     background: 'white', padding: 20, borderRadius: 12,
     boxShadow: '0 2px 8px rgba(0,0,0,0.06)', marginBottom: 20,
   };
-
   const sectionStyle = {
     background: '#f8fafc', padding: 16, borderRadius: 10,
     marginBottom: 16, border: '1px solid #e2e8f0',
   };
-
   const sectionTitleStyle = {
     fontSize: 15, fontWeight: 'bold', color: '#334155',
     marginBottom: 12, display: 'flex', alignItems: 'center', gap: 6,
   };
-
   const fieldRowStyle = { display: 'flex', gap: 12, flexWrap: 'wrap' };
   const fieldStyle    = { flex: '1 1 180px', marginBottom: 12 };
-
   const labelStyle = {
     display: 'block', fontSize: 12, fontWeight: '600',
     color: '#64748b', marginBottom: 4,
   };
-
   const inputStyle = {
     width: '100%', padding: '9px 10px', borderRadius: 6,
     border: '1px solid #cbd5e1', fontSize: 14,
     boxSizing: 'border-box', outline: 'none',
   };
-
   const autoInputStyle = {
     ...inputStyle,
     background: '#dcfce7', border: '2px solid #86efac',
     fontWeight: 'bold', color: '#166534', cursor: 'default',
   };
-
   const getFieldInputStyle = (fieldName) => {
     const isChanged = changedFields.includes(fieldName);
     return {
@@ -1316,8 +1445,9 @@ export default function StockAdjustmentPage() {
         alignItems: 'center', marginBottom: 20,
         flexWrap: 'wrap', gap: 10,
       }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <h2 style={{ color: '#1e293b', margin: 0 }}>{t.pageTitle}</h2>
+
           {!isOnline ? (
             <span style={{
               padding: '4px 10px', background: '#fef3c7', color: '#b45309',
@@ -1337,7 +1467,21 @@ export default function StockAdjustmentPage() {
               🟢 Online
             </span>
           )}
+
+          {/* Tier Badge */}
+          <span style={{
+            fontSize: 11,
+            padding: '4px 10px',
+            borderRadius: 20,
+            fontWeight: 800,
+            background: isPro ? '#f3e8ff' : '#ecfdf5',
+            color: isPro ? '#7e22ce' : '#047857',
+            border: `1px solid ${isPro ? '#d8b4fe' : '#a7f3d0'}`,
+          }}>
+            {isPro ? `👑 ${t.proModeBadge}` : `⚡ ${t.freeModeBadge}`}
+          </span>
         </div>
+
         <button
           onClick={handleSyncMissingHistory}
           disabled={isSyncing}
@@ -1537,7 +1681,7 @@ export default function StockAdjustmentPage() {
                               type="number" 
                               step="0.01"
                               value={batchEditData.remainingQty}
-                              onChange={(e) => setBatchEditData(prev => ({ ...prev, remainingQty: e.target.value }))}
+                              onChange={(e) => setBatchEditData((prev) => ({ ...prev, remainingQty: e.target.value }))}
                               style={inputStyle}
                             />
                           </div>
@@ -1550,7 +1694,7 @@ export default function StockAdjustmentPage() {
                               step="0.01"
                               disabled={b.isVirtualDeficit}
                               value={batchEditData.buyingNetPrice}
-                              onChange={(e) => setBatchEditData(prev => ({ ...prev, buyingNetPrice: e.target.value }))}
+                              onChange={(e) => setBatchEditData((prev) => ({ ...prev, buyingNetPrice: e.target.value }))}
                               style={inputStyle}
                             />
                           </div>
@@ -1569,7 +1713,7 @@ export default function StockAdjustmentPage() {
                                   type="number" 
                                   step="0.01"
                                   value={batchEditData.retailPrice}
-                                  onChange={(e) => setBatchEditData(prev => ({ ...prev, retailPrice: e.target.value }))}
+                                  onChange={(e) => setBatchEditData((prev) => ({ ...prev, retailPrice: e.target.value }))}
                                   style={inputStyle}
                                 />
                               </div>
@@ -1581,7 +1725,7 @@ export default function StockAdjustmentPage() {
                                   type="number" 
                                   step="0.1"
                                   value={batchEditData.retailDiscount}
-                                  onChange={(e) => setBatchEditData(prev => ({ ...prev, retailDiscount: e.target.value }))}
+                                  onChange={(e) => setBatchEditData((prev) => ({ ...prev, retailDiscount: e.target.value }))}
                                   style={inputStyle}
                                 />
                               </div>
@@ -1597,7 +1741,7 @@ export default function StockAdjustmentPage() {
                                   type="number" 
                                   step="0.01"
                                   value={batchEditData.wholesalePrice}
-                                  onChange={(e) => setBatchEditData(prev => ({ ...prev, wholesalePrice: e.target.value }))}
+                                  onChange={(e) => setBatchEditData((prev) => ({ ...prev, wholesalePrice: e.target.value }))}
                                   style={inputStyle}
                                 />
                               </div>
@@ -1609,7 +1753,7 @@ export default function StockAdjustmentPage() {
                                   type="number" 
                                   step="0.1"
                                   value={batchEditData.wholesaleDiscount}
-                                  onChange={(e) => setBatchEditData(prev => ({ ...prev, wholesaleDiscount: e.target.value }))}
+                                  onChange={(e) => setBatchEditData((prev) => ({ ...prev, wholesaleDiscount: e.target.value }))}
                                   style={inputStyle}
                                 />
                               </div>
@@ -1626,7 +1770,7 @@ export default function StockAdjustmentPage() {
                                     type="number" 
                                     step="0.01"
                                     value={batchEditData.loosePrice}
-                                    onChange={(e) => setBatchEditData(prev => ({ ...prev, loosePrice: e.target.value }))}
+                                    onChange={(e) => setBatchEditData((prev) => ({ ...prev, loosePrice: e.target.value }))}
                                     style={inputStyle}
                                   />
                                 </div>
@@ -1638,7 +1782,7 @@ export default function StockAdjustmentPage() {
                                     type="number" 
                                     step="0.1"
                                     value={batchEditData.looseDiscount}
-                                    onChange={(e) => setBatchEditData(prev => ({ ...prev, looseDiscount: e.target.value }))}
+                                    onChange={(e) => setBatchEditData((prev) => ({ ...prev, looseDiscount: e.target.value }))}
                                     style={inputStyle}
                                   />
                                 </div>
@@ -1667,7 +1811,6 @@ export default function StockAdjustmentPage() {
                       </div>
                     ) : (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        {/* Passive viewer pricing labels */}
                         {!b.isVirtualDeficit && (
                           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                             <span style={{ fontSize: 10, background: '#fff', border: '1px solid #cbd5e1', padding: '2px 6px', borderRadius: 4, fontWeight: 700 }}>
@@ -1816,7 +1959,7 @@ export default function StockAdjustmentPage() {
                 <label style={labelStyle}>{t.sellingPrice}</label>
                 <input type="number" step="0.01" min="0" value={editData.sellingPriceWholesale} onChange={(e) => handleEditChange('sellingPriceWholesale', e.target.value)} style={getFieldInputStyle('sellingPriceWholesale')} placeholder="0.00" />
               </div>
-              <div style={fieldStyle}>
+              <div style={{ ...fieldStyle, minWidth: 160 }}>
                 <label style={{ ...labelStyle, color: '#166534' }}>{t.yourPrice}</label>
                 <input type="text" readOnly value={editData.wholesaleYourPrice ? `Rs. ${editData.wholesaleYourPrice}` : ''} style={autoInputStyle} />
               </div>
