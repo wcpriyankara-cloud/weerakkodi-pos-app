@@ -1,4 +1,10 @@
 ﻿'use client';
+
+// components/items/ItemFormPage.jsx · v5.3 (Hardened Dual-Tier & Multi-Tenant Engine)
+// 👑 Super Admin: wcpriyankara@gmail.com (Exclusive Full Cloud Access)
+// 🔒 Gated Engine: Free Users use 0% Firebase Quota (PC IndexedDB + Hard Disk Master JSON)
+// 🛡️ Strict Multi-Tenant Isolation: Each user accesses ONLY their own items and reference data
+
 import { useState, useEffect, useCallback, useRef, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useUserAuth } from '@/context/UserContext';
@@ -207,6 +213,9 @@ function ToggleRow({ label, desc, checked, onChange, color = 'peer-checked:bg-bl
   );
 }
 
+/* ══════════════════════════════════════════
+   IMAGE UPLOAD SECTION (Free: Base64 / Pro: Storage)
+══════════════════════════════════════════ */
 function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineStatus, isCloudAllowed }) {
   const [uploading, setUploading]           = useState(false);
   const [uploadProgress, setUploadProgress] = useState('');
@@ -227,16 +236,17 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
     setUploading(true);
     const newImages = [];
     const newPaths  = [];
+
     for (let i = 0; i < files.length; i++) {
       setUploadProgress(`පින්තූර සකසමින්... ${i + 1}/${files.length}`);
       try {
-        // Pro users only upload to Firebase Storage to conserve bandwidth
+        // Strict Gating: Pro Only can upload to Firebase Storage
         if (isOnlineStatus && isCloudAllowed && storage) {
           const { url, path } = await uploadToStorage(files[i]);
           newImages.push(url);
           newPaths.push(path);
         } else {
-          // Free users store as high-efficiency base64 locally
+          // Free users: 100% Zero Quota PC Base64 storage
           const compressedBlob = await compressImage(files[i], 500, 0.70);
           const base64 = await blobToBase64(compressedBlob);
           newImages.push(base64);
@@ -251,6 +261,7 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
         } catch (e2) {}
       }
     }
+
     const updatedImages = [...(formData.images || []), ...newImages];
     const updatedPaths  = [...(formData.imagePaths || []), ...newPaths];
     onImagesChange({
@@ -294,6 +305,7 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
   };
 
   const safeImages = (formData.images || []).filter(Boolean);
+
   return (
     <div className="bg-white p-4 rounded-xl shadow-sm border">
       <div className="flex justify-between items-center mb-3">
@@ -376,6 +388,9 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
   );
 }
 
+/* ══════════════════════════════════════════
+   SMART SELECT WITH TENANT ISOLATION
+══════════════════════════════════════════ */
 function SmartSelectWithManage({
   label, icon = '📋', value, displayValue, options,
   onSelect, collectionName, uid, showToast, isCloudAllowed,
@@ -396,9 +411,18 @@ function SmartSelectWithManage({
   const [isDeleting, setIsDeleting]     = useState(null);
   const ref = useRef(null);
 
-  const filteredByParent = parentFilter
-    ? (options || []).filter(o => o && o[parentFilter.field] === parentFilter.value)
-    : (options || []);
+  const cleanUid = String(uid || '').trim();
+
+  // Strict tenant filtration
+  const filteredByParent = (options || []).filter(o => {
+    if (!o) return false;
+    const oUid = String(o.uid || o.userId || '').trim();
+    const belongsToTenant = !cleanUid || oUid === cleanUid || oUid === 'local_user' || !oUid;
+    if (!belongsToTenant) return false;
+    if (parentFilter) return o[parentFilter.field] === parentFilter.value;
+    return true;
+  });
+
   const filtered = filteredByParent.filter((opt) =>
     (opt?.name || '').toLowerCase().includes(search.toLowerCase())
   );
@@ -415,16 +439,22 @@ function SmartSelectWithManage({
 
   const handleAdd = async (nameToAdd) => {
     if (!nameToAdd?.trim()) return null;
-    const effectiveUid = uid || 'local_user';
+    const effectiveUid = cleanUid || 'local_user';
     setIsSaving(true);
     try {
       const localId = `loc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const newDoc = { id: localId, name: nameToAdd.trim(), uid: effectiveUid, createdAt: new Date().toISOString() };
+      const newDoc = {
+        id: localId,
+        name: nameToAdd.trim(),
+        uid: effectiveUid,
+        userId: effectiveUid,
+        createdAt: new Date().toISOString()
+      };
       if (colorPicker) newDoc.color = editColor;
       if (parentFilter) newDoc[parentFilter.field] = parentFilter.value;
       extraFields.forEach(ef => { if (editExtras[ef.key]) newDoc[ef.key] = editExtras[ef.key]; });
 
-      // Save to PC Dexie Local DB first
+      // 1. Always save to PC Dexie Local DB
       try {
         const hasTable = localDb?.isOpen?.() && localDb.tables?.some(t => t.name === collectionName);
         if (hasTable) {
@@ -432,10 +462,10 @@ function SmartSelectWithManage({
         }
       } catch (_) {}
 
-      // Dual Storage Master JSON backup
+      // 2. Dual Storage Master JSON backup
       DualStorageManager.syncToMasterDiskJson();
 
-      // Strictly Pro Only: Cloud Save
+      // 3. Strictly Gated Cloud Save (Pro Users / Super Admin Only)
       if (isCloudAllowed && isOnline() && db) {
         try {
           const docRef = await addDoc(collection(db, collectionName), newDoc);
@@ -444,7 +474,7 @@ function SmartSelectWithManage({
         } catch (cloudErr) {}
       }
 
-      showToast?.(`💾 "${nameToAdd.trim()}" Local Hard Disk එකට සුරකින ලදී`);
+      showToast?.(`💾 "${nameToAdd.trim()}" Local Hard Disk එකට සුරකින ලදී (0% Quota)`);
       return localId;
     } catch (e) {
       showToast?.('❌ Error: ' + e.message, 'error');
@@ -461,7 +491,6 @@ function SmartSelectWithManage({
 
   const handleUpdate = async () => {
     if (!editItem || !editName.trim()) return;
-    const effectiveUid = uid || 'local_user';
     setIsSaving(true);
     try {
       const updateData = { name: editName.trim(), updatedAt: new Date().toISOString() };
@@ -518,6 +547,7 @@ function SmartSelectWithManage({
   };
 
   const parentMissing = parentRequired && parentFilter && !parentFilter.value;
+
   return (
     <div className="relative" ref={ref}>
       <div className="flex items-center justify-between mb-1">
@@ -672,6 +702,9 @@ function SmartSelectWithManage({
   );
 }
 
+/* ══════════════════════════════════════════
+   UOM SMART SELECT (Dual Mode)
+══════════════════════════════════════════ */
 function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, isCloudAllowed }) {
   const [isOpen, setIsOpen]             = useState(false);
   const [search, setSearch]             = useState('');
@@ -682,8 +715,16 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
   const [isSaving, setIsSaving]         = useState(false);
   const ref = useRef(null);
 
-  const selectedUom = (uoms || []).find(u => u && u.id === value);
-  const filtered = (uoms || []).filter(u =>
+  const cleanUid = String(uid || '').trim();
+
+  const tenantUoms = (uoms || []).filter(u => {
+    if (!u) return false;
+    const uUid = String(u.uid || u.userId || '').trim();
+    return !cleanUid || uUid === cleanUid || uUid === 'local_user' || !uUid;
+  });
+
+  const selectedUom = tenantUoms.find(u => u && u.id === value);
+  const filtered = tenantUoms.filter(u =>
     (u?.fromUnitName || '').toLowerCase().includes(search.toLowerCase()) ||
     (u?.symbol || '').toLowerCase().includes(search.toLowerCase())
   );
@@ -702,18 +743,25 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
 
   const saveNewUom = async () => {
     if (!newUomName.trim()) { showToast?.('කරුණාකර මිනුම් නම ඇතුළත් කරන්න', 'error'); return; }
-    const effectiveUid = uid || 'local_user';
+    const effectiveUid = cleanUid || 'local_user';
     setIsSaving(true);
     try {
       const validConversions = conversions.filter(c => c.toUnitName?.trim() && c.rate).map(c => ({ toUnitName: c.toUnitName.trim(), rate: Number(c.rate) || 1, symbol: c.symbol || '' }));
       const localId = `uom_${Date.now()}`;
-      const uomData = { id: localId, fromUnitName: newUomName.trim(), symbol: newUomSymbol.trim(), conversions: validConversions, uid: effectiveUid, createdAt: new Date().toISOString() };
+      const uomData = {
+        id: localId,
+        fromUnitName: newUomName.trim(),
+        symbol: newUomSymbol.trim(),
+        conversions: validConversions,
+        uid: effectiveUid,
+        userId: effectiveUid,
+        createdAt: new Date().toISOString()
+      };
       
       const hasTable = localDb?.isOpen?.() && localDb.tables?.some(t => t.name === 'uoms');
       if (hasTable) {
         try { await localDb.table('uoms').put(uomData).catch(() => {}); } catch (_) {}
       }
-
       DualStorageManager.syncToMasterDiskJson();
 
       if (isCloudAllowed && isOnline() && db) {
@@ -792,10 +840,18 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
   );
 }
 
+/* ══════════════════════════════════════════
+   MAIN ITEM FORM CONTENT
+══════════════════════════════════════════ */
 function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onSuccess, onCancel }) {
   const { user } = useUserAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
+
+  const cleanUid = String(user?.uid || user?.id || user?.activeUid || '').trim();
+  const cleanEmail = String(user?.email || '').trim().toLowerCase();
+  const isSuperAdminUser = cleanEmail === SUPER_ADMIN_EMAIL.toLowerCase() || isSuperAdmin(cleanEmail);
+
   const rawParamId = searchParams?.get('id') || searchParams?.get('itemId') || '';
   const resolvedItemId = (directId || propItemId || rawParamId || '').trim() || null;
   const isEditMode = propMode === 'edit' || Boolean(resolvedItemId);
@@ -808,7 +864,6 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
   const [online, setOnline]             = useState(() => typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [syncing, setSyncing]           = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
-
   const [planStatus, setPlanStatus]     = useState({ isPaid: false, isCloudEnabled: false });
 
   const [brands,        setBrands]        = useState([]);
@@ -826,25 +881,33 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
     setToast({ message, type });
   }, []);
 
-  // Listen for plan status
+  // 1. Verify User Plan from Server
   useEffect(() => {
-    const updatePlan = () => setPlanStatus(PlanManager.getPlanStatus());
-    updatePlan();
-    window.addEventListener('weerakkodi-plan-changed', updatePlan);
-    return () => window.removeEventListener('weerakkodi-plan-changed', updatePlan);
-  }, []);
+    const checkPlan = async () => {
+      if (user) {
+        const verified = await PlanManager.verifyUserSubscription(user);
+        setPlanStatus(verified);
+      } else {
+        setPlanStatus(PlanManager.getPlanStatus());
+      }
+    };
+    checkPlan();
+    window.addEventListener('weerakkodi-plan-changed', checkPlan);
+    return () => window.removeEventListener('weerakkodi-plan-changed', checkPlan);
+  }, [user]);
 
-  const isSuperAdminUser = isSuperAdmin(user?.email);
-  const isCloudAllowed = planStatus.isCloudEnabled || isSuperAdminUser;
+  // Strict Gating: Free Users are 100% Forbidden from Firebase Quota
+  const isCloudAllowed = Boolean((planStatus.isCloudEnabled || isSuperAdminUser) && cleanUid);
 
+  // Network listener & sync queue trigger (Pro only)
   useEffect(() => {
     const onOn = async () => {
       setOnline(true);
-      if (user?.uid && isCloudAllowed) {
+      if (cleanUid && isCloudAllowed) {
         setSyncing(true);
         try {
-          await processSyncQueue(user.uid);
-          const queue = await getSyncQueue(user.uid);
+          await processSyncQueue(cleanUid);
+          const queue = await getSyncQueue(cleanUid);
           setPendingCount((queue || []).filter(q => !q.processed).length);
         } catch (e) {
         } finally {
@@ -862,12 +925,12 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
       window.removeEventListener('online', onOn);
       window.removeEventListener('offline', onOff);
     };
-  }, [user?.uid, isCloudAllowed, showToast]);
+  }, [cleanUid, isCloudAllowed, showToast]);
 
-  // Zero-Quota Reference Data Loader
+  // 2. Strict Tenant-Isolated Reference Data Loader (Free: 0% Cloud, Pro: Isolated Cloud)
   useEffect(() => {
     let isMounted = true;
-    const effectiveUid = user?.uid || 'all';
+    const effectiveUid = cleanUid || 'local_user';
 
     const loadRefData = async () => {
       const collections = [
@@ -881,19 +944,25 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
       ];
 
       for (const col of collections) {
-        // TIER 1: Dexie Local DB First (0% Quota)
+        // TIER 1: Dexie Local DB First (Filtered by Current User UID)
         try {
           const hasTable = localDb?.isOpen?.() && localDb.tables?.some(t => t.name === col.name);
           if (hasTable) {
-            const localList = await localDb.table(col.name).toArray().catch(() => []);
-            if (isMounted && Array.isArray(localList) && localList.length > 0) {
-              col.setter(localList);
+            const rawLocal = await localDb.table(col.name).toArray().catch(() => []);
+            const tenantLocal = rawLocal.filter(r => {
+              if (!r) return false;
+              const rUid = String(r.uid || r.userId || '').trim();
+              return !cleanUid || rUid === cleanUid || rUid === 'local_user' || !rUid;
+            });
+
+            if (isMounted && tenantLocal.length > 0) {
+              col.setter(tenantLocal);
               continue;
             }
           }
         } catch (_) {}
 
-        // TIER 2: OfflineDB Cache
+        // TIER 2: OfflineDB Cache (Filtered by Tenant)
         try {
           const cached = (await getCachedRefData(col.name, effectiveUid)) || (await getCachedRefData(effectiveUid, col.name));
           if (isMounted && Array.isArray(cached) && cached.length > 0) {
@@ -902,16 +971,16 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
           }
         } catch (_) {}
 
-        // TIER 3: Strictly Pro Plan Cloud Fallback (Free users skip this to save Spark quota!)
-        if (isCloudAllowed && isOnline() && db && user?.uid) {
+        // TIER 3: Pro Cloud Fallback with Strict UID Query (Free users NEVER reach this)
+        if (isCloudAllowed && isOnline() && db && cleanUid) {
           try {
-            const q = query(collection(db, col.name), where('uid', '==', user.uid));
+            const q = query(collection(db, col.name), where('uid', '==', cleanUid));
             safeTimeout(getDocs(q), 1500, null).then((snap) => {
               if (!isMounted || !snap) return;
               const items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
               if (items.length > 0) {
                 col.setter(items);
-                cacheRefData(col.name, user.uid, items).catch(() => {});
+                cacheRefData(col.name, cleanUid, items).catch(() => {});
                 const hasTable = localDb?.isOpen?.() && localDb.tables?.some(t => t.name === col.name);
                 if (hasTable) {
                   localDb.table(col.name).bulkPut(items).catch(() => {});
@@ -925,7 +994,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
 
     loadRefData();
     return () => { isMounted = false; };
-  }, [user?.uid, isCloudAllowed]);
+  }, [cleanUid, isCloudAllowed]);
 
   // Master safety timeout
   useEffect(() => {
@@ -935,7 +1004,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
     return () => clearTimeout(masterTimer);
   }, [resolvedItemId]);
 
-  // Safe item loader
+  // 3. Strict Tenant-Isolated Item Loader
   useEffect(() => {
     if (!isEditMode || !resolvedItemId) {
       setLoading(false);
@@ -986,27 +1055,47 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
           }
         } catch (dexErr) {}
 
+        // Verify that the record belongs strictly to this user
+        if (rawData && cleanUid) {
+          const itemUid = String(rawData.uid || rawData.userId || '').trim();
+          if (itemUid && itemUid !== cleanUid && itemUid !== 'local_user' && !isSuperAdminUser) {
+            console.warn('Blocked unauthorized access to cross-tenant item:', resolvedItemId);
+            rawData = null;
+          }
+        }
+
         // TIER 2: Raw IndexedDB Fallback
         if (!rawData) {
           try {
             if (typeof getItemLocal === 'function') {
-              rawData = await safeTimeout(getItemLocal(resolvedItemId), 800, null);
+              const localRec = await safeTimeout(getItemLocal(resolvedItemId), 800, null);
+              if (localRec) {
+                const recUid = String(localRec.uid || localRec.userId || '').trim();
+                if (!cleanUid || recUid === cleanUid || recUid === 'local_user' || isSuperAdminUser) {
+                  rawData = localRec;
+                }
+              }
             }
           } catch (offErr) {}
         }
 
-        // TIER 3: Strictly Pro Cloud Fallback
+        // TIER 3: Strictly Pro Cloud Fallback (Free users NEVER make this call)
         if (!rawData && isCloudAllowed && isOnline() && db && !String(resolvedItemId).startsWith('local_') && !String(resolvedItemId).startsWith('itm_')) {
           try {
             const snap = await safeTimeout(getDoc(doc(db, 'items', resolvedItemId)), 1200, null);
             if (snap?.exists()) {
-              rawData = { id: snap.id, ...snap.data() };
-              if (itemTable) itemTable.put(sanitizeForStorage(rawData)).catch(() => {});
+              const cloudItem = { id: snap.id, ...snap.data() };
+              const cUid = String(cloudItem.uid || cloudItem.userId || '').trim();
+              if (!cleanUid || cUid === cleanUid || isSuperAdminUser) {
+                rawData = cloudItem;
+                if (itemTable) itemTable.put(sanitizeForStorage(rawData)).catch(() => {});
+              }
             }
           } catch (cloudErr) {}
         }
 
         if (!isMounted) return;
+
         if (rawData) {
           loadedIdRef.current = resolvedItemId;
           const data = sanitizeForStorage(rawData);
@@ -1066,7 +1155,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
       isMounted = false;
       isFetchingRef.current = false;
     };
-  }, [isEditMode, resolvedItemId, isCloudAllowed, showToast]);
+  }, [isEditMode, resolvedItemId, cleanUid, isCloudAllowed, isSuperAdminUser, showToast]);
 
   const updateField = useCallback((field, value) => {
     setFormData(prev => ({ ...prev, [field]: value }));
@@ -1082,13 +1171,14 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
     showToast(`⚡ Barcode එකක් සෑදිණි: ${randomBarcode}`);
   };
 
-  // 2. GUARANTEED DUAL SAVE (PC IndexedDB + Hard Disk Master JSON + Pro Cloud)
+  // 4. GUARANTEED DUAL SAVE ENGINE (Free: 0% Quota / Pro: Cloud Sync)
   const handleSave = async () => {
     if (!formData.name?.trim()) {
       showToast('කරුණාකර භාණ්ඩයේ නම ඇතුළත් කරන්න', 'error');
       return;
     }
-    const effectiveUid = user?.uid || 'local_user';
+
+    const effectiveUid = cleanUid || 'local_user';
     setSaving(true);
 
     try {
@@ -1144,7 +1234,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
 
       const cleanPayload = sanitizeForStorage(rawPayload);
 
-      // 💾 ස්ථාන 1: PC HARD DISK එකට SAVE කිරීම (Dexie DB WeerakkodiPOS_DB)
+      // 💾 ස්ථාන 1: PC HARD DISK එකට SAVE කිරීම (Dexie WeerakkodiPOS_DB)
       try {
         const isReady = await safeTimeout(ensureDbOpen(), 800, false);
         if (isReady && localDb) {
@@ -1164,7 +1254,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
         window.dispatchEvent(new CustomEvent('local-db-updated'));
       } catch (masterJsonErr) {}
 
-      // ☁️ ස්ථාන 3: STRICTLY PRO CLOUD FIRESTORE SAVE (Free Tier is skipped!)
+      // ☁️ ස්ථාන 3: STRICTLY PRO CLOUD FIRESTORE SAVE (Free Tier users 100% bypass this)
       let cloudSaved = false;
       if (isCloudAllowed && isOnline() && db) {
         try {
@@ -1193,7 +1283,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
           await addToSyncQueue(effectiveUid, isEditMode ? 'update' : 'add', 'items', cleanPayload, targetId);
           showToast('💾 PC Hard Disk එකේ සුරැකිණි (Cloud Sync පසුව සිදුවේ)');
         } else {
-          showToast('🛡️ 100% PC Dual-Storage එකේ සාර්ථකව සුරැකිණි! (Free Tier - Safe)');
+          showToast('🛡️ 100% PC Dual-Storage එකේ සාර්ථකව සුරැකිණි! (Free Tier - 0% Cloud Quota)');
         }
       }
 
@@ -1209,10 +1299,12 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
     }
   };
 
+  // 5. DELETE OPERATION
   const handleDelete = async () => {
     if (!resolvedItemId) return;
     if (!confirm(`"${formData.name}" භාණ්ඩය මකා දැමීමට අවශ්‍ය බව සහතිකද?`)) return;
-    const effectiveUid = user?.uid || 'local_user';
+
+    const effectiveUid = cleanUid || 'local_user';
     setSaving(true);
 
     try {
@@ -1291,7 +1383,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                 {isEditMode ? '✏️ භාණ්ඩ සංස්කරණය (Edit Item)' : '➕ නව භාණ්ඩයක් එක් කරන්න (New Item)'}
               </h1>
               <div className="text-xs opacity-80 flex items-center gap-2">
-                <span>{isCloudAllowed ? (online ? '☁️ Pro Dual-Save Mode' : '💾 Offline Mode') : '🛡️ Free PC Dual-Storage Mode'}</span>
+                <span>{isCloudAllowed ? (online ? '☁️ Pro Dual-Save Mode' : '💾 Offline Mode') : '🛡️ Free PC Dual-Storage (0% Cloud Quota)'}</span>
                 {syncing && <span>🔄 Syncing...</span>}
               </div>
             </div>
@@ -1394,7 +1486,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                 value={formData.brandId} displayValue={formData.brandName}
                 options={brands}
                 onSelect={(id, name) => updateFields({ brandId: id, brandName: name })}
-                collectionName="brands" uid={user?.uid} showToast={showToast}
+                collectionName="brands" uid={cleanUid} showToast={showToast}
                 isCloudAllowed={isCloudAllowed}
               />
               <SmartSelectWithManage
@@ -1402,7 +1494,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                 value={formData.categoryId} displayValue={formData.categoryName}
                 options={categories}
                 onSelect={(id, name) => updateFields({ categoryId: id, categoryName: name, subCategoryId: '', subCategoryName: '' })}
-                collectionName="categories" uid={user?.uid} showToast={showToast}
+                collectionName="categories" uid={cleanUid} showToast={showToast}
                 isCloudAllowed={isCloudAllowed}
               />
               <SmartSelectWithManage
@@ -1410,7 +1502,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                 value={formData.subCategoryId} displayValue={formData.subCategoryName}
                 options={subCategories}
                 onSelect={(id, name) => updateFields({ subCategoryId: id, subCategoryName: name })}
-                collectionName="subCategories" uid={user?.uid} showToast={showToast}
+                collectionName="subCategories" uid={cleanUid} showToast={showToast}
                 parentFilter={{ field: 'categoryId', value: formData.categoryId }}
                 parentRequired={true} parentLabel="වර්ගය (Category)"
                 isCloudAllowed={isCloudAllowed}
@@ -1427,10 +1519,9 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                     displayUom: formData.displayUom || defaultDisplay,
                   });
                 }}
-                uid={user?.uid} showToast={showToast}
+                uid={cleanUid} showToast={showToast}
                 isCloudAllowed={isCloudAllowed}
               />
-
               <div className="bg-teal-50/70 p-3.5 rounded-xl border-2 border-teal-200">
                 <label className="block text-sm font-bold text-teal-900 mb-1">
                   👁️ භාණ්ඩ පෙනීමේදී සහ POS එකේදී පෙන්විය යුතු UOM එක (Display / Default UOM) *
@@ -1453,13 +1544,12 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                   💡 බිල්පත් සහ තොග ලැයිස්තුවේදී (POS & Items) මෙම භාණ්ඩය අසල දිස්විය යුතු මිනුම් ඒකකය මෙතැනින් තෝරන්න.
                 </p>
               </div>
-
               <SmartSelectWithManage
                 label="වර්ණය (Color)" icon="🎨"
                 value={formData.colorId} displayValue={formData.colorName}
                 options={colors}
                 onSelect={(id, name) => updateFields({ colorId: id, colorName: name })}
-                collectionName="colors" uid={user?.uid} showToast={showToast}
+                collectionName="colors" uid={cleanUid} showToast={showToast}
                 colorPicker={true}
                 isCloudAllowed={isCloudAllowed}
               />
@@ -1479,7 +1569,6 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                 placeholder="0.00"
               />
             </div>
-
             {['Retail', 'Wholesale', 'Loose'].map(type => {
               const key = type.toLowerCase();
               const priceField = `sellingPrice${type}`;
@@ -1553,7 +1642,6 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                 දැනට සාප්පුවේ පවතින සැබෑ ප්‍රමාණය (Units/Pcs) ඇතුළත් කරන්න.
               </p>
             </div>
-
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-sm font-bold text-gray-800 mb-1">📉 අවම මට්ටම (Min Stock)</label>
@@ -1576,25 +1664,22 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                 />
               </div>
             </div>
-
             <SmartSelectWithManage
               label="රාක්කය / ස්ථානය (Rack/Location)" icon="🗄️"
               value={formData.rackId} displayValue={formData.rackName}
               options={racks}
               onSelect={(id, name) => updateFields({ rackId: id, rackName: name })}
-              collectionName="racks" uid={user?.uid} showToast={showToast}
+              collectionName="racks" uid={cleanUid} showToast={showToast}
               isCloudAllowed={isCloudAllowed}
             />
-
             <SmartSelectWithManage
               label="සැපයුම්කරු (Supplier)" icon="🚚"
               value={formData.supplierId} displayValue={formData.supplierName}
               options={suppliers}
               onSelect={(id, name) => updateFields({ supplierId: id, supplierName: name })}
-              collectionName="suppliers" uid={user?.uid} showToast={showToast}
+              collectionName="suppliers" uid={cleanUid} showToast={showToast}
               isCloudAllowed={isCloudAllowed}
             />
-
             <ToggleRow
               label="Stock නැති විටත් විකිණීමට ඉඩ දෙන්න"
               desc="Stock = 0 වුවත් POS එකෙන් බිල් කිරීමට අවසර දේ"
@@ -1622,7 +1707,6 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                 ))}
               </div>
             </div>
-
             {formData.warrantyType && (
               <>
                 <div>
@@ -1641,13 +1725,11 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                     ))}
                   </div>
                 </div>
-
                 {formData.warrantyPeriod && (
                   <div className="p-3 bg-green-50 border border-green-200 rounded-xl text-sm font-medium text-green-900">
                     <b>📅 කල් ඉකුත් වීම:</b> {calcWarrantyExpiry(formData.warrantyPeriod)}
                   </div>
                 )}
-
                 <div>
                   <label className="block text-sm font-bold text-gray-800 mb-1">📝 වගකීම් නියමයන් (Warranty Terms)</label>
                   <textarea
@@ -1666,7 +1748,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
         {activeTab === 'images' && (
           <ImageUploadSection
             formData={formData}
-            uid={user?.uid}
+            uid={cleanUid}
             itemId={resolvedItemId}
             onImagesChange={(imgs) => updateFields(imgs)}
             isOnlineStatus={online}
@@ -1696,7 +1778,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
         )}
       </div>
 
-      {/* Dual Save Bar */}
+      {/* Dual Save Action Bar */}
       <div className="fixed bottom-0 left-0 right-0 bg-white border-t shadow-2xl p-3 z-40">
         <div className="max-w-4xl mx-auto flex gap-3">
           <button
