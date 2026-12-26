@@ -9,10 +9,12 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   collection, getDocs, addDoc, doc, deleteDoc, updateDoc,
-  query, where, Timestamp, onSnapshot, increment, serverTimestamp,
+  query, where, Timestamp, onSnapshot, increment, serverTimestamp, getDoc,
 } from 'firebase/firestore';
-import { db } from '../../firebaseConfig';
-import { useUserAuth } from '../../context/UserContext';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth, firestore as db } from '@/firebaseConfig';
+import { db as localDb } from '@/lib/dexieDb';
+
 import { T } from './translations';
 import { S, responsiveStyles } from './styles';
 import {
@@ -27,7 +29,8 @@ import {
 } from './utils';
 import { syncIncome, syncExpenses, syncHarvest, deleteCashSync } from './cashSync';
 import { buildReceiptText, buildReceiptHTML } from './receiptBuilders';
-import { loadAllEntries, loadAllItems, loadInvoiceSettings } from '../../lib/loaders';
+import { loadAllEntries, loadAllItems, loadInvoiceSettings } from '@/lib/loaders';
+
 import CustomerPicker from './CustomerPicker';
 import ItemPicker from './ItemPicker';
 import ServicePicker from './ServicePicker';
@@ -45,7 +48,8 @@ import FL from './FL';
 const checkIsProUser = (user, userProfile) => {
   const email = (user?.email || '').toLowerCase().trim();
   if (email === 'wcpriyankara@gmail.com') return true;
-  if (userProfile?.role === 'super_admin') return true;
+  if (userProfile?.role === 'super_admin' || userProfile?.role === 'superadmin') return true;
+  if (userProfile?.role === 'admin') return true;
   if (userProfile?.isPro === true) return true;
   if (userProfile?.subscriptionPlan === 'pro') return true;
   if (user?.isPro === true) return true;
@@ -62,11 +66,12 @@ const notifyDexieMutated = (tableName, detail = {}) => {
   }
 };
 
-const getDexieTable = (localDb, tableName) => {
-  if (!localDb) return null;
+const getDexieTable = (ldb, tableName) => {
+  const targetDb = ldb || localDb;
+  if (!targetDb) return null;
   try {
-    if (localDb[tableName]) return localDb[tableName];
-    if (typeof localDb.table === 'function') return localDb.table(tableName);
+    if (targetDb[tableName]) return targetDb[tableName];
+    if (typeof targetDb.table === 'function') return targetDb.table(tableName);
   } catch {
     return null;
   }
@@ -134,7 +139,38 @@ const saveEntryToHardDisk = async (entryData) => {
 ═══════════════════════════════════════ */
 export default function ProductionEntry({ lang = 'si' }) {
   const t = T[lang] || T.si;
-  const { user, userProfile } = useUserAuth();
+
+  /* ── AUTH STATE (Zero external UserContext dependency) ── */
+  const [user, setUser] = useState(null);
+  const [userProfile, setUserProfile] = useState(null);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (currentUser) => {
+      if (currentUser) {
+        setUser(currentUser);
+        const email = (currentUser.email || '').toLowerCase().trim();
+        if (email === 'wcpriyankara@gmail.com') {
+          setUserProfile({ role: 'super_admin', isPro: true });
+        } else {
+          try {
+            const uSnap = await getDoc(doc(db, 'users', currentUser.uid));
+            if (uSnap.exists()) {
+              setUserProfile(uSnap.data());
+            } else {
+              setUserProfile({ isPro: false });
+            }
+          } catch {
+            setUserProfile({ isPro: false });
+          }
+        }
+      } else {
+        setUser(null);
+        setUserProfile(null);
+      }
+    });
+    return () => unsub();
+  }, []);
+
   const cleanUid = useMemo(() => String(user?.uid || user?.userId || '').trim(), [user]);
   const isPro    = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
 
@@ -277,12 +313,10 @@ export default function ProductionEntry({ lang = 'si' }) {
   /* ── CUSTOM BUSINESSES & OUTPUT TYPES (Dual Tier) ── */
   useEffect(() => {
     if (!cleanUid) return;
-
     if (!isPro) {
       // Free tier: load from Dexie or localStorage
       (async () => {
         try {
-          const { localDb } = await import('@/lib/localDb');
           const table = getDexieTable(localDb, 'customBusinessTypes');
           if (table) {
             const docs = await table
@@ -300,7 +334,6 @@ export default function ProductionEntry({ lang = 'si' }) {
       })();
       return;
     }
-
     // Pro tier: Firestore onSnapshot
     const unsub = onSnapshot(
       collection(db, `users/${cleanUid}/customBusinessTypes`),
@@ -315,12 +348,10 @@ export default function ProductionEntry({ lang = 'si' }) {
 
   useEffect(() => {
     if (!cleanUid) return;
-
     if (!isPro) {
       // Free tier: load from Dexie or localStorage
       (async () => {
         try {
-          const { localDb } = await import('@/lib/localDb');
           const table = getDexieTable(localDb, 'customOutputTypes');
           if (table) {
             const docs = await table
@@ -338,7 +369,6 @@ export default function ProductionEntry({ lang = 'si' }) {
       })();
       return;
     }
-
     // Pro tier: Firestore onSnapshot
     const unsub = onSnapshot(
       collection(db, `users/${cleanUid}/customOutputTypes`),
@@ -355,11 +385,9 @@ export default function ProductionEntry({ lang = 'si' }) {
   const loadEntries = useCallback(async () => {
     if (!cleanUid) return;
     setLoading(true);
-
     // Free Tier: 0% Firestore reads (IndexedDB)
     if (!isPro) {
       try {
-        const { localDb } = await import('@/lib/localDb');
         const table = getDexieTable(localDb, 'productionEntries');
         if (table) {
           const localDocs = await table
@@ -368,7 +396,6 @@ export default function ProductionEntry({ lang = 'si' }) {
               return u === cleanUid;
             })
             .toArray();
-
           localDocs.sort((a, b) => {
             const da = a.createdAt?.toDate ? a.createdAt.toDate() : new Date(a.createdAt || a.date || 0);
             const db_ = b.createdAt?.toDate ? b.createdAt.toDate() : new Date(b.createdAt || b.date || 0);
@@ -387,7 +414,6 @@ export default function ProductionEntry({ lang = 'si' }) {
       }
       return;
     }
-
     // Pro Tier: Load from Firestore with offline Dexie cache
     try {
       const r = await loadAllEntries(cleanUid, user?.email);
@@ -396,7 +422,6 @@ export default function ProductionEntry({ lang = 'si' }) {
       setOldDataCount(r.oldCount);
 
       // Cache into local Dexie
-      const { localDb } = await import('@/lib/localDb');
       const table = getDexieTable(localDb, 'productionEntries');
       if (table && Array.isArray(r.entries) && r.entries.length > 0) {
         await table.bulkPut(
@@ -406,12 +431,11 @@ export default function ProductionEntry({ lang = 'si' }) {
             _synced: true,
             updatedAt: new Date().toISOString(),
           }))
-        );
+        ).catch(() => {});
       }
     } catch (e) {
       console.warn('Pro loadEntries fallback to Dexie:', e);
       try {
-        const { localDb } = await import('@/lib/localDb');
         const table = getDexieTable(localDb, 'productionEntries');
         if (table) {
           const localDocs = await table
@@ -427,10 +451,8 @@ export default function ProductionEntry({ lang = 'si' }) {
 
   const loadItems = useCallback(async () => {
     if (!cleanUid) return;
-
     if (!isPro) {
       try {
-        const { localDb } = await import('@/lib/localDb');
         const table = getDexieTable(localDb, 'items');
         if (table) {
           const localItems = await table
@@ -443,7 +465,6 @@ export default function ProductionEntry({ lang = 'si' }) {
       }
       return;
     }
-
     try {
       const items = await loadAllItems(cleanUid, user?.email);
       setInventoryItems(items || []);
@@ -456,7 +477,6 @@ export default function ProductionEntry({ lang = 'si' }) {
     if (!cleanUid) { setLoading(false); return; }
     loadEntries();
     loadItems();
-
     if (isPro) {
       loadInvoiceSettings(cleanUid).then((s) => { if (s) setInvSettings(s); });
     } else {
@@ -484,10 +504,8 @@ export default function ProductionEntry({ lang = 'si' }) {
   const handleMigrate = useCallback(async () => {
     if (!cleanUid || migrating) return;
     setMigrating(true);
-
     if (!isPro) {
       try {
-        const { localDb } = await import('@/lib/localDb');
         const table = getDexieTable(localDb, 'productionEntries');
         if (table) {
           const all = await table.toArray();
@@ -505,7 +523,6 @@ export default function ProductionEntry({ lang = 'si' }) {
       } catch (e) { alert(e.message); } finally { setMigrating(false); }
       return;
     }
-
     try {
       let f = 0;
       for (const d of (await getDocs(collection(db, 'productionEntries'))).docs)
@@ -536,11 +553,8 @@ export default function ProductionEntry({ lang = 'si' }) {
       color: newBizColor || '#64748b',
       createdAt: new Date().toISOString(),
     };
-
     try {
       if (!isPro) {
-        // Free tier: save to Dexie and localStorage
-        const { localDb } = await import('@/lib/localDb');
         const table = getDexieTable(localDb, 'customBusinessTypes');
         if (table) {
           await table.put(newBizObj);
@@ -555,7 +569,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           createdAt: Timestamp.now(),
         });
       }
-
       setNewBizName(''); setNewBizNameEn('');
       setNewBizIcon('🏢'); setNewBizColor('#64748b');
       setShowAddBiz(false);
@@ -569,7 +582,6 @@ export default function ProductionEntry({ lang = 'si' }) {
     if (!cleanUid || !window.confirm(t.deleteBiz)) return;
     try {
       if (!isPro) {
-        const { localDb } = await import('@/lib/localDb');
         const table = getDexieTable(localDb, 'customBusinessTypes');
         if (table) {
           await table.delete(bizId);
@@ -583,7 +595,6 @@ export default function ProductionEntry({ lang = 'si' }) {
         const found = snap.docs.find((d) => d.data().id === bizId || d.id === bizId);
         if (found) await deleteDoc(doc(db, `users/${cleanUid}/customBusinessTypes`, found.id));
       }
-
       if (businessType === bizId) {
         setBusinessType(''); safeLS.remove('prod_bizType'); setShowSelector(true);
       }
@@ -603,10 +614,8 @@ export default function ProductionEntry({ lang = 'si' }) {
       unit: newOutputUnit || 'cube',
       createdAt: new Date().toISOString(),
     };
-
     try {
       if (!isPro) {
-        const { localDb } = await import('@/lib/localDb');
         const table = getDexieTable(localDb, 'customOutputTypes');
         if (table) {
           await table.put(outObj);
@@ -621,7 +630,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           createdAt: Timestamp.now(),
         });
       }
-
       setNewOutputName(''); setNewOutputNameEn('');
       setNewOutputIcon('📦'); setNewOutputUnit('cube');
       setShowAddOutput(false);
@@ -632,7 +640,6 @@ export default function ProductionEntry({ lang = 'si' }) {
     if (!cleanUid || !window.confirm(t.deleteOutput)) return;
     try {
       if (!isPro) {
-        const { localDb } = await import('@/lib/localDb');
         const table = getDexieTable(localDb, 'customOutputTypes');
         if (table) {
           await table.delete(outputId);
@@ -703,6 +710,7 @@ export default function ProductionEntry({ lang = 'si' }) {
   const addSvc    = useCallback(() => setSvcItems((p) => [...p, { name: '', qty: '1', rate: '' }]), []);
   const removeSvc = useCallback((i) => setSvcItems((p) => p.filter((_, j) => j !== i)), []);
   const updateSvc = useCallback((i, k, v) => setSvcItems((p) => p.map((z, j) => j === i ? { ...z, [k]: v } : z)), []);
+
   const addExpItem    = useCallback(() => setExpenseItems((p) => [...p, { category: 'otherExpense', amount: '', qty: '', unitPrice: '', description: '', itemName: '' }]), []);
   const removeExpItem = useCallback((i) => setExpenseItems((p) => p.filter((_, j) => j !== i)), []);
   const updateExpItem = useCallback((i, k, v) => setExpenseItems((p) => p.map((z, j) => j === i ? { ...z, [k]: v } : z)), []);
@@ -719,7 +727,6 @@ export default function ProductionEntry({ lang = 'si' }) {
     if (saving || !cleanUid) return;
     if (needsCustomerForSave && effectiveTotal > 0) { alert(t.noCustomerWarning); return; }
     setSaving(true);
-
     try {
       const bn            = genBatch();
       const bIcon         = allBusinessTypes[businessType]?.icon || '🏭';
@@ -732,7 +739,6 @@ export default function ProductionEntry({ lang = 'si' }) {
       const paymentRecord = isCredit
         ? [{ method: 'credit', amount: 0 }]
         : paidAmount > 0 ? [{ method: paymentMethod, amount: paidAmount }] : [];
-
       const nowIso = new Date().toISOString();
       const localEntryId = `PROD_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
 
@@ -761,7 +767,6 @@ export default function ProductionEntry({ lang = 'si' }) {
       };
 
       let invoiceData = null;
-      const { localDb } = await import('@/lib/localDb');
 
       /* QUARRY */
       if (businessType === 'quarry') {
@@ -773,7 +778,6 @@ export default function ProductionEntry({ lang = 'si' }) {
         };
 
         if (!isPro) {
-          // Free tier save
           const table = getDexieTable(localDb, 'productionEntries');
           if (table) {
             await table.put({ id: localEntryId, ...data, synced: 0 });
@@ -807,7 +811,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           }
           invoiceData = { ...data, id: localEntryId, totalAmount: quarryIncome };
         } else {
-          // Pro tier save
           const ref = await addDoc(collection(db, 'productionEntries'), {
             ...data,
             createdAt: Timestamp.now(),
@@ -827,7 +830,6 @@ export default function ProductionEntry({ lang = 'si' }) {
             if (netChange !== 0)
               try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(netChange), updatedAt: serverTimestamp() }); } catch {}
           }
-          // Dexie cache
           const table = getDexieTable(localDb, 'productionEntries');
           if (table) {
             await table.put({ id: ref.id, ...data, synced: 1 });
@@ -842,7 +844,6 @@ export default function ProductionEntry({ lang = 'si' }) {
         const data = { ...base, harvests, totalIncome: inc, totalCost: 0, grandTotal: inc };
 
         if (!isPro) {
-          // Free tier save
           const table = getDexieTable(localDb, 'productionEntries');
           if (table) {
             await table.put({ id: localEntryId, ...data, synced: 0 });
@@ -876,7 +877,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           }
           invoiceData = { ...data, id: localEntryId, totalAmount: inc };
         } else {
-          // Pro tier save
           const ref = await addDoc(collection(db, 'productionEntries'), {
             ...data,
             createdAt: Timestamp.now(),
@@ -892,7 +892,6 @@ export default function ProductionEntry({ lang = 'si' }) {
             if (netChange !== 0)
               try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(netChange), updatedAt: serverTimestamp() }); } catch {}
           }
-          // Dexie cache
           const table = getDexieTable(localDb, 'productionEntries');
           if (table) {
             await table.put({ id: ref.id, ...data, synced: 1 });
@@ -943,7 +942,6 @@ export default function ProductionEntry({ lang = 'si' }) {
         }
 
         if (!isPro) {
-          // Free tier save
           const table = getDexieTable(localDb, 'productionEntries');
           if (table) {
             await table.put({ id: localEntryId, ...data, synced: 0 });
@@ -986,7 +984,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           }
           invoiceData = { ...data, id: localEntryId, totalAmount: grandTotal };
         } else {
-          // Pro tier save
           const ref = await addDoc(collection(db, 'productionEntries'), {
             ...data,
             createdAt: Timestamp.now(),
@@ -1019,7 +1016,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           if (cusId && paidAmount > 0) {
             try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(-paidAmount), updatedAt: serverTimestamp() }); } catch {}
           }
-          // Dexie cache
           const table = getDexieTable(localDb, 'productionEntries');
           if (table) {
             await table.put({ id: ref.id, ...data, synced: 1 });
@@ -1062,7 +1058,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           if (inp) window.open(`sms:${inp.trim()}?body=${encodeURIComponent(msg)}`, '_self');
         }
       }
-
       resetForm(); setMainTab('today'); await loadEntries();
     } catch (e) { alert(e.message); } finally { setSaving(false); }
   }, [
@@ -1081,13 +1076,11 @@ export default function ProductionEntry({ lang = 'si' }) {
     if (!valid.length) { alert(t.noExpenses); return; }
     if (!cleanUid) return;
     setSaving(true);
-
     try {
       const bn    = genBatch();
       const tc    = valid.reduce((s, e) => s + nn(e.amount), 0);
       const bIcon = allBusinessTypes[businessType]?.icon || '🏭';
       const nowIso = new Date().toISOString();
-
       const expenseData = {
         uid: cleanUid,
         userId: cleanUid,
@@ -1105,10 +1098,7 @@ export default function ProductionEntry({ lang = 'si' }) {
         totalIncome: 0,
       };
 
-      const { localDb } = await import('@/lib/localDb');
-
       if (!isPro) {
-        // Free tier: save to Dexie
         const table = getDexieTable(localDb, 'productionEntries');
         const expEntryId = `EXP_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
         if (table) {
@@ -1127,7 +1117,6 @@ export default function ProductionEntry({ lang = 'si' }) {
         }
         await saveEntryToHardDisk({ id: expEntryId, ...expenseData });
       } else {
-        // Pro tier: Firestore
         const ref = await addDoc(collection(db, 'productionEntries'), {
           ...expenseData,
           createdAt: Timestamp.now(),
@@ -1143,7 +1132,6 @@ export default function ProductionEntry({ lang = 'si' }) {
         }
         await saveEntryToHardDisk({ id: ref.id, ...expenseData });
       }
-
       showSaved(); setExpenseItems([]); setMainTab('today'); await loadEntries();
     } catch (e) { alert(e.message); } finally { setSaving(false); }
   }, [expenseItems, cleanUid, t, allBusinessTypes, businessType, bizName, entryDate, shift, user?.email, isPro, showSaved, loadEntries]);
@@ -1155,10 +1143,7 @@ export default function ProductionEntry({ lang = 'si' }) {
       const entry = entries.find((e) => e.id === id);
       const bd = nn(entry?.balanceDue ?? Math.max(0, nn(entry?.grandTotal) - nn(entry?.totalPaid)));
 
-      const { localDb } = await import('@/lib/localDb');
-
       if (!isPro) {
-        // Free tier deletion
         const table = getDexieTable(localDb, 'productionEntries');
         if (table) {
           await table.delete(id);
@@ -1177,13 +1162,11 @@ export default function ProductionEntry({ lang = 'si' }) {
         }
         setEntries((p) => p.filter((e) => e.id !== id));
       } else {
-        // Pro tier deletion
         if (entry && entry.customerId && !entry.isStandaloneExpense && bd > 0) {
           try { await updateDoc(doc(db, 'customers', entry.customerId), { currentBalance: increment(-bd), updatedAt: serverTimestamp() }); } catch {}
         }
         await deleteCashSync(cleanUid, id);
         await deleteDoc(doc(db, 'productionEntries', id));
-
         const table = getDexieTable(localDb, 'productionEntries');
         if (table) {
           await table.delete(id);
