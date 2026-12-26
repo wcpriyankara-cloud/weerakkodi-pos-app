@@ -7,10 +7,12 @@ import {
   Package, Plus, Search, Edit3, RefreshCw, 
   CloudOff, Filter, Barcode
 } from 'lucide-react';
-import { localDb, getAllLocalItems } from '@/lib/localDb';
-import { db } from '@/lib/firebase';
-import { collection, getDocs } from 'firebase/firestore';
+import { localDb } from '@/lib/dexieDb';
+import { auth, db } from '@/firebaseConfig';
+import { onAuthStateChanged } from 'firebase/auth';
+import { collection, getDocs, query, where } from 'firebase/firestore';
 import SafeItemImage from '@/components/common/SafeItemImage';
+import { PlanManager, SUPER_ADMIN_EMAIL, isSuperAdmin } from '@/lib/planManager';
 
 export default function ItemsPage() {
   const router = useRouter();
@@ -21,30 +23,82 @@ export default function ItemsPage() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [quotaLimited, setQuotaLimited] = useState(false);
 
+  // Tenant Authentication
+  const [user, setUser] = useState(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const cached = localStorage.getItem('weerakkodi_pos_user') || localStorage.getItem('currentUser');
+        if (cached) return JSON.parse(cached);
+      } catch (_) {}
+    }
+    return auth?.currentUser || null;
+  });
+
+  useEffect(() => {
+    if (!auth) return;
+    const unsub = onAuthStateChanged(auth, (u) => {
+      if (u) {
+        setUser(u);
+        try {
+          localStorage.setItem('weerakkodi_pos_user', JSON.stringify({
+            uid: u.uid, email: u.email, displayName: u.displayName
+          }));
+        } catch (_) {}
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const cleanUid = String(user?.uid || user?.id || user?.activeUid || '').trim();
+  const cleanEmail = String(user?.email || '').trim().toLowerCase();
+  const isSuperAdminUser = cleanEmail === SUPER_ADMIN_EMAIL.toLowerCase() || isSuperAdmin(cleanEmail);
+
   // 1. Instant Hard Disk Read (0ms)
   const loadLocalItems = useCallback(async () => {
     try {
-      const localData = await getAllLocalItems();
-      if (Array.isArray(localData) && localData.length > 0) {
-        setItems(localData);
-        setLoading(false);
-        return localData;
+      if (localDb) {
+        if (!localDb.isOpen()) {
+          await localDb.open().catch(() => {});
+        }
+        const itemTable = localDb.items || localDb.products;
+        if (itemTable) {
+          const rawLocal = await itemTable.toArray();
+          const tenantItems = rawLocal.filter(item => {
+            if (!item) return false;
+            const iUid = String(item.uid || item.userId || '').trim();
+            return !cleanUid || iUid === cleanUid || iUid === 'local_user' || !iUid;
+          });
+          if (Array.isArray(tenantItems)) {
+            setItems(tenantItems);
+            setLoading(false);
+            return tenantItems;
+          }
+        }
       }
     } catch (err) {
       console.warn('[ItemsPage] Local read notice:', err);
     }
     return [];
-  }, []);
+  }, [cleanUid]);
 
-  // 2. Background Cloud Sync (Quota Safe - Never blocks UI)
+  // 2. Background Cloud Sync (Strictly Gated for Pro / Super Admin)
   const syncCloudItems = useCallback(async () => {
-    if (typeof window === 'undefined' || !navigator.onLine || !db) return;
+    if (typeof window === 'undefined' || !navigator.onLine || !db || !cleanUid) return;
+
+    // Free users should never call Firestore (0% Quota Drain)
+    const plan = PlanManager.getPlanStatus();
+    const isCloudAllowed = Boolean(plan?.isCloudEnabled || isSuperAdminUser);
+    if (!isCloudAllowed) {
+      setQuotaLimited(false);
+      return;
+    }
 
     setIsSyncing(true);
     try {
-      const fetchPromise = getDocs(collection(db, 'items'));
+      const q = query(collection(db, 'items'), where('uid', '==', cleanUid));
+      const fetchPromise = getDocs(q);
       const timeoutPromise = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error('TIMEOUT')), 2000)
+        setTimeout(() => reject(new Error('TIMEOUT')), 2500)
       );
 
       const querySnapshot = await Promise.race([fetchPromise, timeoutPromise]);
@@ -86,19 +140,31 @@ export default function ItemsPage() {
       setIsSyncing(false);
       setLoading(false);
     }
-  }, []);
+  }, [cleanUid, isSuperAdminUser]);
 
   useEffect(() => {
     let mounted = true;
     async function init() {
-      const localList = await loadLocalItems();
+      await loadLocalItems();
       if (mounted) {
         setLoading(false);
         syncCloudItems();
       }
     }
     init();
-    return () => { mounted = false; };
+
+    // Auto Refresh when items are added/modified
+    const handleDataChanged = () => {
+      loadLocalItems();
+    };
+    window.addEventListener('dexie-data-mutated', handleDataChanged);
+    window.addEventListener('local-db-updated', handleDataChanged);
+
+    return () => {
+      mounted = false;
+      window.removeEventListener('dexie-data-mutated', handleDataChanged);
+      window.removeEventListener('local-db-updated', handleDataChanged);
+    };
   }, [loadLocalItems, syncCloudItems]);
 
   const categories = useMemo(() => {
@@ -116,7 +182,6 @@ export default function ItemsPage() {
     const q = searchQuery.trim().toLowerCase();
 
     return items.filter(item => {
-      // Legacy safeguard: do NOT hide items if status or isArchived is undefined
       const isArchived = item.isArchived === true || item.status === 'archived';
       if (isArchived) return false;
 
@@ -301,7 +366,7 @@ export default function ItemsPage() {
                             stockVal > 10 
                               ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400' 
                               : stockVal > 0 
-                              ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400'
+                              ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400' 
                               : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400'
                           }`}>
                             {stockVal}
