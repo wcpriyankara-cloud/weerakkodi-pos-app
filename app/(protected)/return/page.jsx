@@ -1,12 +1,13 @@
 'use client';
 // app/(protected)/return/page.jsx
+// ✅ Dual-Tier Architecture: Free (0% Firebase Quota, Dexie + Hard Disk Master JSON) vs Pro (Firebase Cloud Sync)
+// ✅ Super Admin (wcpriyankara@gmail.com) & Pro Tier Cloud Sync
 // ✅ Multi-Tenant Isolation by cleanUid (Dexie + Firestore)
 // ✅ Customer balance read BEFORE return — previousOutstanding/newOutstanding FIXED
 // ✅ customerTransactions integrated for Credit Adjustments (Sync with Customer History)
-// ✅ null instead of 0 for missing balance — allows InvoiceOutputManager fallback
 // ✅ Instant Thermal Print (<0.05s) & WhatsApp options via InvoiceOutputManager
 // ✅ Multi-Layer PC Hard Disk Storage (Dexie Local DB + Local JSON Hard Disk Backup via Electron)
-// ✅ Firestore index fallback & offline resilience
+// ✅ Auto-mirroring trigger via 'dexie-data-mutated' event
 
 import React, { useState, useEffect, useCallback, useMemo, lazy, Suspense } from 'react';
 import { db } from '@/lib/firebase';
@@ -19,6 +20,40 @@ import {
 } from 'firebase/firestore';
 
 const InvoiceOutputManager = lazy(() => import('@/components/InvoiceOutputManager'));
+
+/* ═══════════════════════════════════════
+   TIER CHECK & DISK MIRROR NOTIFIER
+═══════════════════════════════════════ */
+const checkIsProUser = (user, userProfile) => {
+  const email = (user?.email || '').toLowerCase().trim();
+  if (email === 'wcpriyankara@gmail.com') return true;
+  if (userProfile?.role === 'super_admin') return true;
+  if (userProfile?.isPro === true) return true;
+  if (userProfile?.subscriptionPlan === 'pro') return true;
+  if (user?.isPro === true) return true;
+  return false;
+};
+
+const notifyDexieMutated = (tableName, detail = {}) => {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('dexie-data-mutated', {
+        detail: { table: tableName, timestamp: Date.now(), ...detail },
+      })
+    );
+  }
+};
+
+const getDexieTable = (localDb, tableName) => {
+  if (!localDb) return null;
+  try {
+    if (localDb[tableName]) return localDb[tableName];
+    if (typeof localDb.table === 'function') return localDb.table(tableName);
+  } catch {
+    return null;
+  }
+  return null;
+};
 
 /* ═══════════════════════════════════════
    UTILS
@@ -74,23 +109,25 @@ const saveToLocalAndHardDisk = async (returnData, updatedInvoice, affectedItemUp
       try {
         const { localDb } = await import('@/lib/localDb');
         if (localDb) {
-          // Save return record locally
-          if (localDb.returns) {
-            await localDb.returns.put({
+          const returnsTable = getDexieTable(localDb, 'returns');
+          if (returnsTable) {
+            await returnsTable.put({
               ...cleanReturnData,
               id: cleanReturnData.returnId || cleanReturnData.id,
               synced: 1,
               _synced: true,
               updatedAt: new Date().toISOString(),
             });
+            notifyDexieMutated('returns');
           }
-          // Update items stock locally
-          if (localDb.items && Array.isArray(affectedItemUpdates)) {
+
+          const itemsTable = getDexieTable(localDb, 'items');
+          if (itemsTable && Array.isArray(affectedItemUpdates)) {
             for (const itemUpd of affectedItemUpdates) {
               if (itemUpd.id) {
-                const existing = await localDb.items.get(itemUpd.id);
+                const existing = await itemsTable.get(itemUpd.id);
                 if (existing) {
-                  await localDb.items.update(itemUpd.id, {
+                  await itemsTable.update(itemUpd.id, {
                     stock: itemUpd.stock,
                     currentStock: itemUpd.stock,
                     'stocks.Main_Store': itemUpd.stock,
@@ -99,35 +136,42 @@ const saveToLocalAndHardDisk = async (returnData, updatedInvoice, affectedItemUp
                 }
               }
             }
+            notifyDexieMutated('items');
           }
-          // Update customer balance locally
-          if (localDb.customers && updatedCustomerData?.id) {
-            const existingCust = await localDb.customers.get(updatedCustomerData.id);
+
+          const customersTable = getDexieTable(localDb, 'customers');
+          if (customersTable && updatedCustomerData?.id) {
+            const existingCust = await customersTable.get(updatedCustomerData.id);
             if (existingCust) {
-              await localDb.customers.update(updatedCustomerData.id, {
+              await customersTable.update(updatedCustomerData.id, {
                 currentBalance: updatedCustomerData.currentBalance,
                 updatedAt: new Date().toISOString(),
               });
+              notifyDexieMutated('customers');
             }
           }
-          // Save Customer Ledger Transaction locally
-          if (localDb.customerTransactions && returnTxDoc) {
-            await localDb.customerTransactions.put({
+
+          const txTable = getDexieTable(localDb, 'customerTransactions');
+          if (txTable && returnTxDoc) {
+            await txTable.put({
               ...JSON.parse(JSON.stringify(returnTxDoc)),
               synced: 1,
               _synced: true,
               updatedAt: new Date().toISOString(),
             });
+            notifyDexieMutated('customerTransactions');
           }
-          // Update invoice locally
-          if (localDb.invoices && updatedInvoice?.id) {
-            const existingInv = await localDb.invoices.get(updatedInvoice.id);
+
+          const invoicesTable = getDexieTable(localDb, 'invoices');
+          if (invoicesTable && updatedInvoice?.id) {
+            const existingInv = await invoicesTable.get(updatedInvoice.id);
             if (existingInv) {
-              await localDb.invoices.update(updatedInvoice.id, {
+              await invoicesTable.update(updatedInvoice.id, {
                 returnedItems: updatedInvoice.returnedItems,
                 returnStatus: updatedInvoice.returnStatus,
                 lastReturnAt: new Date().toISOString(),
               });
+              notifyDexieMutated('invoices');
             }
           }
         }
@@ -141,7 +185,6 @@ const saveToLocalAndHardDisk = async (returnData, updatedInvoice, affectedItemUp
       const returnIdStr = cleanReturnData.returnId || cleanReturnData.id || `RTN-${Date.now()}`;
       const fileName = `Return_${returnIdStr}_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
       const fileContent = JSON.stringify(cleanReturnData, null, 2);
-
       if (typeof window.electronAPI.saveBackupFile === 'function') {
         await window.electronAPI.saveBackupFile({
           folder: 'Returns',
@@ -248,13 +291,11 @@ const buildReturnOutputInvoice = ({ completedReturn, originalInvoice, refundMeth
     completedReturn.originalInvoiceNo ||
     (originalInvoice?.id ? `INV-${originalInvoice.id.slice(0, 8).toUpperCase()}` : '');
   const effectiveRefundMethod = refundMethod || completedReturn.refundMethod || 'cash';
-
   const items = (completedReturn.items || []).map((it, idx) => {
     const qty       = toNum(it.returnQty || it.qty || 1);
     const unitPrice =
       toNum(it.effectivePrice || it.yourPrice || it.sellingPrice) ||
       (qty > 0 ? toNum(it.returnAmount) / qty : 0);
-
     return {
       id:             `${returnId}-${idx}`,
       itemId:         it.itemId || '',
@@ -271,40 +312,34 @@ const buildReturnOutputInvoice = ({ completedReturn, originalInvoice, refundMeth
       photoURL:       it.photoURL || '',
     };
   });
-
   const total   = toNum(completedReturn.totalReturnAmount);
   const remarks = [
     'Sales Return',
     originalNo ? `Original: ${originalNo}` : '',
     completedReturn.reason || '',
   ].filter(Boolean).join(' | ');
-
   const createdAt =
     completedReturn.createdAt?.toDate
       ? completedReturn.createdAt
       : completedReturn.createdAt
         ? { toDate: () => new Date(completedReturn.createdAt) }
         : { toDate: () => new Date() };
-
   const refundMethodLabel =
     effectiveRefundMethod === 'cash'    ? 'Cash Refund'       :
     effectiveRefundMethod === 'credit'  ? 'Credit Adjustment' :
     'Exchange';
-
   const hasPrev = completedReturn.previousOutstanding !== undefined &&
                   completedReturn.previousOutstanding !== null;
   const hasNext = completedReturn.newOutstanding !== undefined &&
                   completedReturn.newOutstanding !== null;
   const prevVal = hasPrev ? toNum(completedReturn.previousOutstanding) : null;
   const nextVal = hasNext ? toNum(completedReturn.newOutstanding)      : null;
-
   const prevOut = (prevVal === 0 && nextVal === 0 && effectiveRefundMethod === 'credit')
     ? null
     : prevVal;
   const nextOut = (prevVal === 0 && nextVal === 0 && effectiveRefundMethod === 'credit')
     ? null
     : nextVal;
-
   return {
     _docType:   'return',
     _returnId:  returnId,
@@ -470,61 +505,120 @@ const TRANSLATIONS = {
 /* ═══════════════════════════════════════
    RETURN HISTORY LIST
 ═══════════════════════════════════════ */
-function ReturnHistoryList({ user, t, onAction }) {
+function ReturnHistoryList({ isPro, cleanUid, t, onAction }) {
   const [returns,  setReturns ] = useState([]);
   const [loading,  setLoading ] = useState(true);
   const [error,    setError   ] = useState('');
   const [search,   setSearch  ] = useState('');
   const [expanded, setExpanded] = useState(null);
 
-  const cleanUid = useMemo(() => String(user?.uid || user?.userId || '').trim(), [user]);
-
-  useEffect(() => {
+  const loadReturns = useCallback(async () => {
     if (!cleanUid) return;
-    const loadReturns = async () => {
-      setLoading(true); setError('');
+    setLoading(true); setError('');
+
+    // --- FREE TIER: 0% FIREBASE QUOTA (IndexedDB Only) ---
+    if (!isPro) {
       try {
-        const q = query(
-          collection(db, 'returns'),
-          where('uid', '==', cleanUid),
-          orderBy('createdAt', 'desc'),
-          limit(100)
+        const { localDb } = await import('@/lib/localDb');
+        const returnsTable = getDexieTable(localDb, 'returns');
+        if (returnsTable) {
+          const localData = await returnsTable
+            .filter((r) => {
+              const rUid = String(r.uid || r.userId || '').trim();
+              return rUid === cleanUid;
+            })
+            .toArray();
+          localData.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+          setReturns(localData);
+        } else {
+          setReturns([]);
+        }
+      } catch (err) {
+        console.warn('Free tier returns load error:', err);
+        setError(err.message);
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    // --- PRO TIER: FIRESTORE SYNC WITH DEXIE FALLBACK ---
+    try {
+      const q = query(
+        collection(db, 'returns'),
+        where('uid', '==', cleanUid),
+        orderBy('createdAt', 'desc'),
+        limit(100)
+      );
+      const snap = await getDocs(q);
+      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      setReturns(items);
+
+      // Cache locally
+      const { localDb } = await import('@/lib/localDb');
+      const returnsTable = getDexieTable(localDb, 'returns');
+      if (returnsTable && items.length > 0) {
+        await returnsTable.bulkPut(
+          items.map((it) => ({
+            ...it,
+            synced: 1,
+            _synced: true,
+            updatedAt: it.updatedAt || new Date().toISOString(),
+          }))
         );
-        const snap = await getDocs(q);
-        setReturns(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-      } catch (e) {
-        console.warn('Indexed query failed, fallback to local/unindexed:', e.message);
+      }
+    } catch (e) {
+      console.warn('Indexed query failed, fallback to unindexed or local:', e.message);
+      try {
+        const fq = query(collection(db, 'returns'), where('uid', '==', cleanUid), limit(200));
+        const fs = await getDocs(fq);
+        const data = fs.docs.map((d) => ({ id: d.id, ...d.data() }));
+        data.sort((a, b) => {
+          const da = a.createdAt?.toDate ? a.createdAt.toDate() : new Date(a.createdAt || 0);
+          const db_ = b.createdAt?.toDate ? b.createdAt.toDate() : new Date(b.createdAt || 0);
+          return db_ - da;
+        });
+        setReturns(data);
+      } catch (fe) {
         try {
-          const fq = query(collection(db, 'returns'), where('uid', '==', cleanUid), limit(200));
-          const fs = await getDocs(fq);
-          const data = fs.docs.map((d) => ({ id: d.id, ...d.data() }));
-          data.sort((a, b) => {
-            const da = a.createdAt?.toDate ? a.createdAt.toDate() : new Date(a.createdAt || 0);
-            const db_ = b.createdAt?.toDate ? b.createdAt.toDate() : new Date(b.createdAt || 0);
-            return db_ - da;
-          });
-          setReturns(data);
-        } catch (fe) {
-          try {
-            const { localDb } = await import('@/lib/localDb');
-            if (localDb && localDb.returns) {
-              // Strictly isolate by cleanUid locally
-              const localData = await localDb.returns
-                .filter((r) => String(r.uid || r.userId || '').trim() === cleanUid)
-                .toArray();
-              localData.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
-              setReturns(localData);
-            } else {
-              setError(fe.message);
-            }
-          } catch {
+          const { localDb } = await import('@/lib/localDb');
+          const returnsTable = getDexieTable(localDb, 'returns');
+          if (returnsTable) {
+            const localData = await returnsTable
+              .filter((r) => {
+                const rUid = String(r.uid || r.userId || '').trim();
+                return rUid === cleanUid;
+              })
+              .toArray();
+            localData.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+            setReturns(localData);
+          } else {
             setError(fe.message);
           }
+        } catch {
+          setError(fe.message);
         }
-      } finally { setLoading(false); }
-    };
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [cleanUid, isPro]);
+
+  useEffect(() => {
     loadReturns();
-  }, [cleanUid]);
+  }, [loadReturns]);
+
+  // Listen to dexie-data-mutated to update history in real-time
+  useEffect(() => {
+    const handleMutated = (e) => {
+      const table = e?.detail?.table;
+      if (!table || table === 'returns') {
+        loadReturns();
+      }
+    };
+    window.addEventListener('dexie-data-mutated', handleMutated);
+    return () => window.removeEventListener('dexie-data-mutated', handleMutated);
+  }, [loadReturns]);
 
   const filtered = useMemo(() => {
     const term = normalizeText(search);
@@ -577,7 +671,6 @@ function ReturnHistoryList({ user, t, onAction }) {
             const retIdStr = String(ret.returnId || ret.id || '');
             const returnNo = `RTN-${retIdStr.slice(0, 6).toUpperCase()}`;
             const refLabel = ret.refundMethod === 'cash' ? '💵 Cash Refund' : ret.refundMethod === 'credit' ? '🏦 Credit' : '🔄 Exchange';
-
             return (
               <div key={ret.id} style={{ background: 'white', borderRadius: 12, border: '1px solid #fecaca', overflow: 'hidden', boxShadow: '0 1px 4px rgba(0,0,0,0.05)' }}>
                 <div onClick={() => setExpanded(isOpen ? null : ret.id)}
@@ -636,11 +729,11 @@ function ReturnHistoryList({ user, t, onAction }) {
    MAIN COMPONENT
 ═══════════════════════════════════════ */
 export default function ReturnPage() {
-  const { user } = useUserAuth();
+  const { user, userProfile } = useUserAuth();
   const { lang } = useLang();
   const t        = useMemo(() => TRANSLATIONS[lang] || TRANSLATIONS.si, [lang]);
-
   const cleanUid = useMemo(() => String(user?.uid || user?.userId || '').trim(), [user]);
+  const isPro    = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
 
   const [allInvoices,     setAllInvoices    ] = useState([]);
   const [invoicesLoading, setInvoicesLoading] = useState(true);
@@ -670,6 +763,46 @@ export default function ReturnPage() {
     if (!cleanUid) return;
     setInvoicesLoading(true); setInvoicesError('');
     let invoices = [];
+
+    // --- FREE TIER: 0% FIREBASE QUOTA (Only Local IndexedDB) ---
+    if (!isPro) {
+      try {
+        const { localDb } = await import('@/lib/localDb');
+        const invoicesTable = getDexieTable(localDb, 'invoices');
+        if (invoicesTable) {
+          const localInvs = await invoicesTable
+            .filter((inv) => {
+              const invUid = String(inv.uid || inv.userId || '').trim();
+              return invUid === cleanUid;
+            })
+            .toArray();
+
+          localInvs.forEach((data) => {
+            if (data.status === 'draft') return;
+            const customerName  = data.customerName  || data.customer?.name  || '';
+            const customerPhone = data.customerPhone || data.customer?.phone || '';
+            const sid = String(data.id || '').slice(0, 6).toLowerCase(), fullId = String(data.id || '').toLowerCase();
+            const sp = [normalizeText(customerName), normalizeText(customerPhone), fullId, sid, `inv-${sid}`, `inv${sid}`, normalizeText(data.invoiceNo)];
+            if (Array.isArray(data.items)) data.items.forEach((item) => { if (item.name) sp.push(normalizeText(item.name)); });
+            invoices.push({ id: String(data.id), ...data, customerName, customerPhone, _search: sp.filter(Boolean).join(' '), _sid: sid });
+          });
+        }
+      } catch (err) {
+        console.warn('Free tier invoice load error:', err);
+        setInvoicesError(err.message);
+      } finally {
+        invoices.sort((a, b) => {
+          const dA = a.createdAt?.toDate ? a.createdAt.toDate() : new Date(a.createdAt || 0);
+          const dB = b.createdAt?.toDate ? b.createdAt.toDate() : new Date(b.createdAt || 0);
+          return dB - dA;
+        });
+        setAllInvoices(invoices);
+        setInvoicesLoading(false);
+      }
+      return;
+    }
+
+    // --- PRO TIER: FIRESTORE QUERY WITH DEXIE FALLBACK ---
     try {
       const q    = query(collection(db, 'invoices'), where('uid', '==', cleanUid));
       const snap = await getDocs(q);
@@ -683,14 +816,31 @@ export default function ReturnPage() {
         if (Array.isArray(data.items)) data.items.forEach((item) => { if (item.name) sp.push(normalizeText(item.name)); });
         invoices.push({ id: d.id, ...data, customerName, customerPhone, _search: sp.filter(Boolean).join(' '), _sid: sid });
       });
+
+      // Cache into local Dexie
+      const { localDb } = await import('@/lib/localDb');
+      const invoicesTable = getDexieTable(localDb, 'invoices');
+      if (invoicesTable && invoices.length > 0) {
+        await invoicesTable.bulkPut(
+          invoices.map((inv) => ({
+            ...inv,
+            synced: 1,
+            _synced: true,
+            updatedAt: inv.updatedAt || new Date().toISOString(),
+          }))
+        );
+      }
     } catch (error) {
       console.warn('Firestore invoice load failed, falling back to localDb:', error);
       try {
         const { localDb } = await import('@/lib/localDb');
-        if (localDb && localDb.invoices) {
-          // Strictly filter by cleanUid
-          const localInvs = await localDb.invoices
-            .filter((inv) => String(inv.uid || inv.userId || '').trim() === cleanUid)
+        const invoicesTable = getDexieTable(localDb, 'invoices');
+        if (invoicesTable) {
+          const localInvs = await invoicesTable
+            .filter((inv) => {
+              const invUid = String(inv.uid || inv.userId || '').trim();
+              return invUid === cleanUid;
+            })
             .toArray();
             
           localInvs.forEach((data) => {
@@ -715,9 +865,23 @@ export default function ReturnPage() {
       setAllInvoices(invoices);
       setInvoicesLoading(false);
     }
-  }, [cleanUid]);
+  }, [cleanUid, isPro]);
 
-  useEffect(() => { if (cleanUid) loadAllInvoices(); }, [cleanUid, loadAllInvoices]);
+  useEffect(() => {
+    if (cleanUid) loadAllInvoices();
+  }, [cleanUid, loadAllInvoices]);
+
+  // Listen to dexie mutations for invoice list refresh
+  useEffect(() => {
+    const handleMutated = (e) => {
+      const table = e?.detail?.table;
+      if (!table || table === 'invoices' || table === 'returns') {
+        loadAllInvoices();
+      }
+    };
+    window.addEventListener('dexie-data-mutated', handleMutated);
+    return () => window.removeEventListener('dexie-data-mutated', handleMutated);
+  }, [loadAllInvoices]);
 
   /* ── Direct ID search ── */
   const searchById = useCallback(async () => {
@@ -730,20 +894,41 @@ export default function ReturnPage() {
         const cached = allInvoices.find(inv => inv.id === id || inv.id.toLowerCase() === id.toLowerCase() || inv._sid === id.toLowerCase());
         if (cached) { selectInvoice(cached); return; }
       }
-      for (const id of tries) {
-        try {
-          const snap = await getDoc(doc(db, 'invoices', id));
-          if (snap.exists() && snap.data().uid === cleanUid) {
-            const data = snap.data();
-            selectInvoice({ id: snap.id, ...data, customerName: data.customerName || '', customerPhone: data.customerPhone || '', _search: '', _sid: snap.id.slice(0, 6).toLowerCase() });
-            return;
+
+      // Check Dexie table directly
+      const { localDb } = await import('@/lib/localDb');
+      const invoicesTable = getDexieTable(localDb, 'invoices');
+      if (invoicesTable) {
+        for (const id of tries) {
+          const localMatch = await invoicesTable.get(id);
+          if (localMatch) {
+            const mUid = String(localMatch.uid || localMatch.userId || '').trim();
+            if (mUid === cleanUid) {
+              selectInvoice(localMatch);
+              return;
+            }
           }
-        } catch {}
+        }
       }
+
+      // If Pro tier, check Firestore
+      if (isPro) {
+        for (const id of tries) {
+          try {
+            const snap = await getDoc(doc(db, 'invoices', id));
+            if (snap.exists() && String(snap.data().uid || '').trim() === cleanUid) {
+              const data = snap.data();
+              selectInvoice({ id: snap.id, ...data, customerName: data.customerName || '', customerPhone: data.customerPhone || '', _search: '', _sid: snap.id.slice(0, 6).toLowerCase() });
+              return;
+            }
+          } catch {}
+        }
+      }
+
       showToast(`"${raw}" හමු නොවීය`);
     } catch (err) { showToast(err.message); }
     finally { setDirectSearching(false); }
-  }, [directId, cleanUid, allInvoices, showToast]);
+  }, [directId, cleanUid, allInvoices, isPro, showToast]);
 
   /* ── Filter ── */
   const filteredInvoices = useMemo(() => {
@@ -779,19 +964,47 @@ export default function ReturnPage() {
     }
 
     try {
-      const rq = query(collection(db, 'returns'), where('originalInvoiceId', '==', inv.id), where('uid', '==', cleanUid));
-      const rs = await getDocs(rq);
-      const dbByLine = {}, dbByItem = {};
-      rs.docs.forEach((rd) => {
-        (rd.data().items || []).forEach((ri) => {
-          const qty = toNum(ri.returnQty), lineKey = ri.returnLineKey || ri.lineKey || '';
-          if (lineKey) dbByLine[lineKey] = toNum(dbByLine[lineKey]) + qty;
-          else if (ri.itemId) dbByItem[ri.itemId] = toNum(dbByItem[ri.itemId]) + qty;
+      if (!isPro) {
+        // Free tier: load past returns from localDb
+        const { localDb } = await import('@/lib/localDb');
+        const returnsTable = getDexieTable(localDb, 'returns');
+        if (returnsTable) {
+          const pastReturns = await returnsTable
+            .filter((r) => {
+              const rUid = String(r.uid || r.userId || '').trim();
+              return rUid === cleanUid && (r.originalInvoiceId === inv.id || r.originalInvoiceNo === inv.invoiceNo);
+            })
+            .toArray();
+
+          const dbByLine = {}, dbByItem = {};
+          pastReturns.forEach((rd) => {
+            (rd.items || []).forEach((ri) => {
+              const qty = toNum(ri.returnQty), lineKey = ri.returnLineKey || ri.lineKey || '';
+              if (lineKey) dbByLine[lineKey] = toNum(dbByLine[lineKey]) + qty;
+              else if (ri.itemId) dbByItem[ri.itemId] = toNum(dbByItem[ri.itemId]) + qty;
+            });
+          });
+          Object.entries(dbByLine).forEach(([k, v]) => { returnedByLine[k] = Math.max(toNum(returnedByLine[k]), toNum(v)); });
+          Object.entries(dbByItem).forEach(([k, v]) => { returnedByItem[k] = Math.max(toNum(returnedByItem[k]), toNum(v)); });
+        }
+      } else {
+        // Pro tier: Firestore lookup with local fallback
+        const rq = query(collection(db, 'returns'), where('originalInvoiceId', '==', inv.id), where('uid', '==', cleanUid));
+        const rs = await getDocs(rq);
+        const dbByLine = {}, dbByItem = {};
+        rs.docs.forEach((rd) => {
+          (rd.data().items || []).forEach((ri) => {
+            const qty = toNum(ri.returnQty), lineKey = ri.returnLineKey || ri.lineKey || '';
+            if (lineKey) dbByLine[lineKey] = toNum(dbByLine[lineKey]) + qty;
+            else if (ri.itemId) dbByItem[ri.itemId] = toNum(dbByItem[ri.itemId]) + qty;
+          });
         });
-      });
-      Object.entries(dbByLine).forEach(([k, v]) => { returnedByLine[k] = Math.max(toNum(returnedByLine[k]), toNum(v)); });
-      Object.entries(dbByItem).forEach(([k, v]) => { returnedByItem[k] = Math.max(toNum(returnedByItem[k]), toNum(v)); });
-    } catch (e) { console.error('Returns fetch error:', e); }
+        Object.entries(dbByLine).forEach(([k, v]) => { returnedByLine[k] = Math.max(toNum(returnedByLine[k]), toNum(v)); });
+        Object.entries(dbByItem).forEach(([k, v]) => { returnedByItem[k] = Math.max(toNum(returnedByItem[k]), toNum(v)); });
+      }
+    } catch (e) {
+      console.error('Returns fetch error:', e);
+    }
 
     const items = (inv.items || []).map((item, index) => {
       const itemId = item.itemId || item.id || '', lineKey = buildLineKey(item, index);
@@ -845,18 +1058,21 @@ export default function ReturnPage() {
   const hasBatchRestore  = useMemo(() => itemsToReturn.some(i => Array.isArray(i.sourceBatchAllocations) && i.sourceBatchAllocations.length > 0), [itemsToReturn]);
 
   /* ══════════════════════════════════════════════════════
-     PROCESS RETURN & DUAL SAVE (PC HARD DISK + FIRESTORE)
+     PROCESS RETURN & DUAL TIER SAVE (PC HARD DISK + PRO CLOUD)
   ══════════════════════════════════════════════════════ */
   const processReturn = async () => {
     if (!itemsToReturn.length) { showToast(t.selectItemsToReturn); return; }
     for (const item of itemsToReturn) {
       if (item.returnQty > item.availableQty) { showToast(`${item.name}: ${t.maxReturnExceeded}`); return; }
     }
-
     setIsProcessing(true);
+
     try {
-      const fbBatch      = writeBatch(db);
-      const returnDocRef = doc(collection(db, 'returns'));
+      const nowIso = new Date().toISOString();
+      const returnDocId = isPro
+        ? doc(collection(db, 'returns')).id
+        : `RTN_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+
       const normalizedReturnItems = itemsToReturn.map((i, idx) => ({
         itemId:           i.itemId,
         name:             i.name,
@@ -881,22 +1097,32 @@ export default function ReturnPage() {
       const customerId     = selectedInvoice.customerId;
       const isCashCustomer = !customerId || customerId === 'CASH_CUSTOMER' || customerId === 'walk-in';
 
+      const { localDb } = await import('@/lib/localDb');
+
       if (!isCashCustomer) {
-        try {
-          const custSnap = await getDoc(doc(db, 'customers', customerId));
-          if (custSnap.exists()) {
-            customerBalanceBefore = toNum(custSnap.data().currentBalance ?? 0);
-          } else {
-            const { localDb } = await import('@/lib/localDb');
-            const localCust = await localDb?.customers?.get(customerId);
+        if (!isPro) {
+          // Free tier: Read customer from Dexie
+          const customersTable = getDexieTable(localDb, 'customers');
+          const localCust = await customersTable?.get(customerId);
+          if (localCust) {
+            customerBalanceBefore = toNum(localCust.currentBalance ?? 0);
+          }
+        } else {
+          // Pro tier: Read from Firestore with Dexie fallback
+          try {
+            const custSnap = await getDoc(doc(db, 'customers', customerId));
+            if (custSnap.exists()) {
+              customerBalanceBefore = toNum(custSnap.data().currentBalance ?? 0);
+            } else {
+              const customersTable = getDexieTable(localDb, 'customers');
+              const localCust = await customersTable?.get(customerId);
+              if (localCust) customerBalanceBefore = toNum(localCust.currentBalance ?? 0);
+            }
+          } catch {
+            const customersTable = getDexieTable(localDb, 'customers');
+            const localCust = await customersTable?.get(customerId);
             if (localCust) customerBalanceBefore = toNum(localCust.currentBalance ?? 0);
           }
-        } catch (e) {
-          try {
-            const { localDb } = await import('@/lib/localDb');
-            const localCust = await localDb?.customers?.get(customerId);
-            if (localCust) customerBalanceBefore = toNum(localCust.currentBalance ?? 0);
-          } catch {}
         }
       }
 
@@ -907,9 +1133,11 @@ export default function ReturnPage() {
             : customerBalanceBefore)
         : null;
 
-      const nowIso = new Date().toISOString();
       const returnData = {
+        id:                  returnDocId,
+        returnId:            returnDocId,
         uid:                 cleanUid,
+        userId:              cleanUid,
         originalInvoiceId:   selectedInvoice.id,
         originalInvoiceNo:   selectedInvoice.invoiceNo || `INV-${selectedInvoice.id.slice(0, 6).toUpperCase()}`,
         customerId:          selectedInvoice.customerId || '',
@@ -925,40 +1153,34 @@ export default function ReturnPage() {
         newOutstanding:      customerBalanceAfter,
       };
 
-      // Set Firestore doc
-      fbBatch.set(returnDocRef, {
-        ...returnData,
-        createdAt: serverTimestamp(),
-      });
-
       /* ── Optional: Customer Transaction Ledger entry for Credit Adjustment ── */
       let returnTxDoc = null;
       if (!isCashCustomer && refundMethod === 'credit') {
-        const txDocRef = doc(collection(db, 'customerTransactions'));
+        const txDocId = isPro
+          ? doc(collection(db, 'customerTransactions')).id
+          : `CTX_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+
         returnTxDoc = {
-          id: txDocRef.id,
+          id: txDocId,
           uid: cleanUid,
+          userId: cleanUid,
           customerId,
           customerName: selectedInvoice.customerName || '',
           type: 'return_credit',
-          transactionNo: `RTN-${returnDocRef.id.slice(0, 8).toUpperCase()}`,
+          transactionNo: `RTN-${returnDocId.slice(0, 8).toUpperCase()}`,
           amount: totalRefund,
           previousBalance: customerBalanceBefore,
           newBalance: customerBalanceAfter,
-          referenceId: returnDocRef.id,
+          referenceId: returnDocId,
           invoiceNo: selectedInvoice.invoiceNo || `INV-${selectedInvoice.id.slice(0, 6).toUpperCase()}`,
           paymentMethod: 'credit',
           note: returnReason ? `Return Credit Note: ${returnReason}` : 'Sales Return Credit Adjustment',
           createdAt: nowIso,
-          synced: 1,
+          synced: isPro ? 1 : 0,
         };
-        fbBatch.set(txDocRef, {
-          ...returnTxDoc,
-          createdAt: serverTimestamp(),
-        });
       }
 
-      /* ── Batch restore ── */
+      /* ── Batch restore calculation ── */
       const batchRestoreMap   = {};
       const returnedQtyByItem = {};
       normalizedReturnItems.forEach((item) => {
@@ -984,47 +1206,118 @@ export default function ReturnPage() {
       const exactBatchTotals       = {};
       const itemHasAnyBatch        = {};
 
-      await Promise.all(
-        affectedItemIds.map(async (itemId) => {
-          try {
-            const snap = await getDoc(doc(db, 'items', itemId));
-            currentItemDocStockMap[itemId] = snap.exists() ? getItemDocStock(snap.data()) : 0;
-          } catch {
+      // Items current stock read
+      if (!isPro) {
+        // Free tier: read stock from localDb items
+        const itemsTable = getDexieTable(localDb, 'items');
+        for (const itemId of affectedItemIds) {
+          const localItem = await itemsTable?.get(itemId);
+          currentItemDocStockMap[itemId] = getItemDocStock(localItem) || 0;
+        }
+      } else {
+        // Pro tier: read stock from Firestore
+        await Promise.all(
+          affectedItemIds.map(async (itemId) => {
             try {
-              const { localDb } = await import('@/lib/localDb');
-              const localItem = await localDb?.items?.get(itemId);
-              currentItemDocStockMap[itemId] = getItemDocStock(localItem) || 0;
+              const snap = await getDoc(doc(db, 'items', itemId));
+              currentItemDocStockMap[itemId] = snap.exists() ? getItemDocStock(snap.data()) : 0;
             } catch {
-              currentItemDocStockMap[itemId] = 0;
+              const itemsTable = getDexieTable(localDb, 'items');
+              const localItem = await itemsTable?.get(itemId);
+              currentItemDocStockMap[itemId] = getItemDocStock(localItem) || 0;
             }
-          }
-        })
-      );
+          })
+        );
+      }
 
-      for (const colName of ['purchases', 'purchaseInvoices', 'stockIn']) {
-        try {
-          const snap = await getDocs(query(collection(db, colName), where('uid', '==', cleanUid)));
-          snap.docs.forEach((ds) => {
-            const refKey = `${colName}/${ds.id}`, data = ds.data(), items = [...(data.items || [])];
-            if (batchRestoreMap[refKey]) {
-              batchRestoreMap[refKey].updates.forEach(({ index, qty }) => {
-                if (index >= 0 && index < items.length) {
-                  const currentRem = toNum(items[index].remainingQty ?? items[index].qty ?? items[index].quantity);
-                  const purchQty   = toNum(items[index].qty || items[index].quantity);
-                  items[index] = { ...items[index], remainingQty: Math.min(purchQty, roundQty(currentRem + qty)) };
-                }
+      // Batch restore across purchases, purchaseInvoices, stockIn
+      const batchCols = ['purchases', 'purchaseInvoices', 'stockIn'];
+      let fbBatch = isPro ? writeBatch(db) : null;
+
+      if (!isPro) {
+        // --- FREE TIER: Dexie Only, 0 Firestore writes ---
+        for (const colName of batchCols) {
+          try {
+            const table = getDexieTable(localDb, colName);
+            if (!table) continue;
+            const docs = await table
+              .filter(d => {
+                const dUid = String(d.uid || d.userId || '').trim();
+                return dUid === cleanUid;
+              })
+              .toArray();
+
+            for (const docRec of docs) {
+              const refKey = `${colName}/${docRec.id}`;
+              const items = Array.isArray(docRec.items) ? [...docRec.items] : [];
+              let docModified = false;
+
+              if (batchRestoreMap[refKey]) {
+                batchRestoreMap[refKey].updates.forEach(({ index, qty }) => {
+                  if (index >= 0 && index < items.length) {
+                    const currentRem = toNum(items[index].remainingQty ?? items[index].qty ?? items[index].quantity);
+                    const purchQty   = toNum(items[index].qty || items[index].quantity);
+                    items[index] = { ...items[index], remainingQty: Math.min(purchQty, roundQty(currentRem + qty)) };
+                    docModified = true;
+                  }
+                });
+              }
+
+              if (docModified) {
+                await table.put({ ...docRec, items, updatedAt: nowIso, synced: 0 });
+                notifyDexieMutated(colName);
+              }
+
+              items.forEach((it) => {
+                const itemId = it.itemId || it.id;
+                if (!itemId || !affectedItemIds.includes(itemId)) return;
+                itemHasAnyBatch[itemId]  = true;
+                exactBatchTotals[itemId] = roundQty(toNum(exactBatchTotals[itemId]) + getBatchRemaining(it));
               });
-              fbBatch.update(doc(db, colName, ds.id), { items, updatedAt: serverTimestamp() });
             }
-            items.forEach((it) => {
-              const itemId = it.itemId || it.id;
-              if (!itemId || !affectedItemIds.includes(itemId)) return;
-              itemHasAnyBatch[itemId]  = true;
-              exactBatchTotals[itemId] = roundQty(toNum(exactBatchTotals[itemId]) + getBatchRemaining(it));
-            });
-          });
-        } catch (colErr) {
-          console.warn(`Collection ${colName} query error:`, colErr);
+          } catch (colErr) {
+            console.warn(`Local batch col ${colName} error:`, colErr);
+          }
+        }
+      } else {
+        // --- PRO TIER: Cloud Batch Restore + Firestore Updates ---
+        for (const colName of batchCols) {
+          try {
+            const snap = await getDocs(query(collection(db, colName), where('uid', '==', cleanUid)));
+            for (const ds of snap.docs) {
+              const refKey = `${colName}/${ds.id}`, data = ds.data(), items = [...(data.items || [])];
+              let docModified = false;
+              if (batchRestoreMap[refKey]) {
+                batchRestoreMap[refKey].updates.forEach(({ index, qty }) => {
+                  if (index >= 0 && index < items.length) {
+                    const currentRem = toNum(items[index].remainingQty ?? items[index].qty ?? items[index].quantity);
+                    const purchQty   = toNum(items[index].qty || items[index].quantity);
+                    items[index] = { ...items[index], remainingQty: Math.min(purchQty, roundQty(currentRem + qty)) };
+                    docModified = true;
+                  }
+                });
+                if (docModified) {
+                  fbBatch.update(doc(db, colName, ds.id), { items, updatedAt: serverTimestamp() });
+                }
+              }
+
+              items.forEach((it) => {
+                const itemId = it.itemId || it.id;
+                if (!itemId || !affectedItemIds.includes(itemId)) return;
+                itemHasAnyBatch[itemId]  = true;
+                exactBatchTotals[itemId] = roundQty(toNum(exactBatchTotals[itemId]) + getBatchRemaining(it));
+              });
+
+              // Also keep Dexie updated
+              const table = getDexieTable(localDb, colName);
+              if (table && docModified) {
+                await table.put({ id: ds.id, ...data, items, updatedAt: nowIso, synced: 1 });
+                notifyDexieMutated(colName);
+              }
+            }
+          } catch (colErr) {
+            console.warn(`Collection ${colName} query error:`, colErr);
+          }
         }
       }
 
@@ -1033,62 +1326,67 @@ export default function ReturnPage() {
         const hasBatch   = !!itemHasAnyBatch[itemId];
         const fallback   = roundQty(toNum(currentItemDocStockMap[itemId]) + toNum(returnedQtyByItem[itemId]));
         const exactStock = hasBatch ? roundQty(exactBatchTotals[itemId]) : fallback;
-        fbBatch.update(doc(db, 'items', itemId), { stock: exactStock, currentStock: exactStock, 'stocks.Main_Store': exactStock, updatedAt: serverTimestamp() });
+        if (isPro && fbBatch) {
+          fbBatch.update(doc(db, 'items', itemId), { stock: exactStock, currentStock: exactStock, 'stocks.Main_Store': exactStock, updatedAt: serverTimestamp() });
+        }
         affectedItemUpdates.push({ id: itemId, stock: exactStock });
       });
-
-      if (!isCashCustomer && refundMethod === 'credit') {
-        fbBatch.update(doc(db, 'customers', customerId), { currentBalance: increment(-totalRefund) });
-      }
 
       const existingReturnedItems = Array.isArray(selectedInvoice.returnedItems) ? selectedInvoice.returnedItems : [];
       const appendedReturnedItems = [
         ...existingReturnedItems,
         ...normalizedReturnItems.map(i => ({
           itemId: i.itemId, name: i.name, returnQty: i.returnQty, returnAmount: i.returnAmount,
-          returnedAt: new Date().toISOString(), returnDocId: returnDocRef.id, refundMethod,
+          returnedAt: nowIso, returnDocId, refundMethod,
           returnLineKey: i.returnLineKey,
         })),
       ];
-
       const allFullyReturned = returnItems.every(item => {
         const nowRet = normalizedReturnItems.find(r => r.returnLineKey === item.lineKey)?.returnQty || 0;
         return roundQty(item.alreadyReturned + nowRet) >= roundQty(item.originalQty);
       });
 
-      fbBatch.update(doc(db, 'invoices', selectedInvoice.id), {
-        returnedItems: appendedReturnedItems,
-        returnStatus:  allFullyReturned ? 'full' : 'partial',
-        lastReturnAt:  serverTimestamp(),
-      });
+      // --- COMMIT PRO FIRESTORE WRITES ---
+      if (isPro && fbBatch) {
+        fbBatch.set(doc(db, 'returns', returnDocId), {
+          ...returnData,
+          createdAt: serverTimestamp(),
+        });
+        if (!isCashCustomer && refundMethod === 'credit' && returnTxDoc) {
+          fbBatch.set(doc(db, 'customerTransactions', returnTxDoc.id), {
+            ...returnTxDoc,
+            createdAt: serverTimestamp(),
+          });
+          fbBatch.update(doc(db, 'customers', customerId), { currentBalance: increment(-totalRefund), updatedAt: serverTimestamp() });
+        }
+        fbBatch.update(doc(db, 'invoices', selectedInvoice.id), {
+          returnedItems: appendedReturnedItems,
+          returnStatus:  allFullyReturned ? 'full' : 'partial',
+          lastReturnAt:  serverTimestamp(),
+        });
 
-      try {
-        await fbBatch.commit();
-      } catch (fsCommitErr) {
-        console.warn('Firestore commit error, continuing with local PC backup:', fsCommitErr);
+        try {
+          await fbBatch.commit();
+        } catch (fsCommitErr) {
+          console.warn('Firestore commit error, continuing with local PC backup:', fsCommitErr);
+        }
       }
 
-      const finalReturn = {
-        returnId: returnDocRef.id,
-        id: returnDocRef.id,
-        ...returnData
-      };
-
-      // ★ SAVE TRANSACTION TO PC HARD DISK AND INDEXEDDB ★
+      // ★ SAVE TO PC HARD DISK AND DEXIE LOCAL INDEXEDDB (Dual Tier & Master JSON Trigger) ★
       await saveToLocalAndHardDisk(
-        finalReturn,
+        returnData,
         { id: selectedInvoice.id, returnedItems: appendedReturnedItems, returnStatus: allFullyReturned ? 'full' : 'partial' },
         affectedItemUpdates,
         !isCashCustomer ? { id: customerId, currentBalance: customerBalanceAfter } : null,
         returnTxDoc
       );
 
-      setCompletedReturn(finalReturn);
+      setCompletedReturn(returnData);
       setStep('done');
       showToast(t.successMsg);
 
       const outputInv = buildReturnOutputInvoice({
-        completedReturn: finalReturn,
+        completedReturn: returnData,
         originalInvoice: selectedInvoice,
         refundMethod,
       });
@@ -1160,7 +1458,7 @@ export default function ReturnPage() {
       {activeTab === 'history' && (
         <div style={{ background: 'white', borderRadius: 16, padding: 20, boxShadow: '0 2px 10px rgba(0,0,0,0.08)' }}>
           <h3 style={{ margin: '0 0 16px', color: '#dc2626', fontSize: 18, fontWeight: 800 }}>↩️ {t.pastReturns}</h3>
-          <ReturnHistoryList user={user} t={t} onAction={handleActionPastReturn} />
+          <ReturnHistoryList isPro={isPro} cleanUid={cleanUid} t={t} onAction={handleActionPastReturn} />
         </div>
       )}
 
