@@ -1,6 +1,10 @@
 'use client';
-
 // components/production/ProductionEntry.jsx
+// ✅ Dual-Tier Architecture: Free (0% Firebase Quota, Dexie + Hard Disk Master JSON) vs Pro (Firebase Cloud Sync)
+// ✅ Super Admin (wcpriyankara@gmail.com) & Pro Tier Cloud Sync
+// ✅ Multi-Tenant Isolation by cleanUid (Dexie + Firestore)
+// ✅ Local PC Hard Disk Storage & Auto-mirroring trigger via 'dexie-data-mutated' event
+// ✅ Local Cash Ledger & Stock Auto-Deduction for Free tier
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
@@ -36,8 +40,42 @@ import StockBadge from './StockBadge';
 import FL from './FL';
 
 /* ═══════════════════════════════════════
+   TIER CHECK & DISK MIRROR NOTIFIER
+═══════════════════════════════════════ */
+const checkIsProUser = (user, userProfile) => {
+  const email = (user?.email || '').toLowerCase().trim();
+  if (email === 'wcpriyankara@gmail.com') return true;
+  if (userProfile?.role === 'super_admin') return true;
+  if (userProfile?.isPro === true) return true;
+  if (userProfile?.subscriptionPlan === 'pro') return true;
+  if (user?.isPro === true) return true;
+  return false;
+};
+
+const notifyDexieMutated = (tableName, detail = {}) => {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('dexie-data-mutated', {
+        detail: { table: tableName, timestamp: Date.now(), ...detail },
+      })
+    );
+  }
+};
+
+const getDexieTable = (localDb, tableName) => {
+  if (!localDb) return null;
+  try {
+    if (localDb[tableName]) return localDb[tableName];
+    if (typeof localDb.table === 'function') return localDb.table(tableName);
+  } catch {
+    return null;
+  }
+  return null;
+};
+
+/* ═══════════════════════════════════════
    SSR-Safe localStorage
-   ═══════════════════════════════════════ */
+═══════════════════════════════════════ */
 const safeLS = {
   get: (key, fallback = '') => {
     if (typeof window === 'undefined') return fallback;
@@ -66,11 +104,39 @@ const safeLS = {
 };
 
 /* ═══════════════════════════════════════
+   LOCAL PC HARD DISK BACKUP HELPER
+═══════════════════════════════════════ */
+const saveEntryToHardDisk = async (entryData) => {
+  try {
+    if (typeof window !== 'undefined' && window.electronAPI) {
+      const entryIdStr = entryData.batchNumber || entryData.id || `PROD-${Date.now()}`;
+      const fileName = `Production_${entryIdStr}_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+      const fileContent = JSON.stringify(entryData, null, 2);
+      if (typeof window.electronAPI.saveBackupFile === 'function') {
+        await window.electronAPI.saveBackupFile({
+          folder: 'Production',
+          filename: fileName,
+          content: fileContent,
+        });
+      } else if (typeof window.electronAPI.saveLocalJson === 'function') {
+        await window.electronAPI.saveLocalJson('Production', fileName, entryData);
+      } else if (typeof window.electronAPI.saveFile === 'function') {
+        await window.electronAPI.saveFile(`Production/${fileName}`, fileContent);
+      }
+    }
+  } catch (err) {
+    console.warn('Local PC Hard Disk backup warning:', err);
+  }
+};
+
+/* ═══════════════════════════════════════
    ★ MAIN COMPONENT
-   ═══════════════════════════════════════ */
+═══════════════════════════════════════ */
 export default function ProductionEntry({ lang = 'si' }) {
   const t = T[lang] || T.si;
-  const { user } = useUserAuth();
+  const { user, userProfile } = useUserAuth();
+  const cleanUid = useMemo(() => String(user?.uid || user?.userId || '').trim(), [user]);
+  const isPro    = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
 
   /* ── STATE ── */
   const [businessType,        setBusinessType]        = useState(() => safeLS.get('prod_bizType', ''));
@@ -104,7 +170,7 @@ export default function ProductionEntry({ lang = 'si' }) {
   const [newBizIcon,       setNewBizIcon]       = useState('🏢');
   const [newBizColor,      setNewBizColor]      = useState('#64748b');
 
-  const [customOutputTypes, setCustomOutputTypes] = useState([]);
+  const [customOutputTypes, setCustomOutputTypes] = useState(() => safeLS.getJSON('prod_customOutputTypes', []));
   const [showAddOutput,     setShowAddOutput]     = useState(false);
   const [newOutputName,     setNewOutputName]     = useState('');
   const [newOutputNameEn,   setNewOutputNameEn]   = useState('');
@@ -208,10 +274,36 @@ export default function ProductionEntry({ lang = 'si' }) {
   useEffect(() => { safeLS.set('prod_stock',  stockControlEnabled); }, [stockControlEnabled]);
   useEffect(() => { safeLS.set('prod_profit', showProfit);          }, [showProfit]);
 
+  /* ── CUSTOM BUSINESSES & OUTPUT TYPES (Dual Tier) ── */
   useEffect(() => {
-    if (!user?.uid) return;
+    if (!cleanUid) return;
+
+    if (!isPro) {
+      // Free tier: load from Dexie or localStorage
+      (async () => {
+        try {
+          const { localDb } = await import('@/lib/localDb');
+          const table = getDexieTable(localDb, 'customBusinessTypes');
+          if (table) {
+            const docs = await table
+              .filter(d => String(d.uid || d.userId || '').trim() === cleanUid)
+              .toArray();
+            if (docs.length > 0) {
+              setCustomBusinesses(docs);
+              safeLS.set('prod_customBiz', JSON.stringify(docs));
+              return;
+            }
+          }
+        } catch {}
+        const cached = safeLS.getJSON('prod_customBiz', []);
+        setCustomBusinesses(cached);
+      })();
+      return;
+    }
+
+    // Pro tier: Firestore onSnapshot
     const unsub = onSnapshot(
-      collection(db, `users/${user.uid}/customBusinessTypes`),
+      collection(db, `users/${cleanUid}/customBusinessTypes`),
       (snap) => {
         const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setCustomBusinesses(docs);
@@ -219,67 +311,251 @@ export default function ProductionEntry({ lang = 'si' }) {
       }, () => {}
     );
     return () => unsub();
-  }, [user?.uid]);
+  }, [cleanUid, isPro]);
 
   useEffect(() => {
-    if (!user?.uid) return;
+    if (!cleanUid) return;
+
+    if (!isPro) {
+      // Free tier: load from Dexie or localStorage
+      (async () => {
+        try {
+          const { localDb } = await import('@/lib/localDb');
+          const table = getDexieTable(localDb, 'customOutputTypes');
+          if (table) {
+            const docs = await table
+              .filter(d => String(d.uid || d.userId || '').trim() === cleanUid)
+              .toArray();
+            if (docs.length > 0) {
+              setCustomOutputTypes(docs);
+              safeLS.set('prod_customOutputTypes', JSON.stringify(docs));
+              return;
+            }
+          }
+        } catch {}
+        const cached = safeLS.getJSON('prod_customOutputTypes', []);
+        setCustomOutputTypes(cached);
+      })();
+      return;
+    }
+
+    // Pro tier: Firestore onSnapshot
     const unsub = onSnapshot(
-      collection(db, `users/${user.uid}/customOutputTypes`),
+      collection(db, `users/${cleanUid}/customOutputTypes`),
       (snap) => {
-        setCustomOutputTypes(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+        const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setCustomOutputTypes(docs);
+        safeLS.set('prod_customOutputTypes', JSON.stringify(docs));
       }, () => {}
     );
     return () => unsub();
-  }, [user?.uid]);
+  }, [cleanUid, isPro]);
 
+  /* ── LOAD DATA (Dual Tier) ── */
   const loadEntries = useCallback(async () => {
-    if (!user?.uid) return;
+    if (!cleanUid) return;
     setLoading(true);
+
+    // Free Tier: 0% Firestore reads (IndexedDB)
+    if (!isPro) {
+      try {
+        const { localDb } = await import('@/lib/localDb');
+        const table = getDexieTable(localDb, 'productionEntries');
+        if (table) {
+          const localDocs = await table
+            .filter((e) => {
+              const u = String(e.uid || e.userId || '').trim();
+              return u === cleanUid;
+            })
+            .toArray();
+
+          localDocs.sort((a, b) => {
+            const da = a.createdAt?.toDate ? a.createdAt.toDate() : new Date(a.createdAt || a.date || 0);
+            const db_ = b.createdAt?.toDate ? b.createdAt.toDate() : new Date(b.createdAt || b.date || 0);
+            return db_ - da;
+          });
+          setEntries(localDocs);
+        } else {
+          setEntries([]);
+        }
+        setHasOldData(false);
+        setOldDataCount(0);
+      } catch (err) {
+        console.warn('Free tier loadEntries error:', err);
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    // Pro Tier: Load from Firestore with offline Dexie cache
     try {
-      const r = await loadAllEntries(user.uid, user.email);
-      setEntries(r.entries);
+      const r = await loadAllEntries(cleanUid, user?.email);
+      setEntries(r.entries || []);
       setHasOldData(r.oldCount > 0);
       setOldDataCount(r.oldCount);
-    } catch {} finally { setLoading(false); }
-  }, [user]);
+
+      // Cache into local Dexie
+      const { localDb } = await import('@/lib/localDb');
+      const table = getDexieTable(localDb, 'productionEntries');
+      if (table && Array.isArray(r.entries) && r.entries.length > 0) {
+        await table.bulkPut(
+          r.entries.map((e) => ({
+            ...e,
+            synced: 1,
+            _synced: true,
+            updatedAt: new Date().toISOString(),
+          }))
+        );
+      }
+    } catch (e) {
+      console.warn('Pro loadEntries fallback to Dexie:', e);
+      try {
+        const { localDb } = await import('@/lib/localDb');
+        const table = getDexieTable(localDb, 'productionEntries');
+        if (table) {
+          const localDocs = await table
+            .filter(e => String(e.uid || e.userId || '').trim() === cleanUid)
+            .toArray();
+          setEntries(localDocs);
+        }
+      } catch {}
+    } finally {
+      setLoading(false);
+    }
+  }, [cleanUid, user?.email, isPro]);
+
+  const loadItems = useCallback(async () => {
+    if (!cleanUid) return;
+
+    if (!isPro) {
+      try {
+        const { localDb } = await import('@/lib/localDb');
+        const table = getDexieTable(localDb, 'items');
+        if (table) {
+          const localItems = await table
+            .filter(i => String(i.uid || i.userId || '').trim() === cleanUid)
+            .toArray();
+          setInventoryItems(localItems);
+        }
+      } catch (err) {
+        console.warn('Free tier items load warning:', err);
+      }
+      return;
+    }
+
+    try {
+      const items = await loadAllItems(cleanUid, user?.email);
+      setInventoryItems(items || []);
+    } catch (err) {
+      console.warn('Pro items load error:', err);
+    }
+  }, [cleanUid, user?.email, isPro]);
 
   useEffect(() => {
-    if (!user?.uid) { setLoading(false); return; }
+    if (!cleanUid) { setLoading(false); return; }
     loadEntries();
-    loadAllItems(user.uid, user.email).then(setInventoryItems);
-    loadInvoiceSettings(user.uid).then((s) => { if (s) setInvSettings(s); });
-  }, [user, loadEntries]);
+    loadItems();
+
+    if (isPro) {
+      loadInvoiceSettings(cleanUid).then((s) => { if (s) setInvSettings(s); });
+    } else {
+      const cachedSettings = safeLS.getJSON('invoice_settings', null);
+      if (cachedSettings) setInvSettings(cachedSettings);
+    }
+  }, [cleanUid, isPro, loadEntries, loadItems]);
+
+  // Listen to dexie mutations to auto-refresh production entries or items
+  useEffect(() => {
+    const handleMutated = (e) => {
+      const table = e?.detail?.table;
+      if (!table || table === 'productionEntries') {
+        loadEntries();
+      }
+      if (!table || table === 'items') {
+        loadItems();
+      }
+    };
+    window.addEventListener('dexie-data-mutated', handleMutated);
+    return () => window.removeEventListener('dexie-data-mutated', handleMutated);
+  }, [loadEntries, loadItems]);
 
   /* ── BIZ MANAGEMENT ── */
   const handleMigrate = useCallback(async () => {
-    if (!user?.uid || migrating) return;
+    if (!cleanUid || migrating) return;
     setMigrating(true);
+
+    if (!isPro) {
+      try {
+        const { localDb } = await import('@/lib/localDb');
+        const table = getDexieTable(localDb, 'productionEntries');
+        if (table) {
+          const all = await table.toArray();
+          let f = 0;
+          for (const d of all) {
+            if (!d.uid && !d.userId) {
+              await table.update(d.id, { uid: cleanUid, userId: cleanUid });
+              f++;
+            }
+          }
+          notifyDexieMutated('productionEntries');
+          alert(`✅ Fixed ${f} local entries.`);
+          setHasOldData(false); setOldDataCount(0); loadEntries();
+        }
+      } catch (e) { alert(e.message); } finally { setMigrating(false); }
+      return;
+    }
+
     try {
       let f = 0;
       for (const d of (await getDocs(collection(db, 'productionEntries'))).docs)
         if (!d.data().uid) {
-          await updateDoc(doc(db, 'productionEntries', d.id), { uid: user.uid });
+          await updateDoc(doc(db, 'productionEntries', d.id), { uid: cleanUid, userId: cleanUid });
           f++;
         }
       for (const d of (await getDocs(collection(db, 'items'))).docs)
-        if (!d.data().uid) await updateDoc(doc(db, 'items', d.id), { uid: user.uid });
+        if (!d.data().uid) await updateDoc(doc(db, 'items', d.id), { uid: cleanUid, userId: cleanUid });
       for (const d of (await getDocs(collection(db, 'customers'))).docs)
-        if (!d.data().uid) await updateDoc(doc(db, 'customers', d.id), { uid: user.uid });
+        if (!d.data().uid) await updateDoc(doc(db, 'customers', d.id), { uid: cleanUid, userId: cleanUid });
       alert(`✅ Fixed ${f}`);
       setHasOldData(false); setOldDataCount(0); loadEntries();
     } catch (e) { alert(e.message); } finally { setMigrating(false); }
-  }, [user, migrating, loadEntries]);
+  }, [cleanUid, migrating, isPro, loadEntries]);
 
   const handleAddBusiness = useCallback(async () => {
-    if (!newBizName.trim() || !user?.uid) return;
+    if (!newBizName.trim() || !cleanUid) return;
     const bizId = `custom_${Date.now().toString(36)}`;
+    const newBizObj = {
+      id: bizId,
+      uid: cleanUid,
+      userId: cleanUid,
+      name: newBizName.trim(),
+      nameSi: newBizName.trim(),
+      nameEn: newBizNameEn.trim() || newBizName.trim(),
+      icon: newBizIcon || '🏢',
+      color: newBizColor || '#64748b',
+      createdAt: new Date().toISOString(),
+    };
+
     try {
-      await addDoc(collection(db, `users/${user.uid}/customBusinessTypes`), {
-        id: bizId, name: newBizName.trim(), nameSi: newBizName.trim(),
-        nameEn: newBizNameEn.trim() || newBizName.trim(),
-        icon: newBizIcon || '🏢', color: newBizColor || '#64748b',
-        createdAt: Timestamp.now(),
-      });
+      if (!isPro) {
+        // Free tier: save to Dexie and localStorage
+        const { localDb } = await import('@/lib/localDb');
+        const table = getDexieTable(localDb, 'customBusinessTypes');
+        if (table) {
+          await table.put(newBizObj);
+          notifyDexieMutated('customBusinessTypes');
+        }
+        const updated = [...customBusinesses, newBizObj];
+        setCustomBusinesses(updated);
+        safeLS.set('prod_customBiz', JSON.stringify(updated));
+      } else {
+        await addDoc(collection(db, `users/${cleanUid}/customBusinessTypes`), {
+          ...newBizObj,
+          createdAt: Timestamp.now(),
+        });
+      }
+
       setNewBizName(''); setNewBizNameEn('');
       setNewBizIcon('🏢'); setNewBizColor('#64748b');
       setShowAddBiz(false);
@@ -287,44 +563,91 @@ export default function ProductionEntry({ lang = 'si' }) {
       safeLS.set('prod_bizType', bizId);
       setShowSelector(false);
     } catch (e) { alert(e.message); }
-  }, [newBizName, newBizNameEn, newBizIcon, newBizColor, user]);
+  }, [newBizName, newBizNameEn, newBizIcon, newBizColor, cleanUid, isPro, customBusinesses]);
 
   const handleDeleteBusiness = useCallback(async (bizId) => {
-    if (!user?.uid || !window.confirm(t.deleteBiz)) return;
+    if (!cleanUid || !window.confirm(t.deleteBiz)) return;
     try {
-      const snap  = await getDocs(collection(db, `users/${user.uid}/customBusinessTypes`));
-      const found = snap.docs.find((d) => d.data().id === bizId || d.id === bizId);
-      if (found) await deleteDoc(doc(db, `users/${user.uid}/customBusinessTypes`, found.id));
+      if (!isPro) {
+        const { localDb } = await import('@/lib/localDb');
+        const table = getDexieTable(localDb, 'customBusinessTypes');
+        if (table) {
+          await table.delete(bizId);
+          notifyDexieMutated('customBusinessTypes');
+        }
+        const updated = customBusinesses.filter(b => b.id !== bizId);
+        setCustomBusinesses(updated);
+        safeLS.set('prod_customBiz', JSON.stringify(updated));
+      } else {
+        const snap  = await getDocs(collection(db, `users/${cleanUid}/customBusinessTypes`));
+        const found = snap.docs.find((d) => d.data().id === bizId || d.id === bizId);
+        if (found) await deleteDoc(doc(db, `users/${cleanUid}/customBusinessTypes`, found.id));
+      }
+
       if (businessType === bizId) {
         setBusinessType(''); safeLS.remove('prod_bizType'); setShowSelector(true);
       }
     } catch (e) { alert(e.message); }
-  }, [user, t, businessType]);
+  }, [cleanUid, t, isPro, customBusinesses, businessType]);
 
   const handleAddOutputType = useCallback(async () => {
-    if (!newOutputName.trim() || !user?.uid) return;
+    if (!newOutputName.trim() || !cleanUid) return;
+    const outObj = {
+      id: `custom_${Date.now().toString(36)}`,
+      uid: cleanUid,
+      userId: cleanUid,
+      businessType,
+      label: newOutputNameEn.trim() || newOutputName.trim(),
+      labelSi: newOutputName.trim(),
+      icon: newOutputIcon || '📦',
+      unit: newOutputUnit || 'cube',
+      createdAt: new Date().toISOString(),
+    };
+
     try {
-      await addDoc(collection(db, `users/${user.uid}/customOutputTypes`), {
-        id: `custom_${Date.now().toString(36)}`, businessType,
-        label: newOutputNameEn.trim() || newOutputName.trim(),
-        labelSi: newOutputName.trim(),
-        icon: newOutputIcon || '📦', unit: newOutputUnit || 'cube',
-        createdAt: Timestamp.now(),
-      });
+      if (!isPro) {
+        const { localDb } = await import('@/lib/localDb');
+        const table = getDexieTable(localDb, 'customOutputTypes');
+        if (table) {
+          await table.put(outObj);
+          notifyDexieMutated('customOutputTypes');
+        }
+        const updated = [...customOutputTypes, outObj];
+        setCustomOutputTypes(updated);
+        safeLS.set('prod_customOutputTypes', JSON.stringify(updated));
+      } else {
+        await addDoc(collection(db, `users/${cleanUid}/customOutputTypes`), {
+          ...outObj,
+          createdAt: Timestamp.now(),
+        });
+      }
+
       setNewOutputName(''); setNewOutputNameEn('');
       setNewOutputIcon('📦'); setNewOutputUnit('cube');
       setShowAddOutput(false);
     } catch (e) { alert(e.message); }
-  }, [newOutputName, newOutputNameEn, newOutputIcon, newOutputUnit, user, businessType]);
+  }, [newOutputName, newOutputNameEn, newOutputIcon, newOutputUnit, cleanUid, isPro, businessType, customOutputTypes]);
 
   const handleDeleteOutputType = useCallback(async (outputId) => {
-    if (!user?.uid || !window.confirm(t.deleteOutput)) return;
+    if (!cleanUid || !window.confirm(t.deleteOutput)) return;
     try {
-      const snap  = await getDocs(collection(db, `users/${user.uid}/customOutputTypes`));
-      const found = snap.docs.find((d) => d.data().id === outputId || d.id === outputId);
-      if (found) await deleteDoc(doc(db, `users/${user.uid}/customOutputTypes`, found.id));
+      if (!isPro) {
+        const { localDb } = await import('@/lib/localDb');
+        const table = getDexieTable(localDb, 'customOutputTypes');
+        if (table) {
+          await table.delete(outputId);
+          notifyDexieMutated('customOutputTypes');
+        }
+        const updated = customOutputTypes.filter(o => o.id !== outputId);
+        setCustomOutputTypes(updated);
+        safeLS.set('prod_customOutputTypes', JSON.stringify(updated));
+      } else {
+        const snap  = await getDocs(collection(db, `users/${cleanUid}/customOutputTypes`));
+        const found = snap.docs.find((d) => d.data().id === outputId || d.id === outputId);
+        if (found) await deleteDoc(doc(db, `users/${cleanUid}/customOutputTypes`, found.id));
+      }
     } catch (e) { alert(e.message); }
-  }, [user, t]);
+  }, [cleanUid, t, isPro, customOutputTypes]);
 
   const selectBiz = useCallback((ty) => {
     setBusinessType(ty); safeLS.set('prod_bizType', ty); setShowSelector(false);
@@ -349,7 +672,6 @@ export default function ProductionEntry({ lang = 'si' }) {
   /* ── HELPERS ── */
   const addPart    = useCallback(() => setParts((p) => [...p, { name: '', qty: '1', sellPrice: '', buyPrice: '', discount: '0', image: '' }]), []);
   const removePart = useCallback((i) => setParts((p) => p.filter((_, j) => j !== i)), []);
-
   const updatePart = useCallback((i, k, v) => {
     setParts((prev) => prev.map((z, j) => {
       if (j !== i) return z;
@@ -381,7 +703,6 @@ export default function ProductionEntry({ lang = 'si' }) {
   const addSvc    = useCallback(() => setSvcItems((p) => [...p, { name: '', qty: '1', rate: '' }]), []);
   const removeSvc = useCallback((i) => setSvcItems((p) => p.filter((_, j) => j !== i)), []);
   const updateSvc = useCallback((i, k, v) => setSvcItems((p) => p.map((z, j) => j === i ? { ...z, [k]: v } : z)), []);
-
   const addExpItem    = useCallback(() => setExpenseItems((p) => [...p, { category: 'otherExpense', amount: '', qty: '', unitPrice: '', description: '', itemName: '' }]), []);
   const removeExpItem = useCallback((i) => setExpenseItems((p) => p.filter((_, j) => j !== i)), []);
   const updateExpItem = useCallback((i, k, v) => setExpenseItems((p) => p.map((z, j) => j === i ? { ...z, [k]: v } : z)), []);
@@ -392,14 +713,14 @@ export default function ProductionEntry({ lang = 'si' }) {
   } : z)), []);
 
   /* ═══════════════════════════════════════
-     ★ handleSave
+     ★ handleSave (Dual Tier)
      ═══════════════════════════════════════ */
   const handleSave = useCallback(async (actionType = 'save') => {
-    if (saving || !user?.uid) return;
+    if (saving || !cleanUid) return;
     if (needsCustomerForSave && effectiveTotal > 0) { alert(t.noCustomerWarning); return; }
     setSaving(true);
+
     try {
-      const uid           = user.uid;
       const bn            = genBatch();
       const bIcon         = allBusinessTypes[businessType]?.icon || '🏭';
       const cusId         = custData?.id || '';
@@ -412,17 +733,35 @@ export default function ProductionEntry({ lang = 'si' }) {
         ? [{ method: 'credit', amount: 0 }]
         : paidAmount > 0 ? [{ method: paymentMethod, amount: paidAmount }] : [];
 
+      const nowIso = new Date().toISOString();
+      const localEntryId = `PROD_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+
       const base = {
-        uid, businessType, businessName: bizName, businessIcon: bIcon,
-        date: entryDate, shift, batchNumber: bn,
-        createdBy: user.email || uid, createdAt: Timestamp.now(),
-        customerId: cusId, customerPhone: cusPhone, customerPortalKey: cpk,
-        customerName: custName, vehicleNumber: vehNo,
-        payments: paymentRecord, totalPaid: paidAmount, balanceDue: thisBal,
-        paymentStatus: payStatus, paymentMethod, remark: invoiceRemark.trim(),
+        uid: cleanUid,
+        userId: cleanUid,
+        businessType,
+        businessName: bizName,
+        businessIcon: bIcon,
+        date: entryDate,
+        shift,
+        batchNumber: bn,
+        createdBy: user?.email || cleanUid,
+        createdAt: nowIso,
+        customerId: cusId,
+        customerPhone: cusPhone,
+        customerPortalKey: cpk,
+        customerName: custName,
+        vehicleNumber: vehNo,
+        payments: paymentRecord,
+        totalPaid: paidAmount,
+        balanceDue: thisBal,
+        paymentStatus: payStatus,
+        paymentMethod,
+        remark: invoiceRemark.trim(),
       };
 
       let invoiceData = null;
+      const { localDb } = await import('@/lib/localDb');
 
       /* QUARRY */
       if (businessType === 'quarry') {
@@ -432,39 +771,135 @@ export default function ProductionEntry({ lang = 'si' }) {
           totalOutput: outputs.reduce((s, o) => s + nn(o.qty), 0),
           totalCost: 0, totalIncome: quarryIncome, grandTotal: quarryIncome,
         };
-        const ref = await addDoc(collection(db, 'productionEntries'), data);
-        if (quarryIncome > 0 && paidAmount > 0)
-          await syncIncome(uid, {
-            entryId: ref.id, batchNumber: bn,
-            customerName: custName || 'Cash Sale', customerId: cusId,
-            customerPhone: cusPhone, vehicleNumber: vehNo || '',
-            businessType, businessName: bizName, businessIcon: bIcon,
-            payments: [{ method: paymentMethod, amount: paidAmount }],
-            date: entryDate, shift,
+
+        if (!isPro) {
+          // Free tier save
+          const table = getDexieTable(localDb, 'productionEntries');
+          if (table) {
+            await table.put({ id: localEntryId, ...data, synced: 0 });
+            notifyDexieMutated('productionEntries');
+          }
+          if (quarryIncome > 0 && paidAmount > 0) {
+            const ctxTable = getDexieTable(localDb, 'cashTransactions');
+            if (ctxTable) {
+              await ctxTable.put({
+                id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
+                type: 'income', amount: paidAmount, category: 'Production Quarry',
+                businessType, businessName: bizName, batchNumber: bn, date: entryDate,
+                customerName: custName || 'Cash Sale', createdAt: nowIso, synced: 0,
+              });
+              notifyDexieMutated('cashTransactions');
+            }
+          }
+          if (cusId) {
+            const netChange = quarryIncome - paidAmount;
+            if (netChange !== 0) {
+              const custTable = getDexieTable(localDb, 'customers');
+              const cRec = await custTable?.get(cusId);
+              if (cRec) {
+                await custTable.update(cusId, {
+                  currentBalance: nn(cRec.currentBalance) + netChange,
+                  updatedAt: nowIso,
+                });
+                notifyDexieMutated('customers');
+              }
+            }
+          }
+          invoiceData = { ...data, id: localEntryId, totalAmount: quarryIncome };
+        } else {
+          // Pro tier save
+          const ref = await addDoc(collection(db, 'productionEntries'), {
+            ...data,
+            createdAt: Timestamp.now(),
           });
-        if (cusId) {
-          const netChange = quarryIncome - paidAmount;
-          if (netChange !== 0)
-            try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(netChange), updatedAt: serverTimestamp() }); } catch {}
+          if (quarryIncome > 0 && paidAmount > 0) {
+            await syncIncome(cleanUid, {
+              entryId: ref.id, batchNumber: bn,
+              customerName: custName || 'Cash Sale', customerId: cusId,
+              customerPhone: cusPhone, vehicleNumber: vehNo || '',
+              businessType, businessName: bizName, businessIcon: bIcon,
+              payments: [{ method: paymentMethod, amount: paidAmount }],
+              date: entryDate, shift,
+            });
+          }
+          if (cusId) {
+            const netChange = quarryIncome - paidAmount;
+            if (netChange !== 0)
+              try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(netChange), updatedAt: serverTimestamp() }); } catch {}
+          }
+          // Dexie cache
+          const table = getDexieTable(localDb, 'productionEntries');
+          if (table) {
+            await table.put({ id: ref.id, ...data, synced: 1 });
+            notifyDexieMutated('productionEntries');
+          }
+          invoiceData = { ...data, id: ref.id, totalAmount: quarryIncome };
         }
-        invoiceData = { ...data, id: ref.id, totalAmount: quarryIncome };
 
       /* CROP */
       } else if (businessType === 'cropFarm') {
         const inc  = harvests.reduce((s, h) => s + nn(h.qty) * nn(h.pricePerUnit), 0);
         const data = { ...base, harvests, totalIncome: inc, totalCost: 0, grandTotal: inc };
-        const ref  = await addDoc(collection(db, 'productionEntries'), data);
-        if (inc > 0 && paidAmount > 0)
-          await syncHarvest(uid, {
-            entryId: ref.id, batchNumber: bn, date: entryDate, shift,
-            businessType, businessName: bizName, businessIcon: bIcon, harvests,
+
+        if (!isPro) {
+          // Free tier save
+          const table = getDexieTable(localDb, 'productionEntries');
+          if (table) {
+            await table.put({ id: localEntryId, ...data, synced: 0 });
+            notifyDexieMutated('productionEntries');
+          }
+          if (inc > 0 && paidAmount > 0) {
+            const ctxTable = getDexieTable(localDb, 'cashTransactions');
+            if (ctxTable) {
+              await ctxTable.put({
+                id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
+                type: 'income', amount: paidAmount, category: 'Production Crop Harvest',
+                businessType, businessName: bizName, batchNumber: bn, date: entryDate,
+                customerName: custName || 'Cash Sale', createdAt: nowIso, synced: 0,
+              });
+              notifyDexieMutated('cashTransactions');
+            }
+          }
+          if (cusId) {
+            const netChange = inc - paidAmount;
+            if (netChange !== 0) {
+              const custTable = getDexieTable(localDb, 'customers');
+              const cRec = await custTable?.get(cusId);
+              if (cRec) {
+                await custTable.update(cusId, {
+                  currentBalance: nn(cRec.currentBalance) + netChange,
+                  updatedAt: nowIso,
+                });
+                notifyDexieMutated('customers');
+              }
+            }
+          }
+          invoiceData = { ...data, id: localEntryId, totalAmount: inc };
+        } else {
+          // Pro tier save
+          const ref = await addDoc(collection(db, 'productionEntries'), {
+            ...data,
+            createdAt: Timestamp.now(),
           });
-        if (cusId) {
-          const netChange = inc - paidAmount;
-          if (netChange !== 0)
-            try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(netChange), updatedAt: serverTimestamp() }); } catch {}
+          if (inc > 0 && paidAmount > 0) {
+            await syncHarvest(cleanUid, {
+              entryId: ref.id, batchNumber: bn, date: entryDate, shift,
+              businessType, businessName: bizName, businessIcon: bIcon, harvests,
+            });
+          }
+          if (cusId) {
+            const netChange = inc - paidAmount;
+            if (netChange !== 0)
+              try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(netChange), updatedAt: serverTimestamp() }); } catch {}
+          }
+          // Dexie cache
+          const table = getDexieTable(localDb, 'productionEntries');
+          if (table) {
+            await table.put({ id: ref.id, ...data, synced: 1 });
+            notifyDexieMutated('productionEntries');
+          }
+          invoiceData = { ...data, id: ref.id, totalAmount: inc };
         }
-        invoiceData = { ...data, id: ref.id, totalAmount: inc };
 
       /* SERVICE */
       } else {
@@ -473,35 +908,125 @@ export default function ProductionEntry({ lang = 'si' }) {
           ...base, serviceItems: svcItems, partsUsed: parts,
           grandTotal, totalIncome: grandTotal, totalCost: partsCostTotal,
         };
-        const ref = await addDoc(collection(db, 'productionEntries'), data);
-        if (cusId && grandTotal > 0)
-          try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(grandTotal), updatedAt: serverTimestamp() }); } catch {}
 
-        if (actionType === 'bill') {
-          setBillData({
-            entryId: ref.id, invoiceNo: genInvoice(), batchNumber: bn,
-            date: entryDate, shift, businessType, businessName: bizName,
-            businessIcon: bIcon, customerName: custName, customerPhone: cusPhone,
-            previousCustomerBalance: existingBalance, vehicleNumber: vehNo,
-            customerPortalKey: cpk, customerId: cusId,
-            serviceItems: svcItems, partsUsed: parts, grandTotal,
-            remark: invoiceRemark.trim(),
-          });
-          setShowBill(true); setSaving(false); return;
+        // Stock deduction for parts
+        if (stockControlEnabled && Array.isArray(parts) && parts.length > 0) {
+          const itemsTable = getDexieTable(localDb, 'items');
+          for (const p of parts) {
+            if (p.itemId && nn(p.qty) > 0) {
+              if (itemsTable) {
+                const itemRec = await itemsTable.get(p.itemId);
+                if (itemRec) {
+                  const curStock = getDocStock(itemRec);
+                  const newStock = Math.max(0, curStock - nn(p.qty));
+                  await itemsTable.update(p.itemId, {
+                    stock: newStock,
+                    currentStock: newStock,
+                    'stocks.Main_Store': newStock,
+                    updatedAt: nowIso,
+                  });
+                }
+              }
+              if (isPro) {
+                try {
+                  await updateDoc(doc(db, 'items', p.itemId), {
+                    stock: increment(-nn(p.qty)),
+                    currentStock: increment(-nn(p.qty)),
+                    'stocks.Main_Store': increment(-nn(p.qty)),
+                    updatedAt: serverTimestamp(),
+                  });
+                } catch {}
+              }
+            }
+          }
+          notifyDexieMutated('items');
         }
 
-        if (paidAmount > 0)
-          await syncIncome(uid, {
-            entryId: ref.id, invoiceNo: '', batchNumber: bn,
-            customerName: custName || 'Cash Sale', customerId: cusId,
-            customerPhone: cusPhone, vehicleNumber: vehNo || '',
-            businessType, businessName: bizName, businessIcon: bIcon,
-            payments: [{ method: paymentMethod, amount: paidAmount }],
-            date: entryDate, shift,
+        if (!isPro) {
+          // Free tier save
+          const table = getDexieTable(localDb, 'productionEntries');
+          if (table) {
+            await table.put({ id: localEntryId, ...data, synced: 0 });
+            notifyDexieMutated('productionEntries');
+          }
+          if (cusId && grandTotal > 0) {
+            const custTable = getDexieTable(localDb, 'customers');
+            const cRec = await custTable?.get(cusId);
+            if (cRec) {
+              await custTable.update(cusId, {
+                currentBalance: nn(cRec.currentBalance) + grandTotal - paidAmount,
+                updatedAt: nowIso,
+              });
+              notifyDexieMutated('customers');
+            }
+          }
+          if (paidAmount > 0) {
+            const ctxTable = getDexieTable(localDb, 'cashTransactions');
+            if (ctxTable) {
+              await ctxTable.put({
+                id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
+                type: 'income', amount: paidAmount, category: `Production ${bizName}`,
+                businessType, businessName: bizName, batchNumber: bn, date: entryDate,
+                customerName: custName || 'Cash Sale', createdAt: nowIso, synced: 0,
+              });
+              notifyDexieMutated('cashTransactions');
+            }
+          }
+          if (actionType === 'bill') {
+            setBillData({
+              entryId: localEntryId, invoiceNo: genInvoice(), batchNumber: bn,
+              date: entryDate, shift, businessType, businessName: bizName,
+              businessIcon: bIcon, customerName: custName, customerPhone: cusPhone,
+              previousCustomerBalance: existingBalance, vehicleNumber: vehNo,
+              customerPortalKey: cpk, customerId: cusId,
+              serviceItems: svcItems, partsUsed: parts, grandTotal,
+              remark: invoiceRemark.trim(),
+            });
+            setShowBill(true); setSaving(false); return;
+          }
+          invoiceData = { ...data, id: localEntryId, totalAmount: grandTotal };
+        } else {
+          // Pro tier save
+          const ref = await addDoc(collection(db, 'productionEntries'), {
+            ...data,
+            createdAt: Timestamp.now(),
           });
-        if (cusId && paidAmount > 0)
-          try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(-paidAmount), updatedAt: serverTimestamp() }); } catch {}
-        invoiceData = { ...data, id: ref.id, totalAmount: grandTotal };
+          if (cusId && grandTotal > 0) {
+            try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(grandTotal), updatedAt: serverTimestamp() }); } catch {}
+          }
+          if (actionType === 'bill') {
+            setBillData({
+              entryId: ref.id, invoiceNo: genInvoice(), batchNumber: bn,
+              date: entryDate, shift, businessType, businessName: bizName,
+              businessIcon: bIcon, customerName: custName, customerPhone: cusPhone,
+              previousCustomerBalance: existingBalance, vehicleNumber: vehNo,
+              customerPortalKey: cpk, customerId: cusId,
+              serviceItems: svcItems, partsUsed: parts, grandTotal,
+              remark: invoiceRemark.trim(),
+            });
+            setShowBill(true); setSaving(false); return;
+          }
+          if (paidAmount > 0) {
+            await syncIncome(cleanUid, {
+              entryId: ref.id, invoiceNo: '', batchNumber: bn,
+              customerName: custName || 'Cash Sale', customerId: cusId,
+              customerPhone: cusPhone, vehicleNumber: vehNo || '',
+              businessType, businessName: bizName, businessIcon: bIcon,
+              payments: [{ method: paymentMethod, amount: paidAmount }],
+              date: entryDate, shift,
+            });
+          }
+          if (cusId && paidAmount > 0) {
+            try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(-paidAmount), updatedAt: serverTimestamp() }); } catch {}
+          }
+          // Dexie cache
+          const table = getDexieTable(localDb, 'productionEntries');
+          if (table) {
+            await table.put({ id: ref.id, ...data, synced: 1 });
+            notifyDexieMutated('productionEntries');
+          }
+          invoiceData = { ...data, id: ref.id, totalAmount: grandTotal };
+        }
       }
 
       const finalInvoice = {
@@ -513,8 +1038,10 @@ export default function ProductionEntry({ lang = 'si' }) {
         customerPortalKey: cpk,
       };
 
-      showSaved();
+      // Save to Electron PC Hard Disk Backup
+      await saveEntryToHardDisk(finalInvoice);
 
+      showSaved();
       if (actionType === 'print') {
         const html = buildReceiptHTML(finalInvoice, invSettings);
         const w    = window.open('', '_blank', 'width=350,height=700');
@@ -539,54 +1066,133 @@ export default function ProductionEntry({ lang = 'si' }) {
       resetForm(); setMainTab('today'); await loadEntries();
     } catch (e) { alert(e.message); } finally { setSaving(false); }
   }, [
-    saving, user, businessType, bizName, bizIcon, allBusinessTypes,
-    entryDate, shift, outputs, harvests, custName, vehNo, custData,
-    svcItems, parts, grandTotal, partsCostTotal, paymentMethod,
-    payAmount, payAmountNum, isCredit, effectiveTotal, needsCustomerForSave,
-    invoiceRemark, invSettings, showSaved, resetForm, loadEntries, lang, t,
+    saving, cleanUid, needsCustomerForSave, effectiveTotal, t, allBusinessTypes,
+    businessType, custData, isCredit, payAmountNum, paymentMethod, user?.email,
+    bizName, entryDate, shift, custName, vehNo, invoiceRemark, outputs, isPro,
+    harvests, stockControlEnabled, parts, svcItems, partsCostTotal, grandTotal,
+    bizIcon, invSettings, lang, showSaved, resetForm, loadEntries
   ]);
 
-  /* ── handleExpense ── */
+  /* ── handleExpense (Dual Tier) ── */
   const handleExpense = useCallback(async () => {
     const valid = expenseItems
       .filter((e) => expLineAmount(e) > 0)
       .map((e) => ({ ...e, amount: expLineAmount(e) }));
     if (!valid.length) { alert(t.noExpenses); return; }
-    if (!user?.uid) return;
+    if (!cleanUid) return;
     setSaving(true);
+
     try {
       const bn    = genBatch();
       const tc    = valid.reduce((s, e) => s + nn(e.amount), 0);
       const bIcon = allBusinessTypes[businessType]?.icon || '🏭';
-      const ref   = await addDoc(collection(db, 'productionEntries'), {
-        uid: user.uid, businessType, businessName: bizName, businessIcon: bIcon,
-        date: entryDate, shift, expenseItems: valid, batchNumber: bn,
-        createdAt: Timestamp.now(), createdBy: user.email || user.uid,
-        isStandaloneExpense: true, totalCost: tc, totalIncome: 0,
-      });
-      await syncExpenses(user.uid, {
-        entryId: ref.id, batchNumber: bn, date: entryDate, shift,
-        businessType, businessName: bizName, businessIcon: bIcon, expenseItems: valid,
-      });
+      const nowIso = new Date().toISOString();
+
+      const expenseData = {
+        uid: cleanUid,
+        userId: cleanUid,
+        businessType,
+        businessName: bizName,
+        businessIcon: bIcon,
+        date: entryDate,
+        shift,
+        expenseItems: valid,
+        batchNumber: bn,
+        createdBy: user?.email || cleanUid,
+        createdAt: nowIso,
+        isStandaloneExpense: true,
+        totalCost: tc,
+        totalIncome: 0,
+      };
+
+      const { localDb } = await import('@/lib/localDb');
+
+      if (!isPro) {
+        // Free tier: save to Dexie
+        const table = getDexieTable(localDb, 'productionEntries');
+        const expEntryId = `EXP_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+        if (table) {
+          await table.put({ id: expEntryId, ...expenseData, synced: 0 });
+          notifyDexieMutated('productionEntries');
+        }
+        const ctxTable = getDexieTable(localDb, 'cashTransactions');
+        if (ctxTable) {
+          await ctxTable.put({
+            id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
+            type: 'expense', amount: tc, category: 'Production Expense',
+            businessType, businessName: bizName, batchNumber: bn, date: entryDate,
+            createdAt: nowIso, synced: 0,
+          });
+          notifyDexieMutated('cashTransactions');
+        }
+        await saveEntryToHardDisk({ id: expEntryId, ...expenseData });
+      } else {
+        // Pro tier: Firestore
+        const ref = await addDoc(collection(db, 'productionEntries'), {
+          ...expenseData,
+          createdAt: Timestamp.now(),
+        });
+        await syncExpenses(cleanUid, {
+          entryId: ref.id, batchNumber: bn, date: entryDate, shift,
+          businessType, businessName: bizName, businessIcon: bIcon, expenseItems: valid,
+        });
+        const table = getDexieTable(localDb, 'productionEntries');
+        if (table) {
+          await table.put({ id: ref.id, ...expenseData, synced: 1 });
+          notifyDexieMutated('productionEntries');
+        }
+        await saveEntryToHardDisk({ id: ref.id, ...expenseData });
+      }
+
       showSaved(); setExpenseItems([]); setMainTab('today'); await loadEntries();
     } catch (e) { alert(e.message); } finally { setSaving(false); }
-  }, [expenseItems, user, businessType, bizName, allBusinessTypes, entryDate, shift, t, showSaved, loadEntries]);
+  }, [expenseItems, cleanUid, t, allBusinessTypes, businessType, bizName, entryDate, shift, user?.email, isPro, showSaved, loadEntries]);
 
-  /* ── handleDelete ── */
+  /* ── handleDelete (Dual Tier) ── */
   const handleDelete = useCallback(async (id) => {
-    if (!window.confirm(t.deleteConfirm) || !user?.uid) return;
+    if (!window.confirm(t.deleteConfirm) || !cleanUid) return;
     try {
       const entry = entries.find((e) => e.id === id);
-      if (entry && entry.customerId && !entry.isStandaloneExpense) {
-        const bd = nn(entry.balanceDue ?? Math.max(0, nn(entry.grandTotal) - nn(entry.totalPaid)));
-        if (bd > 0)
+      const bd = nn(entry?.balanceDue ?? Math.max(0, nn(entry?.grandTotal) - nn(entry?.totalPaid)));
+
+      const { localDb } = await import('@/lib/localDb');
+
+      if (!isPro) {
+        // Free tier deletion
+        const table = getDexieTable(localDb, 'productionEntries');
+        if (table) {
+          await table.delete(id);
+          notifyDexieMutated('productionEntries');
+        }
+        if (entry && entry.customerId && !entry.isStandaloneExpense && bd > 0) {
+          const custTable = getDexieTable(localDb, 'customers');
+          const cRec = await custTable?.get(entry.customerId);
+          if (cRec) {
+            await custTable.update(entry.customerId, {
+              currentBalance: Math.max(0, nn(cRec.currentBalance) - bd),
+              updatedAt: new Date().toISOString(),
+            });
+            notifyDexieMutated('customers');
+          }
+        }
+        setEntries((p) => p.filter((e) => e.id !== id));
+      } else {
+        // Pro tier deletion
+        if (entry && entry.customerId && !entry.isStandaloneExpense && bd > 0) {
           try { await updateDoc(doc(db, 'customers', entry.customerId), { currentBalance: increment(-bd), updatedAt: serverTimestamp() }); } catch {}
+        }
+        await deleteCashSync(cleanUid, id);
+        await deleteDoc(doc(db, 'productionEntries', id));
+
+        const table = getDexieTable(localDb, 'productionEntries');
+        if (table) {
+          await table.delete(id);
+          notifyDexieMutated('productionEntries');
+        }
+        setEntries((p) => p.filter((e) => e.id !== id));
       }
-      await deleteCashSync(user.uid, id);
-      await deleteDoc(doc(db, 'productionEntries', id));
-      setEntries((p) => p.filter((e) => e.id !== id));
     } catch (e) { alert(e.message); }
-  }, [user, t.deleteConfirm, entries]);
+  }, [cleanUid, t.deleteConfirm, entries, isPro]);
 
   /* ── TODAY SUMMARIES ── */
   const todayEntries = useMemo(() =>
@@ -599,12 +1205,11 @@ export default function ProductionEntry({ lang = 'si' }) {
 
   /* ═══════════════════════════════════════
      ★ PAYMENT SECTION
-     ═══════════════════════════════════════ */
+  ═══════════════════════════════════════ */
   const renderPaymentSection = () => {
     if (effectiveTotal <= 0) return null;
     return (
       <div style={{ ...S.card, background: 'linear-gradient(135deg,#f8fafc,#f0f9ff)', border: '2px solid #bfdbfe' }}>
-
         {/* Grand Total */}
         <div style={{ textAlign: 'center', padding: 14, background: 'white', borderRadius: 12, border: '2px solid #86efac', marginBottom: 16 }}>
           <div style={{ fontSize: 12, color: '#64748b', fontWeight: 600 }}>{t.grandTotal}</div>
@@ -617,7 +1222,6 @@ export default function ProductionEntry({ lang = 'si' }) {
             </div>
           )}
         </div>
-
         {/* Payment Method */}
         <div style={{ marginBottom: 14 }}>
           <label style={{ fontSize: 13, fontWeight: 700, color: '#334155', display: 'block', marginBottom: 8 }}>
@@ -650,7 +1254,6 @@ export default function ProductionEntry({ lang = 'si' }) {
             ))}
           </div>
         </div>
-
         {/* Pay Amount */}
         <div style={{ marginBottom: 14 }}>
           <label style={{ fontSize: 12, fontWeight: 700, color: '#475569', display: 'block', marginBottom: 6 }}>
@@ -711,7 +1314,6 @@ export default function ProductionEntry({ lang = 'si' }) {
               {t.fullPay}
             </button>
           </div>
-
           {/* Quick amount buttons */}
           {!isCredit && effectiveTotal > 0 && (
             <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
@@ -740,7 +1342,6 @@ export default function ProductionEntry({ lang = 'si' }) {
             </div>
           )}
         </div>
-
         {/* Balance Due */}
         <div style={{
           padding: 12, borderRadius: 10, textAlign: 'center', marginBottom: 14,
@@ -754,14 +1355,12 @@ export default function ProductionEntry({ lang = 'si' }) {
             Rs.{fmt(balanceDue)}
           </div>
         </div>
-
         {/* Warning */}
         {needsCustomerForSave && (
           <div style={{ padding: 12, background: '#fef3c7', border: '2px solid #fde68a', borderRadius: 10, marginBottom: 14, textAlign: 'center', fontSize: 13, fontWeight: 700, color: '#92400e' }}>
             ⚠️ {t.noCustomerWarning}
           </div>
         )}
-
         {/* Remark */}
         <div style={{ marginBottom: 16 }}>
           {!showRemarkInput ? (
@@ -780,7 +1379,6 @@ export default function ProductionEntry({ lang = 'si' }) {
             </div>
           )}
         </div>
-
         {/* Save Buttons */}
         <div style={{ display: 'grid', gridTemplateColumns: isSmallMobile ? '1fr 1fr' : '1fr 1fr 1fr 1fr', gap: 8 }}>
           {[
@@ -805,7 +1403,6 @@ export default function ProductionEntry({ lang = 'si' }) {
             </button>
           ))}
         </div>
-
         {isService && grandTotal > 0 && (
           <button type="button" onClick={() => handleSave('bill')} disabled={saving}
             style={{
@@ -822,8 +1419,7 @@ export default function ProductionEntry({ lang = 'si' }) {
 
   /* ═══════════════════════════════════════
      ★ RENDER
-     ═══════════════════════════════════════ */
-
+  ═══════════════════════════════════════ */
   if (loading) return (
     <div style={S.center}>
       <div style={S.spinner} />
@@ -842,7 +1438,6 @@ export default function ProductionEntry({ lang = 'si' }) {
         <p style={{ textAlign: 'center', color: '#64748b', marginBottom: 30, fontSize: 14 }}>
           {lang === 'si' ? 'ව්‍යාපාර වර්ගය තෝරන්න' : 'Choose type'}
         </p>
-
         <div style={{ display: 'grid', gridTemplateColumns: `repeat(auto-fit,minmax(${isSmallMobile ? '120px' : '155px'},1fr))`, gap: isSmallMobile ? 10 : 14, marginBottom: 24 }}>
           {Object.values(allBusinessTypes).map((b) => {
             const isC = b.id.startsWith('custom_');
@@ -864,20 +1459,17 @@ export default function ProductionEntry({ lang = 'si' }) {
               </div>
             );
           })}
-
           <button onClick={() => setShowAddBiz(true)}
             style={{ padding: isSmallMobile ? '18px 10px' : '26px 14px', borderRadius: 20, border: '3px dashed #3b82f6', background: 'linear-gradient(135deg,#eff6ff,#dbeafe)', cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
             <div style={{ fontSize: isSmallMobile ? 36 : 46 }}>➕</div>
             <div style={{ fontWeight: 800, color: '#2563eb', fontSize: isSmallMobile ? 11 : 13 }}>{t.addNewBusiness}</div>
           </button>
         </div>
-
         {showAddBiz && (
           <div style={{ background: 'white', borderRadius: 20, padding: isSmallMobile ? 20 : 28, border: '2px solid #93c5fd', boxShadow: '0 8px 30px rgba(59,130,246,0.15)', maxWidth: 520, margin: '0 auto' }}>
             <h3 style={{ margin: '0 0 20px', fontSize: 18, fontWeight: 800, color: '#1e40af', textAlign: 'center' }}>
               ➕ {t.addNewBusiness}
             </h3>
-
             <div style={{ marginBottom: 16 }}>
               <label style={{ fontSize: 13, fontWeight: 700, color: '#64748b', display: 'block', marginBottom: 8 }}>{t.bizIconLabel}</label>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -889,7 +1481,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                 ))}
               </div>
             </div>
-
             <div style={{ marginBottom: 16 }}>
               <label style={{ fontSize: 13, fontWeight: 700, color: '#64748b', display: 'block', marginBottom: 8 }}>{t.bizColorLabel}</label>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -899,25 +1490,21 @@ export default function ProductionEntry({ lang = 'si' }) {
                 ))}
               </div>
             </div>
-
             <div style={{ marginBottom: 12 }}>
               <label style={{ fontSize: 13, fontWeight: 700, color: '#64748b', display: 'block', marginBottom: 6 }}>{t.bizSiName}</label>
               <input value={newBizName} onChange={(e) => setNewBizName(e.target.value)}
                 style={{ width: '100%', padding: 14, borderRadius: 12, border: '2px solid #93c5fd', fontSize: 16, fontWeight: 700, boxSizing: 'border-box' }} autoFocus />
             </div>
-
             <div style={{ marginBottom: 18 }}>
               <label style={{ fontSize: 13, fontWeight: 700, color: '#64748b', display: 'block', marginBottom: 6 }}>{t.bizEnName}</label>
               <input value={newBizNameEn} onChange={(e) => setNewBizNameEn(e.target.value)} placeholder="English Name"
                 style={{ width: '100%', padding: 14, borderRadius: 12, border: '1px solid #cbd5e1', fontSize: 15, boxSizing: 'border-box' }} />
             </div>
-
             <div style={{ padding: 20, borderRadius: 16, border: `2px solid ${newBizColor}40`, background: `${newBizColor}08`, textAlign: 'center', marginBottom: 20 }}>
               <div style={{ fontSize: 48, marginBottom: 8 }}>{newBizIcon}</div>
               <div style={{ fontWeight: 800, color: newBizColor, fontSize: 16 }}>{newBizName || '...'}</div>
               {newBizNameEn && <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 4 }}>{newBizNameEn}</div>}
             </div>
-
             <div style={{ display: 'flex', gap: 10 }}>
               <button onClick={() => { setShowAddBiz(false); setNewBizName(''); setNewBizNameEn(''); setNewBizIcon('🏢'); setNewBizColor('#64748b'); }}
                 style={{ flex: 1, padding: 14, borderRadius: 12, border: '2px solid #e2e8f0', background: '#f8fafc', color: '#64748b', fontWeight: 700, cursor: 'pointer', fontSize: 15 }}>
@@ -940,14 +1527,12 @@ export default function ProductionEntry({ lang = 'si' }) {
   return (
     <div className="prod-wrap" style={{ ...S.wrap, padding: isSmallMobile ? 8 : isMobile ? 14 : 20 }}>
       <style>{responsiveStyles}</style>
-
       <BillModal
         show={showBill}
         onClose={() => { setShowBill(false); resetForm(); setMainTab('today'); loadEntries(); }}
-        billData={billData} lang={lang} uid={user?.uid}
+        billData={billData} lang={lang} uid={cleanUid}
         onPaymentSaved={loadEntries} invSettings={invSettings}
       />
-
       {/* HEADER */}
       <div className="prod-header" style={S.header}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -974,7 +1559,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           ))}
         </div>
       </div>
-
       {/* TOP ACTIONS */}
       <div className="prod-top-actions" style={{ display: 'flex', gap: 10, marginBottom: 16, flexWrap: 'wrap' }}>
         <button onClick={() => setStockControlEnabled((v) => !v)}
@@ -986,7 +1570,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           {showProfit ? '📈 Profit ON' : '📊 Profit OFF'}
         </button>
       </div>
-
       {/* OLD DATA */}
       {hasOldData && (
         <div style={{ background: '#fef3c7', border: '2px solid #fcd34d', borderRadius: 14, padding: 16, marginBottom: 16 }}>
@@ -1003,13 +1586,11 @@ export default function ProductionEntry({ lang = 'si' }) {
           </button>
         </div>
       )}
-
       {saveMsg && (
         <div style={{ padding: '12px 20px', background: '#dcfce7', color: '#16a34a', borderRadius: 10, fontWeight: 700, marginBottom: 15, textAlign: 'center' }}>
           {saveMsg}
         </div>
       )}
-
       {/* ═══ NEW ENTRY ═══ */}
       {mainTab === 'new' && (
         <div>
@@ -1025,20 +1606,18 @@ export default function ProductionEntry({ lang = 'si' }) {
               </FL>
             </div>
           </div>
-
           {/* QUARRY */}
           {businessType === 'quarry' && (
             <>
               <div style={S.card}>
                 <h3 style={S.cardH}>👤 {t.customerName}</h3>
-                <CustomerPicker lang={lang} uid={user?.uid} value={custName} onChange={setCustName} onCustomerData={setCustData} />
+                <CustomerPicker lang={lang} uid={cleanUid} value={custName} onChange={setCustName} onCustomerData={setCustData} />
                 <div style={{ marginTop: 15 }}>
                   <FL label={t.vehicleNumber}>
                     <input value={vehNo} onChange={(e) => setVehNo(e.target.value.toUpperCase())} placeholder="ABC-1234" style={S.inp} />
                   </FL>
                 </div>
               </div>
-
               <div style={S.card}>
                 <h3 style={S.cardH}>🪨 {t.outputProducts}</h3>
                 {outputs.map((o, i) => {
@@ -1058,7 +1637,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                           )}
                         </select>
                       </div>
-
                       <div className="prod-quarry-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 80px 1fr 1.2fr', gap: 8, alignItems: 'end' }}>
                         <FL label={t.qty}>
                           <input type="text" inputMode="decimal" placeholder="0" value={o.qty}
@@ -1085,7 +1663,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                           <div style={{ fontWeight: 900, fontSize: lineTotal > 0 ? 16 : 14, color: lineTotal > 0 ? '#16a34a' : '#94a3b8' }}>Rs.{fmt(lineTotal)}</div>
                         </div>
                       </div>
-
                       {outputs.length > 1 && (
                         <div style={{ textAlign: 'right', marginTop: 8 }}>
                           <button onClick={() => setOutputs((p) => p.filter((_, j) => j !== i))} style={S.delBtn}>✕</button>
@@ -1094,14 +1671,12 @@ export default function ProductionEntry({ lang = 'si' }) {
                     </div>
                   );
                 })}
-
                 <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
                   <button type="button" onClick={() => setOutputs((p) => [...p, { product: 'stone34', qty: '', unit: 'cube', unitPrice: '' }])} style={{ ...S.addBtn, flex: 1 }}>➕ Add Row</button>
                   <button type="button" onClick={() => setShowAddOutput((v) => !v)} style={{ padding: '12px 16px', borderRadius: 10, border: '1px dashed #f59e0b', background: '#fffbeb', color: '#b45309', cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
                     {showAddOutput ? '✕' : '➕'} {t.addOutput}
                   </button>
                 </div>
-
                 {showAddOutput && (
                   <OutputTypeAddForm t={t} lang={lang} icons={QUARRY_OUTPUT_ICONS} color="#f59e0b"
                     newOutputName={newOutputName} setNewOutputName={setNewOutputName}
@@ -1112,7 +1687,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                     customOutputTypes={customOutputTypes} businessType="quarry"
                     onDelete={handleDeleteOutputType} />
                 )}
-
                 {effectiveTotal > 0 && (
                   <div style={{ padding: 14, background: '#f0fdf4', borderRadius: 12, border: '2px solid #86efac', textAlign: 'right', marginTop: 8 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
@@ -1128,13 +1702,12 @@ export default function ProductionEntry({ lang = 'si' }) {
               </div>
             </>
           )}
-
           {/* CROP */}
           {businessType === 'cropFarm' && (
             <>
               <div style={S.card}>
                 <h3 style={S.cardH}>👤 {t.customerName}</h3>
-                <CustomerPicker lang={lang} uid={user?.uid} value={custName} onChange={setCustName} onCustomerData={setCustData} />
+                <CustomerPicker lang={lang} uid={cleanUid} value={custName} onChange={setCustName} onCustomerData={setCustData} />
               </div>
               <div style={S.card}>
                 <h3 style={S.cardH}>🌿 Harvest</h3>
@@ -1181,20 +1754,18 @@ export default function ProductionEntry({ lang = 'si' }) {
               </div>
             </>
           )}
-
           {/* SERVICE */}
           {isService && (
             <>
               <div style={S.card}>
                 <h3 style={S.cardH}>👤 {t.customerName}</h3>
-                <CustomerPicker lang={lang} uid={user?.uid} value={custName} onChange={setCustName} onCustomerData={setCustData} />
+                <CustomerPicker lang={lang} uid={cleanUid} value={custName} onChange={setCustName} onCustomerData={setCustData} />
                 <div style={{ marginTop: 15 }}>
                   <FL label={t.vehicleNumber}>
                     <input value={vehNo} onChange={(e) => setVehNo(e.target.value.toUpperCase())} placeholder="ABC-1234" style={S.inp} />
                   </FL>
                 </div>
               </div>
-
               <div style={S.card}>
                 <h3 style={S.cardH}>🔩 {t.partsUsed}</h3>
                 {parts.map((p, i) => {
@@ -1206,7 +1777,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                   const selectedItem   = inventoryItems.find((it) => it.id === p.itemId);
                   const totalStock     = selectedItem ? getDocStock(selectedItem) : 0;
                   const availableStock = p.itemId ? getAvailablePartStock(p.itemId, i) : 0;
-
                   return (
                     <div key={i} style={{ background: '#f8fafc', padding: isSmallMobile ? 12 : 15, borderRadius: 12, border: '1px solid #e2e8f0', marginBottom: 12 }}>
                       <div style={{ display: 'flex', gap: isSmallMobile ? 8 : 12, alignItems: 'center', marginBottom: 12 }}>
@@ -1216,7 +1786,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                         <ItemPicker lang={lang} items={inventoryItems} value={p.name} onChange={(v) => updatePart(i, 'name', v)} onItemSelect={(it) => selectPart(i, it)} stockControlEnabled={stockControlEnabled} />
                         <button onClick={() => removePart(i)} style={S.delBtn}>✕</button>
                       </div>
-
                       {p.itemId && (
                         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12, alignItems: 'center' }}>
                           <StockBadge stock={totalStock} uom={getBaseUnit(selectedItem)} />
@@ -1230,7 +1799,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                           )}
                         </div>
                       )}
-
                       <div className="prod-part-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1.5fr', gap: isSmallMobile ? 8 : 12 }}>
                         <FL label={t.qty}><input type="number" value={p.qty} onChange={(e) => updatePart(i, 'qty', e.target.value)} style={S.inp} /></FL>
                         <FL label={t.discount}><input type="number" value={p.discount} onChange={(e) => updatePart(i, 'discount', e.target.value)} style={S.inp} /></FL>
@@ -1247,7 +1815,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                           <div style={{ fontWeight: 800, color: '#16a34a', fontSize: 15 }}>Rs.{fmt(n2)}</div>
                         </div>
                       </div>
-
                       {showProfit && nn(p.buyPrice) > 0 && (
                         <div style={{ marginTop: 10, padding: 10, borderRadius: 10, background: lineProfit >= 0 ? '#f0fdf4' : '#fef2f2', border: `1px solid ${lineProfit >= 0 ? '#bbf7d0' : '#fecaca'}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                           <span style={{ fontSize: 12, fontWeight: 700, color: '#64748b' }}>💰 Cost: Rs.{fmt(lineCost)}</span>
@@ -1261,7 +1828,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                 })}
                 <button onClick={addPart} style={S.addBtn}>➕ Add Part</button>
               </div>
-
               <div style={S.card}>
                 <h3 style={S.cardH}>🔧 {t.serviceItems}</h3>
                 {svcItems.map((si, i) => (
@@ -1275,11 +1841,9 @@ export default function ProductionEntry({ lang = 'si' }) {
               </div>
             </>
           )}
-
           {renderPaymentSection()}
         </div>
       )}
-
       {/* ═══ EXPENSES ═══ */}
       {mainTab === 'expenses' && (
         <div style={S.card}>
@@ -1347,7 +1911,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           </button>
         </div>
       )}
-
       {/* ═══ TODAY ═══ */}
       {mainTab === 'today' && (
         <div>
@@ -1368,7 +1931,6 @@ export default function ProductionEntry({ lang = 'si' }) {
           <HistoryTab entries={todayEntries} onDelete={handleDelete} t={t} lang={lang} invSettings={invSettings} />
         </div>
       )}
-
       {/* ═══ HISTORY ═══ */}
       {mainTab === 'history' && (
         <HistoryTab entries={bizEntries} onDelete={handleDelete} t={t} lang={lang} invSettings={invSettings} />
