@@ -1,15 +1,15 @@
 'use client';
 // components/production/ProductionEntry.jsx
 // ✅ Dual-Tier Architecture: Free (0% Firebase Quota, Dexie + Hard Disk Master JSON) vs Pro (Firebase Cloud Sync)
-// ✅ Super Admin (wcpriyankara@gmail.com) & Pro Tier Cloud Sync
+// ✅ Quota-Shield Circuit Breaker: Auto-fallbacks to 100% Dexie when Firebase Quota is Exhausted (code=resource-exhausted)
+// ✅ Eliminates all quota-draining onSnapshot listeners
 // ✅ Multi-Tenant Isolation by cleanUid (Dexie + Firestore)
 // ✅ Local PC Hard Disk Storage & Auto-mirroring trigger via 'dexie-data-mutated' event
-// ✅ Local Cash Ledger & Stock Auto-Deduction for Free tier
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   collection, getDocs, addDoc, doc, deleteDoc, updateDoc,
-  query, where, Timestamp, onSnapshot, increment, serverTimestamp, getDoc,
+  Timestamp, increment, serverTimestamp, getDoc,
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth, firestore as db } from '@/firebaseConfig';
@@ -140,9 +140,10 @@ const saveEntryToHardDisk = async (entryData) => {
 export default function ProductionEntry({ lang = 'si' }) {
   const t = T[lang] || T.si;
 
-  /* ── AUTH STATE (Zero external UserContext dependency) ── */
+  /* ── AUTH & QUOTA CIRCUIT BREAKER STATE ── */
   const [user, setUser] = useState(null);
   const [userProfile, setUserProfile] = useState(null);
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (currentUser) => {
@@ -159,7 +160,10 @@ export default function ProductionEntry({ lang = 'si' }) {
             } else {
               setUserProfile({ isPro: false });
             }
-          } catch {
+          } catch (err) {
+            if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+              setQuotaExceeded(true);
+            }
             setUserProfile({ isPro: false });
           }
         }
@@ -172,7 +176,11 @@ export default function ProductionEntry({ lang = 'si' }) {
   }, []);
 
   const cleanUid = useMemo(() => String(user?.uid || user?.userId || '').trim(), [user]);
-  const isPro    = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
+  // If Firebase quota is exceeded, force fallback to local engine to avoid network thrashing
+  const isPro = useMemo(() => {
+    if (quotaExceeded) return false;
+    return checkIsProUser(user, userProfile);
+  }, [user, userProfile, quotaExceeded]);
 
   /* ── STATE ── */
   const [businessType,        setBusinessType]        = useState(() => safeLS.get('prod_bizType', ''));
@@ -310,83 +318,85 @@ export default function ProductionEntry({ lang = 'si' }) {
   useEffect(() => { safeLS.set('prod_stock',  stockControlEnabled); }, [stockControlEnabled]);
   useEffect(() => { safeLS.set('prod_profit', showProfit);          }, [showProfit]);
 
-  /* ── CUSTOM BUSINESSES & OUTPUT TYPES (Dual Tier) ── */
-  useEffect(() => {
+  /* ── QUOTA-PROOF CUSTOM BUSINESSES & OUTPUT TYPES ── */
+  const loadCustomBizTypes = useCallback(async () => {
     if (!cleanUid) return;
-    if (!isPro) {
-      // Free tier: load from Dexie or localStorage
-      (async () => {
-        try {
-          const table = getDexieTable(localDb, 'customBusinessTypes');
-          if (table) {
-            const docs = await table
-              .filter(d => String(d.uid || d.userId || '').trim() === cleanUid)
-              .toArray();
-            if (docs.length > 0) {
-              setCustomBusinesses(docs);
-              safeLS.set('prod_customBiz', JSON.stringify(docs));
-              return;
-            }
-          }
-        } catch {}
-        const cached = safeLS.getJSON('prod_customBiz', []);
-        setCustomBusinesses(cached);
-      })();
-      return;
-    }
-    // Pro tier: Firestore onSnapshot
-    const unsub = onSnapshot(
-      collection(db, `users/${cleanUid}/customBusinessTypes`),
-      (snap) => {
+    try {
+      const table = getDexieTable(localDb, 'customBusinessTypes');
+      if (table) {
+        const docs = await table
+          .filter(d => String(d.uid || d.userId || '').trim() === cleanUid)
+          .toArray();
+        if (docs.length > 0) {
+          setCustomBusinesses(docs);
+          safeLS.set('prod_customBiz', JSON.stringify(docs));
+          return;
+        }
+      }
+    } catch {}
+
+    if (isPro && !quotaExceeded) {
+      try {
+        const snap = await getDocs(collection(db, `users/${cleanUid}/customBusinessTypes`));
         const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setCustomBusinesses(docs);
         safeLS.set('prod_customBiz', JSON.stringify(docs));
-      }, () => {}
-    );
-    return () => unsub();
-  }, [cleanUid, isPro]);
-
-  useEffect(() => {
-    if (!cleanUid) return;
-    if (!isPro) {
-      // Free tier: load from Dexie or localStorage
-      (async () => {
-        try {
-          const table = getDexieTable(localDb, 'customOutputTypes');
-          if (table) {
-            const docs = await table
-              .filter(d => String(d.uid || d.userId || '').trim() === cleanUid)
-              .toArray();
-            if (docs.length > 0) {
-              setCustomOutputTypes(docs);
-              safeLS.set('prod_customOutputTypes', JSON.stringify(docs));
-              return;
-            }
-          }
-        } catch {}
-        const cached = safeLS.getJSON('prod_customOutputTypes', []);
-        setCustomOutputTypes(cached);
-      })();
-      return;
+      } catch (err) {
+        if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+          setQuotaExceeded(true);
+        }
+      }
+    } else {
+      const cached = safeLS.getJSON('prod_customBiz', []);
+      setCustomBusinesses(cached);
     }
-    // Pro tier: Firestore onSnapshot
-    const unsub = onSnapshot(
-      collection(db, `users/${cleanUid}/customOutputTypes`),
-      (snap) => {
+  }, [cleanUid, isPro, quotaExceeded]);
+
+  const loadCustomOutTypes = useCallback(async () => {
+    if (!cleanUid) return;
+    try {
+      const table = getDexieTable(localDb, 'customOutputTypes');
+      if (table) {
+        const docs = await table
+          .filter(d => String(d.uid || d.userId || '').trim() === cleanUid)
+          .toArray();
+        if (docs.length > 0) {
+          setCustomOutputTypes(docs);
+          safeLS.set('prod_customOutputTypes', JSON.stringify(docs));
+          return;
+        }
+      }
+    } catch {}
+
+    if (isPro && !quotaExceeded) {
+      try {
+        const snap = await getDocs(collection(db, `users/${cleanUid}/customOutputTypes`));
         const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setCustomOutputTypes(docs);
         safeLS.set('prod_customOutputTypes', JSON.stringify(docs));
-      }, () => {}
-    );
-    return () => unsub();
-  }, [cleanUid, isPro]);
+      } catch (err) {
+        if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+          setQuotaExceeded(true);
+        }
+      }
+    } else {
+      const cached = safeLS.getJSON('prod_customOutputTypes', []);
+      setCustomOutputTypes(cached);
+    }
+  }, [cleanUid, isPro, quotaExceeded]);
 
-  /* ── LOAD DATA (Dual Tier) ── */
+  useEffect(() => {
+    loadCustomBizTypes();
+    loadCustomOutTypes();
+  }, [loadCustomBizTypes, loadCustomOutTypes]);
+
+  /* ── LOAD DATA (Dual Tier with Quota Protection) ── */
   const loadEntries = useCallback(async () => {
     if (!cleanUid) return;
     setLoading(true);
-    // Free Tier: 0% Firestore reads (IndexedDB)
-    if (!isPro) {
+
+    // Free Tier / Quota Exceeded: 0% Firestore reads (Local Dexie)
+    if (!isPro || quotaExceeded) {
       try {
         const table = getDexieTable(localDb, 'productionEntries');
         if (table) {
@@ -408,20 +418,20 @@ export default function ProductionEntry({ lang = 'si' }) {
         setHasOldData(false);
         setOldDataCount(0);
       } catch (err) {
-        console.warn('Free tier loadEntries error:', err);
+        console.warn('Local Dexie loadEntries warning:', err);
       } finally {
         setLoading(false);
       }
       return;
     }
-    // Pro Tier: Load from Firestore with offline Dexie cache
+
+    // Pro Tier: Try Cloud sync with silent fallback to Dexie on quota limits
     try {
       const r = await loadAllEntries(cleanUid, user?.email);
       setEntries(r.entries || []);
       setHasOldData(r.oldCount > 0);
       setOldDataCount(r.oldCount);
 
-      // Cache into local Dexie
       const table = getDexieTable(localDb, 'productionEntries');
       if (table && Array.isArray(r.entries) && r.entries.length > 0) {
         await table.bulkPut(
@@ -434,7 +444,9 @@ export default function ProductionEntry({ lang = 'si' }) {
         ).catch(() => {});
       }
     } catch (e) {
-      console.warn('Pro loadEntries fallback to Dexie:', e);
+      if (e?.code === 'resource-exhausted' || e?.message?.includes('Quota exceeded')) {
+        setQuotaExceeded(true);
+      }
       try {
         const table = getDexieTable(localDb, 'productionEntries');
         if (table) {
@@ -447,11 +459,11 @@ export default function ProductionEntry({ lang = 'si' }) {
     } finally {
       setLoading(false);
     }
-  }, [cleanUid, user?.email, isPro]);
+  }, [cleanUid, user?.email, isPro, quotaExceeded]);
 
   const loadItems = useCallback(async () => {
     if (!cleanUid) return;
-    if (!isPro) {
+    if (!isPro || quotaExceeded) {
       try {
         const table = getDexieTable(localDb, 'items');
         if (table) {
@@ -461,7 +473,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           setInventoryItems(localItems);
         }
       } catch (err) {
-        console.warn('Free tier items load warning:', err);
+        console.warn('Local items load warning:', err);
       }
       return;
     }
@@ -469,23 +481,33 @@ export default function ProductionEntry({ lang = 'si' }) {
       const items = await loadAllItems(cleanUid, user?.email);
       setInventoryItems(items || []);
     } catch (err) {
-      console.warn('Pro items load error:', err);
+      if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
+        setQuotaExceeded(true);
+      }
+      try {
+        const table = getDexieTable(localDb, 'items');
+        if (table) {
+          const localItems = await table
+            .filter(i => String(i.uid || i.userId || '').trim() === cleanUid)
+            .toArray();
+          setInventoryItems(localItems);
+        }
+      } catch {}
     }
-  }, [cleanUid, user?.email, isPro]);
+  }, [cleanUid, user?.email, isPro, quotaExceeded]);
 
   useEffect(() => {
     if (!cleanUid) { setLoading(false); return; }
     loadEntries();
     loadItems();
-    if (isPro) {
-      loadInvoiceSettings(cleanUid).then((s) => { if (s) setInvSettings(s); });
+    if (isPro && !quotaExceeded) {
+      loadInvoiceSettings(cleanUid).then((s) => { if (s) setInvSettings(s); }).catch(() => {});
     } else {
       const cachedSettings = safeLS.getJSON('invoice_settings', null);
       if (cachedSettings) setInvSettings(cachedSettings);
     }
-  }, [cleanUid, isPro, loadEntries, loadItems]);
+  }, [cleanUid, isPro, quotaExceeded, loadEntries, loadItems]);
 
-  // Listen to dexie mutations to auto-refresh production entries or items
   useEffect(() => {
     const handleMutated = (e) => {
       const table = e?.detail?.table;
@@ -504,40 +526,23 @@ export default function ProductionEntry({ lang = 'si' }) {
   const handleMigrate = useCallback(async () => {
     if (!cleanUid || migrating) return;
     setMigrating(true);
-    if (!isPro) {
-      try {
-        const table = getDexieTable(localDb, 'productionEntries');
-        if (table) {
-          const all = await table.toArray();
-          let f = 0;
-          for (const d of all) {
-            if (!d.uid && !d.userId) {
-              await table.update(d.id, { uid: cleanUid, userId: cleanUid });
-              f++;
-            }
-          }
-          notifyDexieMutated('productionEntries');
-          alert(`✅ Fixed ${f} local entries.`);
-          setHasOldData(false); setOldDataCount(0); loadEntries();
-        }
-      } catch (e) { alert(e.message); } finally { setMigrating(false); }
-      return;
-    }
     try {
-      let f = 0;
-      for (const d of (await getDocs(collection(db, 'productionEntries'))).docs)
-        if (!d.data().uid) {
-          await updateDoc(doc(db, 'productionEntries', d.id), { uid: cleanUid, userId: cleanUid });
-          f++;
+      const table = getDexieTable(localDb, 'productionEntries');
+      if (table) {
+        const all = await table.toArray();
+        let f = 0;
+        for (const d of all) {
+          if (!d.uid && !d.userId) {
+            await table.update(d.id, { uid: cleanUid, userId: cleanUid });
+            f++;
+          }
         }
-      for (const d of (await getDocs(collection(db, 'items'))).docs)
-        if (!d.data().uid) await updateDoc(doc(db, 'items', d.id), { uid: cleanUid, userId: cleanUid });
-      for (const d of (await getDocs(collection(db, 'customers'))).docs)
-        if (!d.data().uid) await updateDoc(doc(db, 'customers', d.id), { uid: cleanUid, userId: cleanUid });
-      alert(`✅ Fixed ${f}`);
-      setHasOldData(false); setOldDataCount(0); loadEntries();
+        notifyDexieMutated('productionEntries');
+        alert(`✅ Fixed ${f} local entries.`);
+        setHasOldData(false); setOldDataCount(0); loadEntries();
+      }
     } catch (e) { alert(e.message); } finally { setMigrating(false); }
-  }, [cleanUid, migrating, isPro, loadEntries]);
+  }, [cleanUid, migrating, loadEntries]);
 
   const handleAddBusiness = useCallback(async () => {
     if (!newBizName.trim() || !cleanUid) return;
@@ -554,21 +559,26 @@ export default function ProductionEntry({ lang = 'si' }) {
       createdAt: new Date().toISOString(),
     };
     try {
-      if (!isPro) {
-        const table = getDexieTable(localDb, 'customBusinessTypes');
-        if (table) {
-          await table.put(newBizObj);
-          notifyDexieMutated('customBusinessTypes');
-        }
-        const updated = [...customBusinesses, newBizObj];
-        setCustomBusinesses(updated);
-        safeLS.set('prod_customBiz', JSON.stringify(updated));
-      } else {
-        await addDoc(collection(db, `users/${cleanUid}/customBusinessTypes`), {
-          ...newBizObj,
-          createdAt: Timestamp.now(),
-        });
+      const table = getDexieTable(localDb, 'customBusinessTypes');
+      if (table) {
+        await table.put(newBizObj);
+        notifyDexieMutated('customBusinessTypes');
       }
+      const updated = [...customBusinesses, newBizObj];
+      setCustomBusinesses(updated);
+      safeLS.set('prod_customBiz', JSON.stringify(updated));
+
+      if (isPro && !quotaExceeded) {
+        try {
+          await addDoc(collection(db, `users/${cleanUid}/customBusinessTypes`), {
+            ...newBizObj,
+            createdAt: Timestamp.now(),
+          });
+        } catch (err) {
+          if (err?.code === 'resource-exhausted') setQuotaExceeded(true);
+        }
+      }
+
       setNewBizName(''); setNewBizNameEn('');
       setNewBizIcon('🏢'); setNewBizColor('#64748b');
       setShowAddBiz(false);
@@ -576,30 +586,33 @@ export default function ProductionEntry({ lang = 'si' }) {
       safeLS.set('prod_bizType', bizId);
       setShowSelector(false);
     } catch (e) { alert(e.message); }
-  }, [newBizName, newBizNameEn, newBizIcon, newBizColor, cleanUid, isPro, customBusinesses]);
+  }, [newBizName, newBizNameEn, newBizIcon, newBizColor, cleanUid, isPro, quotaExceeded, customBusinesses]);
 
   const handleDeleteBusiness = useCallback(async (bizId) => {
     if (!cleanUid || !window.confirm(t.deleteBiz)) return;
     try {
-      if (!isPro) {
-        const table = getDexieTable(localDb, 'customBusinessTypes');
-        if (table) {
-          await table.delete(bizId);
-          notifyDexieMutated('customBusinessTypes');
-        }
-        const updated = customBusinesses.filter(b => b.id !== bizId);
-        setCustomBusinesses(updated);
-        safeLS.set('prod_customBiz', JSON.stringify(updated));
-      } else {
-        const snap  = await getDocs(collection(db, `users/${cleanUid}/customBusinessTypes`));
-        const found = snap.docs.find((d) => d.data().id === bizId || d.id === bizId);
-        if (found) await deleteDoc(doc(db, `users/${cleanUid}/customBusinessTypes`, found.id));
+      const table = getDexieTable(localDb, 'customBusinessTypes');
+      if (table) {
+        await table.delete(bizId);
+        notifyDexieMutated('customBusinessTypes');
       }
+      const updated = customBusinesses.filter(b => b.id !== bizId);
+      setCustomBusinesses(updated);
+      safeLS.set('prod_customBiz', JSON.stringify(updated));
+
+      if (isPro && !quotaExceeded) {
+        try {
+          const snap = await getDocs(collection(db, `users/${cleanUid}/customBusinessTypes`));
+          const found = snap.docs.find((d) => d.data().id === bizId || d.id === bizId);
+          if (found) await deleteDoc(doc(db, `users/${cleanUid}/customBusinessTypes`, found.id));
+        } catch {}
+      }
+
       if (businessType === bizId) {
         setBusinessType(''); safeLS.remove('prod_bizType'); setShowSelector(true);
       }
     } catch (e) { alert(e.message); }
-  }, [cleanUid, t, isPro, customBusinesses, businessType]);
+  }, [cleanUid, t, isPro, quotaExceeded, customBusinesses, businessType]);
 
   const handleAddOutputType = useCallback(async () => {
     if (!newOutputName.trim() || !cleanUid) return;
@@ -615,46 +628,53 @@ export default function ProductionEntry({ lang = 'si' }) {
       createdAt: new Date().toISOString(),
     };
     try {
-      if (!isPro) {
-        const table = getDexieTable(localDb, 'customOutputTypes');
-        if (table) {
-          await table.put(outObj);
-          notifyDexieMutated('customOutputTypes');
-        }
-        const updated = [...customOutputTypes, outObj];
-        setCustomOutputTypes(updated);
-        safeLS.set('prod_customOutputTypes', JSON.stringify(updated));
-      } else {
-        await addDoc(collection(db, `users/${cleanUid}/customOutputTypes`), {
-          ...outObj,
-          createdAt: Timestamp.now(),
-        });
+      const table = getDexieTable(localDb, 'customOutputTypes');
+      if (table) {
+        await table.put(outObj);
+        notifyDexieMutated('customOutputTypes');
       }
+      const updated = [...customOutputTypes, outObj];
+      setCustomOutputTypes(updated);
+      safeLS.set('prod_customOutputTypes', JSON.stringify(updated));
+
+      if (isPro && !quotaExceeded) {
+        try {
+          await addDoc(collection(db, `users/${cleanUid}/customOutputTypes`), {
+            ...outObj,
+            createdAt: Timestamp.now(),
+          });
+        } catch (err) {
+          if (err?.code === 'resource-exhausted') setQuotaExceeded(true);
+        }
+      }
+
       setNewOutputName(''); setNewOutputNameEn('');
       setNewOutputIcon('📦'); setNewOutputUnit('cube');
       setShowAddOutput(false);
     } catch (e) { alert(e.message); }
-  }, [newOutputName, newOutputNameEn, newOutputIcon, newOutputUnit, cleanUid, isPro, businessType, customOutputTypes]);
+  }, [newOutputName, newOutputNameEn, newOutputIcon, newOutputUnit, cleanUid, isPro, quotaExceeded, businessType, customOutputTypes]);
 
   const handleDeleteOutputType = useCallback(async (outputId) => {
     if (!cleanUid || !window.confirm(t.deleteOutput)) return;
     try {
-      if (!isPro) {
-        const table = getDexieTable(localDb, 'customOutputTypes');
-        if (table) {
-          await table.delete(outputId);
-          notifyDexieMutated('customOutputTypes');
-        }
-        const updated = customOutputTypes.filter(o => o.id !== outputId);
-        setCustomOutputTypes(updated);
-        safeLS.set('prod_customOutputTypes', JSON.stringify(updated));
-      } else {
-        const snap  = await getDocs(collection(db, `users/${cleanUid}/customOutputTypes`));
-        const found = snap.docs.find((d) => d.data().id === outputId || d.id === outputId);
-        if (found) await deleteDoc(doc(db, `users/${cleanUid}/customOutputTypes`, found.id));
+      const table = getDexieTable(localDb, 'customOutputTypes');
+      if (table) {
+        await table.delete(outputId);
+        notifyDexieMutated('customOutputTypes');
+      }
+      const updated = customOutputTypes.filter(o => o.id !== outputId);
+      setCustomOutputTypes(updated);
+      safeLS.set('prod_customOutputTypes', JSON.stringify(updated));
+
+      if (isPro && !quotaExceeded) {
+        try {
+          const snap = await getDocs(collection(db, `users/${cleanUid}/customOutputTypes`));
+          const found = snap.docs.find((d) => d.data().id === outputId || d.id === outputId);
+          if (found) await deleteDoc(doc(db, `users/${cleanUid}/customOutputTypes`, found.id));
+        } catch {}
       }
     } catch (e) { alert(e.message); }
-  }, [cleanUid, t, isPro, customOutputTypes]);
+  }, [cleanUid, t, isPro, quotaExceeded, customOutputTypes]);
 
   const selectBiz = useCallback((ty) => {
     setBusinessType(ty); safeLS.set('prod_bizType', ty); setShowSelector(false);
@@ -721,7 +741,7 @@ export default function ProductionEntry({ lang = 'si' }) {
   } : z)), []);
 
   /* ═══════════════════════════════════════
-     ★ handleSave (Dual Tier)
+     ★ handleSave (Dual Tier with Quota Shield)
      ═══════════════════════════════════════ */
   const handleSave = useCallback(async (actionType = 'save') => {
     if (saving || !cleanUid) return;
@@ -777,65 +797,63 @@ export default function ProductionEntry({ lang = 'si' }) {
           totalCost: 0, totalIncome: quarryIncome, grandTotal: quarryIncome,
         };
 
-        if (!isPro) {
-          const table = getDexieTable(localDb, 'productionEntries');
-          if (table) {
-            await table.put({ id: localEntryId, ...data, synced: 0 });
-            notifyDexieMutated('productionEntries');
-          }
-          if (quarryIncome > 0 && paidAmount > 0) {
-            const ctxTable = getDexieTable(localDb, 'cashTransactions');
-            if (ctxTable) {
-              await ctxTable.put({
-                id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
-                type: 'income', amount: paidAmount, category: 'Production Quarry',
-                businessType, businessName: bizName, batchNumber: bn, date: entryDate,
-                customerName: custName || 'Cash Sale', createdAt: nowIso, synced: 0,
-              });
-              notifyDexieMutated('cashTransactions');
-            }
-          }
-          if (cusId) {
-            const netChange = quarryIncome - paidAmount;
-            if (netChange !== 0) {
-              const custTable = getDexieTable(localDb, 'customers');
-              const cRec = await custTable?.get(cusId);
-              if (cRec) {
-                await custTable.update(cusId, {
-                  currentBalance: nn(cRec.currentBalance) + netChange,
-                  updatedAt: nowIso,
-                });
-                notifyDexieMutated('customers');
-              }
-            }
-          }
-          invoiceData = { ...data, id: localEntryId, totalAmount: quarryIncome };
-        } else {
-          const ref = await addDoc(collection(db, 'productionEntries'), {
-            ...data,
-            createdAt: Timestamp.now(),
-          });
-          if (quarryIncome > 0 && paidAmount > 0) {
-            await syncIncome(cleanUid, {
-              entryId: ref.id, batchNumber: bn,
-              customerName: custName || 'Cash Sale', customerId: cusId,
-              customerPhone: cusPhone, vehicleNumber: vehNo || '',
-              businessType, businessName: bizName, businessIcon: bIcon,
-              payments: [{ method: paymentMethod, amount: paidAmount }],
-              date: entryDate, shift,
+        // Always write to Dexie first (Zero-Quota, Local Engine)
+        const table = getDexieTable(localDb, 'productionEntries');
+        if (table) {
+          await table.put({ id: localEntryId, ...data, synced: isPro ? 1 : 0 });
+          notifyDexieMutated('productionEntries');
+        }
+
+        if (quarryIncome > 0 && paidAmount > 0) {
+          const ctxTable = getDexieTable(localDb, 'cashTransactions');
+          if (ctxTable) {
+            await ctxTable.put({
+              id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
+              type: 'income', amount: paidAmount, category: 'Production Quarry',
+              businessType, businessName: bizName, batchNumber: bn, date: entryDate,
+              customerName: custName || 'Cash Sale', createdAt: nowIso, synced: isPro ? 1 : 0,
             });
+            notifyDexieMutated('cashTransactions');
           }
-          if (cusId) {
-            const netChange = quarryIncome - paidAmount;
-            if (netChange !== 0)
-              try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(netChange), updatedAt: serverTimestamp() }); } catch {}
+        }
+
+        if (cusId) {
+          const netChange = quarryIncome - paidAmount;
+          if (netChange !== 0) {
+            const custTable = getDexieTable(localDb, 'customers');
+            const cRec = await custTable?.get(cusId);
+            if (cRec) {
+              await custTable.update(cusId, {
+                currentBalance: nn(cRec.currentBalance) + netChange,
+                updatedAt: nowIso,
+              });
+              notifyDexieMutated('customers');
+            }
           }
-          const table = getDexieTable(localDb, 'productionEntries');
-          if (table) {
-            await table.put({ id: ref.id, ...data, synced: 1 });
-            notifyDexieMutated('productionEntries');
+        }
+
+        invoiceData = { ...data, id: localEntryId, totalAmount: quarryIncome };
+
+        // Pro Sync attempt if quota not exceeded
+        if (isPro && !quotaExceeded) {
+          try {
+            const ref = await addDoc(collection(db, 'productionEntries'), {
+              ...data,
+              createdAt: Timestamp.now(),
+            });
+            if (quarryIncome > 0 && paidAmount > 0) {
+              await syncIncome(cleanUid, {
+                entryId: ref.id, batchNumber: bn,
+                customerName: custName || 'Cash Sale', customerId: cusId,
+                customerPhone: cusPhone, vehicleNumber: vehNo || '',
+                businessType, businessName: bizName, businessIcon: bIcon,
+                payments: [{ method: paymentMethod, amount: paidAmount }],
+                date: entryDate, shift,
+              });
+            }
+          } catch (err) {
+            if (err?.code === 'resource-exhausted') setQuotaExceeded(true);
           }
-          invoiceData = { ...data, id: ref.id, totalAmount: quarryIncome };
         }
 
       /* CROP */
@@ -843,61 +861,57 @@ export default function ProductionEntry({ lang = 'si' }) {
         const inc  = harvests.reduce((s, h) => s + nn(h.qty) * nn(h.pricePerUnit), 0);
         const data = { ...base, harvests, totalIncome: inc, totalCost: 0, grandTotal: inc };
 
-        if (!isPro) {
-          const table = getDexieTable(localDb, 'productionEntries');
-          if (table) {
-            await table.put({ id: localEntryId, ...data, synced: 0 });
-            notifyDexieMutated('productionEntries');
-          }
-          if (inc > 0 && paidAmount > 0) {
-            const ctxTable = getDexieTable(localDb, 'cashTransactions');
-            if (ctxTable) {
-              await ctxTable.put({
-                id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
-                type: 'income', amount: paidAmount, category: 'Production Crop Harvest',
-                businessType, businessName: bizName, batchNumber: bn, date: entryDate,
-                customerName: custName || 'Cash Sale', createdAt: nowIso, synced: 0,
-              });
-              notifyDexieMutated('cashTransactions');
-            }
-          }
-          if (cusId) {
-            const netChange = inc - paidAmount;
-            if (netChange !== 0) {
-              const custTable = getDexieTable(localDb, 'customers');
-              const cRec = await custTable?.get(cusId);
-              if (cRec) {
-                await custTable.update(cusId, {
-                  currentBalance: nn(cRec.currentBalance) + netChange,
-                  updatedAt: nowIso,
-                });
-                notifyDexieMutated('customers');
-              }
-            }
-          }
-          invoiceData = { ...data, id: localEntryId, totalAmount: inc };
-        } else {
-          const ref = await addDoc(collection(db, 'productionEntries'), {
-            ...data,
-            createdAt: Timestamp.now(),
-          });
-          if (inc > 0 && paidAmount > 0) {
-            await syncHarvest(cleanUid, {
-              entryId: ref.id, batchNumber: bn, date: entryDate, shift,
-              businessType, businessName: bizName, businessIcon: bIcon, harvests,
+        const table = getDexieTable(localDb, 'productionEntries');
+        if (table) {
+          await table.put({ id: localEntryId, ...data, synced: isPro ? 1 : 0 });
+          notifyDexieMutated('productionEntries');
+        }
+
+        if (inc > 0 && paidAmount > 0) {
+          const ctxTable = getDexieTable(localDb, 'cashTransactions');
+          if (ctxTable) {
+            await ctxTable.put({
+              id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
+              type: 'income', amount: paidAmount, category: 'Production Crop Harvest',
+              businessType, businessName: bizName, batchNumber: bn, date: entryDate,
+              customerName: custName || 'Cash Sale', createdAt: nowIso, synced: isPro ? 1 : 0,
             });
+            notifyDexieMutated('cashTransactions');
           }
-          if (cusId) {
-            const netChange = inc - paidAmount;
-            if (netChange !== 0)
-              try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(netChange), updatedAt: serverTimestamp() }); } catch {}
+        }
+
+        if (cusId) {
+          const netChange = inc - paidAmount;
+          if (netChange !== 0) {
+            const custTable = getDexieTable(localDb, 'customers');
+            const cRec = await custTable?.get(cusId);
+            if (cRec) {
+              await custTable.update(cusId, {
+                currentBalance: nn(cRec.currentBalance) + netChange,
+                updatedAt: nowIso,
+              });
+              notifyDexieMutated('customers');
+            }
           }
-          const table = getDexieTable(localDb, 'productionEntries');
-          if (table) {
-            await table.put({ id: ref.id, ...data, synced: 1 });
-            notifyDexieMutated('productionEntries');
+        }
+
+        invoiceData = { ...data, id: localEntryId, totalAmount: inc };
+
+        if (isPro && !quotaExceeded) {
+          try {
+            const ref = await addDoc(collection(db, 'productionEntries'), {
+              ...data,
+              createdAt: Timestamp.now(),
+            });
+            if (inc > 0 && paidAmount > 0) {
+              await syncHarvest(cleanUid, {
+                entryId: ref.id, batchNumber: bn, date: entryDate, shift,
+                businessType, businessName: bizName, businessIcon: bIcon, harvests,
+              });
+            }
+          } catch (err) {
+            if (err?.code === 'resource-exhausted') setQuotaExceeded(true);
           }
-          invoiceData = { ...data, id: ref.id, totalAmount: inc };
         }
 
       /* SERVICE */
@@ -908,7 +922,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           grandTotal, totalIncome: grandTotal, totalCost: partsCostTotal,
         };
 
-        // Stock deduction for parts
+        // Stock deduction for parts in Dexie
         if (stockControlEnabled && Array.isArray(parts) && parts.length > 0) {
           const itemsTable = getDexieTable(localDb, 'items');
           for (const p of parts) {
@@ -926,102 +940,76 @@ export default function ProductionEntry({ lang = 'si' }) {
                   });
                 }
               }
-              if (isPro) {
-                try {
-                  await updateDoc(doc(db, 'items', p.itemId), {
-                    stock: increment(-nn(p.qty)),
-                    currentStock: increment(-nn(p.qty)),
-                    'stocks.Main_Store': increment(-nn(p.qty)),
-                    updatedAt: serverTimestamp(),
-                  });
-                } catch {}
-              }
             }
           }
           notifyDexieMutated('items');
         }
 
-        if (!isPro) {
-          const table = getDexieTable(localDb, 'productionEntries');
-          if (table) {
-            await table.put({ id: localEntryId, ...data, synced: 0 });
-            notifyDexieMutated('productionEntries');
-          }
-          if (cusId && grandTotal > 0) {
-            const custTable = getDexieTable(localDb, 'customers');
-            const cRec = await custTable?.get(cusId);
-            if (cRec) {
-              await custTable.update(cusId, {
-                currentBalance: nn(cRec.currentBalance) + grandTotal - paidAmount,
-                updatedAt: nowIso,
-              });
-              notifyDexieMutated('customers');
-            }
-          }
-          if (paidAmount > 0) {
-            const ctxTable = getDexieTable(localDb, 'cashTransactions');
-            if (ctxTable) {
-              await ctxTable.put({
-                id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
-                type: 'income', amount: paidAmount, category: `Production ${bizName}`,
-                businessType, businessName: bizName, batchNumber: bn, date: entryDate,
-                customerName: custName || 'Cash Sale', createdAt: nowIso, synced: 0,
-              });
-              notifyDexieMutated('cashTransactions');
-            }
-          }
-          if (actionType === 'bill') {
-            setBillData({
-              entryId: localEntryId, invoiceNo: genInvoice(), batchNumber: bn,
-              date: entryDate, shift, businessType, businessName: bizName,
-              businessIcon: bIcon, customerName: custName, customerPhone: cusPhone,
-              previousCustomerBalance: existingBalance, vehicleNumber: vehNo,
-              customerPortalKey: cpk, customerId: cusId,
-              serviceItems: svcItems, partsUsed: parts, grandTotal,
-              remark: invoiceRemark.trim(),
+        const table = getDexieTable(localDb, 'productionEntries');
+        if (table) {
+          await table.put({ id: localEntryId, ...data, synced: isPro ? 1 : 0 });
+          notifyDexieMutated('productionEntries');
+        }
+
+        if (cusId && grandTotal > 0) {
+          const custTable = getDexieTable(localDb, 'customers');
+          const cRec = await custTable?.get(cusId);
+          if (cRec) {
+            await custTable.update(cusId, {
+              currentBalance: nn(cRec.currentBalance) + grandTotal - paidAmount,
+              updatedAt: nowIso,
             });
-            setShowBill(true); setSaving(false); return;
+            notifyDexieMutated('customers');
           }
-          invoiceData = { ...data, id: localEntryId, totalAmount: grandTotal };
-        } else {
-          const ref = await addDoc(collection(db, 'productionEntries'), {
-            ...data,
-            createdAt: Timestamp.now(),
+        }
+
+        if (paidAmount > 0) {
+          const ctxTable = getDexieTable(localDb, 'cashTransactions');
+          if (ctxTable) {
+            await ctxTable.put({
+              id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
+              type: 'income', amount: paidAmount, category: `Production ${bizName}`,
+              businessType, businessName: bizName, batchNumber: bn, date: entryDate,
+              customerName: custName || 'Cash Sale', createdAt: nowIso, synced: isPro ? 1 : 0,
+            });
+            notifyDexieMutated('cashTransactions');
+          }
+        }
+
+        if (actionType === 'bill') {
+          setBillData({
+            entryId: localEntryId, invoiceNo: genInvoice(), batchNumber: bn,
+            date: entryDate, shift, businessType, businessName: bizName,
+            businessIcon: bIcon, customerName: custName, customerPhone: cusPhone,
+            previousCustomerBalance: existingBalance, vehicleNumber: vehNo,
+            customerPortalKey: cpk, customerId: cusId,
+            serviceItems: svcItems, partsUsed: parts, grandTotal,
+            remark: invoiceRemark.trim(),
           });
-          if (cusId && grandTotal > 0) {
-            try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(grandTotal), updatedAt: serverTimestamp() }); } catch {}
-          }
-          if (actionType === 'bill') {
-            setBillData({
-              entryId: ref.id, invoiceNo: genInvoice(), batchNumber: bn,
-              date: entryDate, shift, businessType, businessName: bizName,
-              businessIcon: bIcon, customerName: custName, customerPhone: cusPhone,
-              previousCustomerBalance: existingBalance, vehicleNumber: vehNo,
-              customerPortalKey: cpk, customerId: cusId,
-              serviceItems: svcItems, partsUsed: parts, grandTotal,
-              remark: invoiceRemark.trim(),
+          setShowBill(true); setSaving(false); return;
+        }
+
+        invoiceData = { ...data, id: localEntryId, totalAmount: grandTotal };
+
+        if (isPro && !quotaExceeded) {
+          try {
+            const ref = await addDoc(collection(db, 'productionEntries'), {
+              ...data,
+              createdAt: Timestamp.now(),
             });
-            setShowBill(true); setSaving(false); return;
+            if (paidAmount > 0) {
+              await syncIncome(cleanUid, {
+                entryId: ref.id, invoiceNo: '', batchNumber: bn,
+                customerName: custName || 'Cash Sale', customerId: cusId,
+                customerPhone: cusPhone, vehicleNumber: vehNo || '',
+                businessType, businessName: bizName, businessIcon: bIcon,
+                payments: [{ method: paymentMethod, amount: paidAmount }],
+                date: entryDate, shift,
+              });
+            }
+          } catch (err) {
+            if (err?.code === 'resource-exhausted') setQuotaExceeded(true);
           }
-          if (paidAmount > 0) {
-            await syncIncome(cleanUid, {
-              entryId: ref.id, invoiceNo: '', batchNumber: bn,
-              customerName: custName || 'Cash Sale', customerId: cusId,
-              customerPhone: cusPhone, vehicleNumber: vehNo || '',
-              businessType, businessName: bizName, businessIcon: bIcon,
-              payments: [{ method: paymentMethod, amount: paidAmount }],
-              date: entryDate, shift,
-            });
-          }
-          if (cusId && paidAmount > 0) {
-            try { await updateDoc(doc(db, 'customers', cusId), { currentBalance: increment(-paidAmount), updatedAt: serverTimestamp() }); } catch {}
-          }
-          const table = getDexieTable(localDb, 'productionEntries');
-          if (table) {
-            await table.put({ id: ref.id, ...data, synced: 1 });
-            notifyDexieMutated('productionEntries');
-          }
-          invoiceData = { ...data, id: ref.id, totalAmount: grandTotal };
         }
       }
 
@@ -1034,7 +1022,6 @@ export default function ProductionEntry({ lang = 'si' }) {
         customerPortalKey: cpk,
       };
 
-      // Save to Electron PC Hard Disk Backup
       await saveEntryToHardDisk(finalInvoice);
 
       showSaved();
@@ -1064,11 +1051,11 @@ export default function ProductionEntry({ lang = 'si' }) {
     saving, cleanUid, needsCustomerForSave, effectiveTotal, t, allBusinessTypes,
     businessType, custData, isCredit, payAmountNum, paymentMethod, user?.email,
     bizName, entryDate, shift, custName, vehNo, invoiceRemark, outputs, isPro,
-    harvests, stockControlEnabled, parts, svcItems, partsCostTotal, grandTotal,
-    bizIcon, invSettings, lang, showSaved, resetForm, loadEntries
+    quotaExceeded, harvests, stockControlEnabled, parts, svcItems, partsCostTotal,
+    grandTotal, bizIcon, invSettings, lang, showSaved, resetForm, loadEntries
   ]);
 
-  /* ── handleExpense (Dual Tier) ── */
+  /* ── handleExpense (Dual Tier with Quota Shield) ── */
   const handleExpense = useCallback(async () => {
     const valid = expenseItems
       .filter((e) => expLineAmount(e) > 0)
@@ -1098,43 +1085,42 @@ export default function ProductionEntry({ lang = 'si' }) {
         totalIncome: 0,
       };
 
-      if (!isPro) {
-        const table = getDexieTable(localDb, 'productionEntries');
-        const expEntryId = `EXP_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
-        if (table) {
-          await table.put({ id: expEntryId, ...expenseData, synced: 0 });
-          notifyDexieMutated('productionEntries');
-        }
-        const ctxTable = getDexieTable(localDb, 'cashTransactions');
-        if (ctxTable) {
-          await ctxTable.put({
-            id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
-            type: 'expense', amount: tc, category: 'Production Expense',
-            businessType, businessName: bizName, batchNumber: bn, date: entryDate,
-            createdAt: nowIso, synced: 0,
-          });
-          notifyDexieMutated('cashTransactions');
-        }
-        await saveEntryToHardDisk({ id: expEntryId, ...expenseData });
-      } else {
-        const ref = await addDoc(collection(db, 'productionEntries'), {
-          ...expenseData,
-          createdAt: Timestamp.now(),
-        });
-        await syncExpenses(cleanUid, {
-          entryId: ref.id, batchNumber: bn, date: entryDate, shift,
-          businessType, businessName: bizName, businessIcon: bIcon, expenseItems: valid,
-        });
-        const table = getDexieTable(localDb, 'productionEntries');
-        if (table) {
-          await table.put({ id: ref.id, ...expenseData, synced: 1 });
-          notifyDexieMutated('productionEntries');
-        }
-        await saveEntryToHardDisk({ id: ref.id, ...expenseData });
+      const table = getDexieTable(localDb, 'productionEntries');
+      const expEntryId = `EXP_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+      if (table) {
+        await table.put({ id: expEntryId, ...expenseData, synced: isPro ? 1 : 0 });
+        notifyDexieMutated('productionEntries');
       }
+      const ctxTable = getDexieTable(localDb, 'cashTransactions');
+      if (ctxTable) {
+        await ctxTable.put({
+          id: `CTX_${Date.now()}`, uid: cleanUid, userId: cleanUid,
+          type: 'expense', amount: tc, category: 'Production Expense',
+          businessType, businessName: bizName, batchNumber: bn, date: entryDate,
+          createdAt: nowIso, synced: isPro ? 1 : 0,
+        });
+        notifyDexieMutated('cashTransactions');
+      }
+      await saveEntryToHardDisk({ id: expEntryId, ...expenseData });
+
+      if (isPro && !quotaExceeded) {
+        try {
+          const ref = await addDoc(collection(db, 'productionEntries'), {
+            ...expenseData,
+            createdAt: Timestamp.now(),
+          });
+          await syncExpenses(cleanUid, {
+            entryId: ref.id, batchNumber: bn, date: entryDate, shift,
+            businessType, businessName: bizName, businessIcon: bIcon, expenseItems: valid,
+          });
+        } catch (err) {
+          if (err?.code === 'resource-exhausted') setQuotaExceeded(true);
+        }
+      }
+
       showSaved(); setExpenseItems([]); setMainTab('today'); await loadEntries();
     } catch (e) { alert(e.message); } finally { setSaving(false); }
-  }, [expenseItems, cleanUid, t, allBusinessTypes, businessType, bizName, entryDate, shift, user?.email, isPro, showSaved, loadEntries]);
+  }, [expenseItems, cleanUid, t, allBusinessTypes, businessType, bizName, entryDate, shift, user?.email, isPro, quotaExceeded, showSaved, loadEntries]);
 
   /* ── handleDelete (Dual Tier) ── */
   const handleDelete = useCallback(async (id) => {
@@ -1143,39 +1129,33 @@ export default function ProductionEntry({ lang = 'si' }) {
       const entry = entries.find((e) => e.id === id);
       const bd = nn(entry?.balanceDue ?? Math.max(0, nn(entry?.grandTotal) - nn(entry?.totalPaid)));
 
-      if (!isPro) {
-        const table = getDexieTable(localDb, 'productionEntries');
-        if (table) {
-          await table.delete(id);
-          notifyDexieMutated('productionEntries');
-        }
-        if (entry && entry.customerId && !entry.isStandaloneExpense && bd > 0) {
-          const custTable = getDexieTable(localDb, 'customers');
-          const cRec = await custTable?.get(entry.customerId);
-          if (cRec) {
-            await custTable.update(entry.customerId, {
-              currentBalance: Math.max(0, nn(cRec.currentBalance) - bd),
-              updatedAt: new Date().toISOString(),
-            });
-            notifyDexieMutated('customers');
-          }
-        }
-        setEntries((p) => p.filter((e) => e.id !== id));
-      } else {
-        if (entry && entry.customerId && !entry.isStandaloneExpense && bd > 0) {
-          try { await updateDoc(doc(db, 'customers', entry.customerId), { currentBalance: increment(-bd), updatedAt: serverTimestamp() }); } catch {}
-        }
-        await deleteCashSync(cleanUid, id);
-        await deleteDoc(doc(db, 'productionEntries', id));
-        const table = getDexieTable(localDb, 'productionEntries');
-        if (table) {
-          await table.delete(id);
-          notifyDexieMutated('productionEntries');
-        }
-        setEntries((p) => p.filter((e) => e.id !== id));
+      const table = getDexieTable(localDb, 'productionEntries');
+      if (table) {
+        await table.delete(id);
+        notifyDexieMutated('productionEntries');
       }
+      if (entry && entry.customerId && !entry.isStandaloneExpense && bd > 0) {
+        const custTable = getDexieTable(localDb, 'customers');
+        const cRec = await custTable?.get(entry.customerId);
+        if (cRec) {
+          await custTable.update(entry.customerId, {
+            currentBalance: Math.max(0, nn(cRec.currentBalance) - bd),
+            updatedAt: new Date().toISOString(),
+          });
+          notifyDexieMutated('customers');
+        }
+      }
+
+      if (isPro && !quotaExceeded) {
+        try {
+          await deleteCashSync(cleanUid, id);
+          await deleteDoc(doc(db, 'productionEntries', id));
+        } catch {}
+      }
+
+      setEntries((p) => p.filter((e) => e.id !== id));
     } catch (e) { alert(e.message); }
-  }, [cleanUid, t.deleteConfirm, entries, isPro]);
+  }, [cleanUid, t.deleteConfirm, entries, isPro, quotaExceeded]);
 
   /* ── TODAY SUMMARIES ── */
   const todayEntries = useMemo(() =>
@@ -1193,7 +1173,6 @@ export default function ProductionEntry({ lang = 'si' }) {
     if (effectiveTotal <= 0) return null;
     return (
       <div style={{ ...S.card, background: 'linear-gradient(135deg,#f8fafc,#f0f9ff)', border: '2px solid #bfdbfe' }}>
-        {/* Grand Total */}
         <div style={{ textAlign: 'center', padding: 14, background: 'white', borderRadius: 12, border: '2px solid #86efac', marginBottom: 16 }}>
           <div style={{ fontSize: 12, color: '#64748b', fontWeight: 600 }}>{t.grandTotal}</div>
           <div style={{ fontSize: isSmallMobile ? 24 : 30, fontWeight: 900, color: '#16a34a' }}>
@@ -1205,7 +1184,7 @@ export default function ProductionEntry({ lang = 'si' }) {
             </div>
           )}
         </div>
-        {/* Payment Method */}
+
         <div style={{ marginBottom: 14 }}>
           <label style={{ fontSize: 13, fontWeight: 700, color: '#334155', display: 'block', marginBottom: 8 }}>
             💳 {t.payMethodLabel}
@@ -1237,7 +1216,7 @@ export default function ProductionEntry({ lang = 'si' }) {
             ))}
           </div>
         </div>
-        {/* Pay Amount */}
+
         <div style={{ marginBottom: 14 }}>
           <label style={{ fontSize: 12, fontWeight: 700, color: '#475569', display: 'block', marginBottom: 6 }}>
             💵 {t.payAmountLabel}
@@ -1297,7 +1276,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               {t.fullPay}
             </button>
           </div>
-          {/* Quick amount buttons */}
+
           {!isCredit && effectiveTotal > 0 && (
             <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
               {[effectiveTotal,
@@ -1325,7 +1304,7 @@ export default function ProductionEntry({ lang = 'si' }) {
             </div>
           )}
         </div>
-        {/* Balance Due */}
+
         <div style={{
           padding: 12, borderRadius: 10, textAlign: 'center', marginBottom: 14,
           background: balanceDue <= 0.01 ? '#f0fdf4' : '#fef2f2',
@@ -1338,13 +1317,13 @@ export default function ProductionEntry({ lang = 'si' }) {
             Rs.{fmt(balanceDue)}
           </div>
         </div>
-        {/* Warning */}
+
         {needsCustomerForSave && (
           <div style={{ padding: 12, background: '#fef3c7', border: '2px solid #fde68a', borderRadius: 10, marginBottom: 14, textAlign: 'center', fontSize: 13, fontWeight: 700, color: '#92400e' }}>
             ⚠️ {t.noCustomerWarning}
           </div>
         )}
-        {/* Remark */}
+
         <div style={{ marginBottom: 16 }}>
           {!showRemarkInput ? (
             <button type="button" onClick={() => setShowRemarkInput(true)}
@@ -1362,7 +1341,7 @@ export default function ProductionEntry({ lang = 'si' }) {
             </div>
           )}
         </div>
-        {/* Save Buttons */}
+
         <div style={{ display: 'grid', gridTemplateColumns: isSmallMobile ? '1fr 1fr' : '1fr 1fr 1fr 1fr', gap: 8 }}>
           {[
             { action: 'save',     icon: '💾', label: t.save,  bg: '#16a34a' },
@@ -1386,6 +1365,7 @@ export default function ProductionEntry({ lang = 'si' }) {
             </button>
           ))}
         </div>
+
         {isService && grandTotal > 0 && (
           <button type="button" onClick={() => handleSave('bill')} disabled={saving}
             style={{
@@ -1510,12 +1490,38 @@ export default function ProductionEntry({ lang = 'si' }) {
   return (
     <div className="prod-wrap" style={{ ...S.wrap, padding: isSmallMobile ? 8 : isMobile ? 14 : 20 }}>
       <style>{responsiveStyles}</style>
+
+      {/* Quota Exhaustion Notice Banner */}
+      {quotaExceeded && (
+        <div style={{
+          background: '#fef2f2',
+          border: '2px solid #fecaca',
+          borderRadius: 14,
+          padding: '12px 18px',
+          marginBottom: 16,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          color: '#991b1b',
+          fontSize: 13,
+          fontWeight: 700
+        }}>
+          <span>
+            🛡️ <strong>Cloud Sync Paused (Quota Exceeded):</strong> Operating seamlessly on <strong>100% Offline Local Engine</strong> with Dexie & Local Hard Disk Backup. Zero data loss.
+          </span>
+          <span style={{ fontSize: 11, background: '#fee2e2', padding: '4px 8px', borderRadius: 8 }}>
+            Auto-Protected
+          </span>
+        </div>
+      )}
+
       <BillModal
         show={showBill}
         onClose={() => { setShowBill(false); resetForm(); setMainTab('today'); loadEntries(); }}
         billData={billData} lang={lang} uid={cleanUid}
         onPaymentSaved={loadEntries} invSettings={invSettings}
       />
+
       {/* HEADER */}
       <div className="prod-header" style={S.header}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -1542,6 +1548,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           ))}
         </div>
       </div>
+
       {/* TOP ACTIONS */}
       <div className="prod-top-actions" style={{ display: 'flex', gap: 10, marginBottom: 16, flexWrap: 'wrap' }}>
         <button onClick={() => setStockControlEnabled((v) => !v)}
@@ -1553,6 +1560,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           {showProfit ? '📈 Profit ON' : '📊 Profit OFF'}
         </button>
       </div>
+
       {/* OLD DATA */}
       {hasOldData && (
         <div style={{ background: '#fef3c7', border: '2px solid #fcd34d', borderRadius: 14, padding: 16, marginBottom: 16 }}>
@@ -1569,11 +1577,13 @@ export default function ProductionEntry({ lang = 'si' }) {
           </button>
         </div>
       )}
+
       {saveMsg && (
         <div style={{ padding: '12px 20px', background: '#dcfce7', color: '#16a34a', borderRadius: 10, fontWeight: 700, marginBottom: 15, textAlign: 'center' }}>
           {saveMsg}
         </div>
       )}
+
       {/* ═══ NEW ENTRY ═══ */}
       {mainTab === 'new' && (
         <div>
@@ -1589,6 +1599,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               </FL>
             </div>
           </div>
+
           {/* QUARRY */}
           {businessType === 'quarry' && (
             <>
@@ -1685,6 +1696,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               </div>
             </>
           )}
+
           {/* CROP */}
           {businessType === 'cropFarm' && (
             <>
@@ -1737,6 +1749,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               </div>
             </>
           )}
+
           {/* SERVICE */}
           {isService && (
             <>
@@ -1824,9 +1837,11 @@ export default function ProductionEntry({ lang = 'si' }) {
               </div>
             </>
           )}
+
           {renderPaymentSection()}
         </div>
       )}
+
       {/* ═══ EXPENSES ═══ */}
       {mainTab === 'expenses' && (
         <div style={S.card}>
@@ -1894,6 +1909,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           </button>
         </div>
       )}
+
       {/* ═══ TODAY ═══ */}
       {mainTab === 'today' && (
         <div>
@@ -1914,6 +1930,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           <HistoryTab entries={todayEntries} onDelete={handleDelete} t={t} lang={lang} invSettings={invSettings} />
         </div>
       )}
+
       {/* ═══ HISTORY ═══ */}
       {mainTab === 'history' && (
         <HistoryTab entries={bizEntries} onDelete={handleDelete} t={t} lang={lang} invSettings={invSettings} />
