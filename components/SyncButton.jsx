@@ -1,10 +1,10 @@
 'use client';
-// components/SyncButton.jsx · v5.5 (Tier-Aware Dual-Storage & Cloud Parity Engine)
+// components/SyncButton.jsx · v5.6 (Resilient Dual-Storage & Instant JSON Auto-Mirroring)
 // 🛡️ Free Tier: 0% Firebase Requests -> Syncs 100% locally to IndexedDB & Hard Disk JSON
-// ☁️ Pro Tier (Contact WhatsApp +94787666999 to activate): Full 3-Way Cloud & Local Parity
+// ☁️ Pro Tier: Full 3-Way Cloud Parity with Automatic Local JSON Fallback on Quota Exhaustion
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { db, auth, getDb, app } from '@/lib/firebase';
+import { db, auth } from '@/firebaseConfig';
 import { 
   collection, 
   doc, 
@@ -12,10 +12,9 @@ import {
   getDocs, 
   query, 
   where, 
-  writeBatch, 
-  getFirestore 
+  writeBatch 
 } from 'firebase/firestore';
-import localDb from '@/lib/localDb';
+import localDb from '@/lib/dexieDb';
 import { onAuthStateChanged } from 'firebase/auth';
 import { autoSaveSingleJsonDebounced, saveAllRecordsToSingleJson } from '@/lib/universalJsonStore';
 import { PlanManager, SUPER_ADMIN_EMAIL } from '@/lib/planManager';
@@ -23,17 +22,7 @@ import { DualStorageManager } from '@/lib/dualStorageManager';
 
 const PRO_SUPPORT_CONTACT = 'WhatsApp +94787666999';
 
-const getSafeFirestoreDb = () => {
-  try {
-    if (db && typeof db === 'object' && typeof db.type === 'string') return db;
-    const directDb = getDb();
-    if (directDb && typeof directDb === 'object') return directDb;
-    if (app) return getFirestore(app);
-  } catch (e) {}
-  return db || null;
-};
-
-// Check if a record is genuinely pending local sync
+// Check if a record is genuinely pending cloud sync
 const isRecordPending = (r, activeUid) => {
   if (!r) return false;
   const recordUid = String(r.uid || r.userId || '').trim();
@@ -44,8 +33,7 @@ const isRecordPending = (r, activeUid) => {
     r.synced === false ||
     r.synced === '0' ||
     r._synced === false ||
-    r._isPendingSync === true ||
-    r._localSaved === true
+    r._isPendingSync === true
   );
 };
 
@@ -129,6 +117,7 @@ const getRecordTime = (rec) => {
   return isNaN(parsed) ? 0 : parsed;
 };
 
+// Comprehensive Target Definitions including Production, Vehicles, and Expenses
 const TARGET_DEFINITIONS = [
   { key: 'items', firestoreCols: ['items', 'products'], localKeys: ['items', 'products'] },
   { key: 'customers', firestoreCols: ['customers'], localKeys: ['customers'] },
@@ -136,13 +125,15 @@ const TARGET_DEFINITIONS = [
   { key: 'customerTransactions', firestoreCols: ['customerTransactions', 'transactions'], localKeys: ['customerTransactions', 'transactions'] },
   { key: 'payments', firestoreCols: ['customerPayments', 'payments'], localKeys: ['customerPayments', 'payments'] },
   { key: 'invoices', firestoreCols: ['invoices', 'sales'], localKeys: ['invoices', 'sales'] },
+  { key: 'productions', firestoreCols: ['productions', 'productionEntries'], localKeys: ['productions', 'productionEntries', 'outputTypes', 'businessTypes'] },
   { key: 'returns', firestoreCols: ['returns', 'salesReturns'], localKeys: ['returns'] },
   { key: 'purchases', firestoreCols: ['purchases', 'grn'], localKeys: ['purchases', 'grn'] },
   { key: 'suppliers', firestoreCols: ['suppliers', 'vendors'], localKeys: ['suppliers', 'vendors'] },
   { key: 'bankAccounts', firestoreCols: ['bankAccounts', 'bank_accounts'], localKeys: ['bankAccounts'] },
   { key: 'cashTransactions', firestoreCols: ['cashTransactions', 'cash_book'], localKeys: ['cashTransactions', 'cash_book'] },
   { key: 'customerOrders', firestoreCols: ['customerOrders', 'orders'], localKeys: ['customerOrders', 'orders'] },
-  { key: 'expenses', firestoreCols: ['expenses'], localKeys: ['expenses'] },
+  { key: 'expenses', firestoreCols: ['expenses', 'dailyExpenses'], localKeys: ['expenses', 'dailyExpenses'] },
+  { key: 'vehicleIncome', firestoreCols: ['vehicleIncome', 'vehicles'], localKeys: ['vehicleIncome', 'vehicles'] },
   { key: 'categories', firestoreCols: ['categories'], localKeys: ['categories'] },
 ];
 
@@ -204,21 +195,25 @@ export default function SyncButton() {
     const unsub = onAuthStateChanged(auth, async (u) => {
       setFbUser(u);
       if (u) {
-        const verified = await PlanManager.verifyUserSubscription(u);
-        setPlanStatus(verified);
+        try {
+          const verified = await PlanManager.verifyUserSubscription(u);
+          setPlanStatus(verified);
+        } catch {
+          setPlanStatus(PlanManager.getPlanStatus());
+        }
       }
     });
     return () => unsub();
   }, [isDuplicate]);
 
-  const activeUid = fbUser?.uid || auth?.currentUser?.uid || null;
+  const activeUid = fbUser?.uid || auth?.currentUser?.uid || 'local_user';
   const userEmail = String(fbUser?.email || '').trim().toLowerCase();
   const isSuperAdmin = userEmail === SUPER_ADMIN_EMAIL.toLowerCase();
   const isCloudSyncAllowed = planStatus.isCloudEnabled || isSuperAdmin;
 
   // 0. ACCURATE PENDING COUNT SCANNER
   const refreshPendingCount = useCallback(async () => {
-    if (!activeUid || !localDb) return 0;
+    if (!localDb) return 0;
     const dbOpen = await ensureDbOpen();
     if (!dbOpen) return 0;
 
@@ -236,22 +231,45 @@ export default function SyncButton() {
     return totalPending;
   }, [activeUid]);
 
-  // 1. FAST BATCHED UPLOAD (LOCAL -> CLOUD) — Strictly Pro Only!
+  // ⚡ 1. REAL-TIME AUTO-MIRRORING EVENT LISTENER FOR 'dexie-data-mutated'
+  // Saves to Hard Disk Master JSON immediately whenever invoices, items, or production are saved
+  useEffect(() => {
+    if (isDuplicate) return;
+
+    const handleDataMutation = async () => {
+      try {
+        await autoSaveSingleJsonDebounced(activeUid, userEmail, 800);
+        await DualStorageManager.syncToMasterDiskJson();
+        await refreshPendingCount();
+      } catch (err) {
+        console.warn('SyncButton auto-mirror warning:', err);
+      }
+    };
+
+    window.addEventListener('dexie-data-mutated', handleDataMutation);
+    return () => window.removeEventListener('dexie-data-mutated', handleDataMutation);
+  }, [activeUid, userEmail, isDuplicate, refreshPendingCount]);
+
+  // 2. FAST BATCHED UPLOAD (LOCAL -> CLOUD)
   const uploadLocalPendingToCloud = useCallback(async (forcedUid) => {
-    // 🛡️ Free Plan Guard: Do not connect to Firebase Cloud!
-    if (!isCloudSyncAllowed) {
-      // Free users auto-sync to Hard Disk JSON instead
+    const uidToUse = String(forcedUid || activeUid || '').trim();
+
+    // 🛡️ Always sync Hard Disk Single JSON regardless of Cloud availability
+    try {
       await DualStorageManager.syncToMasterDiskJson();
-      await autoSaveSingleJsonDebounced(forcedUid || activeUid);
+      await autoSaveSingleJsonDebounced(uidToUse, userEmail, 500);
+    } catch (e) {}
+
+    // Free users do not connect to Firebase
+    if (!isCloudSyncAllowed) {
       return { uploaded: 0, isFreeTier: true };
     }
 
-    const uidToUse = String(forcedUid || activeUid || '').trim();
-    if (!uidToUse || !navigator.onLine || !localDb) return { uploaded: 0, errors: 0 };
-    if (Date.now() < quotaCooldownRef.current) return { uploaded: 0, errors: 0 };
-
-    const firestore = getSafeFirestoreDb();
-    if (!firestore) return { uploaded: 0, errors: 0 };
+    if (!uidToUse || !navigator.onLine || !localDb || !db) return { uploaded: 0, errors: 0 };
+    if (Date.now() < quotaCooldownRef.current) {
+      console.warn('⚠️ Cloud upload on cooldown due to recent quota limits.');
+      return { uploaded: 0, quotaCooldown: true };
+    }
 
     const dbOpen = await ensureDbOpen();
     if (!dbOpen) return { uploaded: 0, errors: 0 };
@@ -274,11 +292,11 @@ export default function SyncButton() {
       if (pendingRecords.length === 0) continue;
 
       const primaryCol = target.firestoreCols[0];
-      const chunkSize = 400;
+      const chunkSize = 200;
 
       for (let i = 0; i < pendingRecords.length; i += chunkSize) {
         const chunk = pendingRecords.slice(i, i + chunkSize);
-        const batch = writeBatch(firestore);
+        const batch = writeBatch(db);
         const recordsToUpdateLocal = [];
 
         for (const item of chunk) {
@@ -295,12 +313,12 @@ export default function SyncButton() {
             synced: 1,
             _synced: true,
             _isPendingSync: false,
-            _localSaved: false,
+            _localSaved: true,
             syncedAt: nowIso,
           };
 
           const cleanDoc = sanitizeForFirestore(syncedRecord);
-          const docRef = doc(firestore, primaryCol, docId);
+          const docRef = doc(db, primaryCol, docId);
           batch.set(docRef, cleanDoc, { merge: true });
           recordsToUpdateLocal.push(syncedRecord);
         }
@@ -314,137 +332,126 @@ export default function SyncButton() {
           }
           totalUploaded += recordsToUpdateLocal.length;
         } catch (e) {
-          if (e?.code === 'resource-exhausted') {
-            quotaCooldownRef.current = Date.now() + 60000;
+          if (e?.code === 'resource-exhausted' || e?.message?.includes('429') || e?.message?.includes('Quota')) {
+            console.warn('⚠️ Firestore Quota Exceeded during upload! Backing off cloud sync.');
+            quotaCooldownRef.current = Date.now() + 120000; // 2 min cooldown
             break;
-          }
-          for (const rec of recordsToUpdateLocal) {
-            try {
-              const cleanDoc = sanitizeForFirestore(rec);
-              await setDoc(doc(firestore, primaryCol, rec.id), cleanDoc, { merge: true });
-              for (const lKey of target.localKeys) {
-                if (localDb[lKey]) await localDb[lKey].put(rec);
-              }
-              totalUploaded += 1;
-            } catch (err) {}
           }
         }
       }
-    }
-
-    if (totalUploaded > 0) {
-      try {
-        autoSaveSingleJsonDebounced(uidToUse);
-        DualStorageManager.syncToMasterDiskJson();
-      } catch (e) {}
     }
 
     await refreshPendingCount();
     return { uploaded: totalUploaded };
-  }, [activeUid, isCloudSyncAllowed, refreshPendingCount]);
+  }, [activeUid, userEmail, isCloudSyncAllowed, refreshPendingCount]);
 
-  // 2. DEEP MERGE CLOUD -> LOCAL (PULL & CONFLICT RESOLVE) — Pro Only!
-  const downloadCloudToLocalMerged = useCallback(
-    async (forcedUid) => {
-      if (!isCloudSyncAllowed) {
-        alert(`🔒 Cloud Sync පහසුකම Pro Users ලාට පමණක් සීමා කර ඇත.\n\nකරුණාකර ${PRO_SUPPORT_CONTACT} අමතා Pro Cloud සක්‍රීය කරගන්න.`);
-        return { success: false, total: 0 };
-      }
+  // 3. DEEP MERGE CLOUD -> LOCAL (PULL)
+  const downloadCloudToLocalMerged = useCallback(async (forcedUid) => {
+    if (!isCloudSyncAllowed) {
+      alert(`🔒 Cloud Sync පහසුකම Pro Users ලාට පමණක් සීමා කර ඇත.\n\nකරුණාකර ${PRO_SUPPORT_CONTACT} අමතා Pro Cloud සක්‍රීය කරගන්න.`);
+      return { success: false, total: 0 };
+    }
 
-      const uidToUse = String(forcedUid || activeUid || '').trim();
-      if (!uidToUse || !navigator.onLine || !localDb) return { success: false, total: 0 };
+    const uidToUse = String(forcedUid || activeUid || '').trim();
+    if (!uidToUse || !navigator.onLine || !localDb || !db) return { success: false, total: 0 };
 
-      const firestore = getSafeFirestoreDb();
-      if (!firestore) return { success: false, total: 0 };
+    const dbOpen = await ensureDbOpen();
+    if (!dbOpen) return { success: false, total: 0 };
 
-      const dbOpen = await ensureDbOpen();
-      if (!dbOpen) return { success: false, total: 0 };
+    let totalDownloaded = 0;
 
-      let totalDownloaded = 0;
+    for (const target of TARGET_DEFINITIONS) {
+      const docsMap = new Map();
 
-      for (const target of TARGET_DEFINITIONS) {
-        const docsMap = new Map();
+      for (const colName of target.firestoreCols) {
+        try {
+          const q1 = query(collection(db, colName), where('uid', '==', uidToUse));
+          const snap1 = await getDocs(q1);
+          snap1.docs.forEach((d) => docsMap.set(d.id, d.data()));
 
-        for (const colName of target.firestoreCols) {
-          try {
-            const q1 = query(collection(firestore, colName), where('uid', '==', uidToUse));
-            const snap1 = await getDocs(q1);
-            snap1.docs.forEach((d) => docsMap.set(d.id, d.data()));
-
-            const q2 = query(collection(firestore, colName), where('userId', '==', uidToUse));
-            const snap2 = await getDocs(q2);
-            snap2.docs.forEach((d) => {
-              if (!docsMap.has(d.id)) docsMap.set(d.id, d.data());
-            });
-          } catch (e) {}
-        }
-
-        const localTable = getValidLocalTable(target.localKeys);
-        const localExistingMap = new Map();
-        if (localTable) {
-          try {
-            const currentLocal = await localTable.toArray();
-            currentLocal.forEach((r) => localExistingMap.set(String(r.id || r.docId), r));
-          } catch (e) {}
-        }
-
-        const mergedRecordsToSave = [];
-
-        for (const [docId, rawData] of docsMap.entries()) {
-          const cloudClean = sanitizeForDexie(rawData);
-          const localRecord = localExistingMap.get(String(cloudClean.id || docId));
-
-          if (localRecord && isRecordPending(localRecord, uidToUse)) {
-            const localTime = getRecordTime(localRecord);
-            const cloudTime = getRecordTime(cloudClean);
-            if (localTime > cloudTime) {
-              continue;
-            }
-          }
-
-          mergedRecordsToSave.push({
-            ...localRecord,
-            ...cloudClean,
-            id: String(cloudClean.id || docId),
-            docId: String(cloudClean.docId || docId),
-            uid: uidToUse,
-            userId: uidToUse,
-            synced: 1,
-            _synced: true,
-            _isPendingSync: false,
-            _localSaved: false,
+          const q2 = query(collection(db, colName), where('userId', '==', uidToUse));
+          const snap2 = await getDocs(q2);
+          snap2.docs.forEach((d) => {
+            if (!docsMap.has(d.id)) docsMap.set(d.id, d.data());
           });
-        }
-
-        if (mergedRecordsToSave.length > 0) {
-          for (const localKey of target.localKeys) {
-            if (localDb[localKey]) {
-              await safeBulkPut(localDb[localKey], mergedRecordsToSave);
-            }
+        } catch (e) {
+          if (e?.code === 'resource-exhausted') {
+            quotaCooldownRef.current = Date.now() + 120000;
+            break;
           }
-          totalDownloaded += mergedRecordsToSave.length;
         }
       }
 
-      return { success: true, total: totalDownloaded };
-    },
-    [activeUid, isCloudSyncAllowed]
-  );
+      const localTable = getValidLocalTable(target.localKeys);
+      const localExistingMap = new Map();
+      if (localTable) {
+        try {
+          const currentLocal = await localTable.toArray();
+          currentLocal.forEach((r) => localExistingMap.set(String(r.id || r.docId), r));
+        } catch (e) {}
+      }
 
-  // 3. MASTER RECONCILIATION ENGINE (FREE = HARD DISK JSON | PRO = CLOUD + DISK)
+      const mergedRecordsToSave = [];
+
+      for (const [docId, rawData] of docsMap.entries()) {
+        const cloudClean = sanitizeForDexie(rawData);
+        const localRecord = localExistingMap.get(String(cloudClean.id || docId));
+
+        if (localRecord && isRecordPending(localRecord, uidToUse)) {
+          const localTime = getRecordTime(localRecord);
+          const cloudTime = getRecordTime(cloudClean);
+          if (localTime > cloudTime) {
+            continue;
+          }
+        }
+
+        mergedRecordsToSave.push({
+          ...localRecord,
+          ...cloudClean,
+          id: String(cloudClean.id || docId),
+          docId: String(cloudClean.docId || docId),
+          uid: uidToUse,
+          userId: uidToUse,
+          synced: 1,
+          _synced: true,
+          _isPendingSync: false,
+          _localSaved: true,
+        });
+      }
+
+      if (mergedRecordsToSave.length > 0) {
+        for (const localKey of target.localKeys) {
+          if (localDb[localKey]) {
+            await safeBulkPut(localDb[localKey], mergedRecordsToSave);
+          }
+        }
+        totalDownloaded += mergedRecordsToSave.length;
+      }
+    }
+
+    // Immediately mirror all merged records into PC Single JSON
+    try {
+      await saveAllRecordsToSingleJson(uidToUse, userEmail);
+      await DualStorageManager.syncToMasterDiskJson();
+    } catch (e) {}
+
+    return { success: true, total: totalDownloaded };
+  }, [activeUid, userEmail, isCloudSyncAllowed]);
+
+  // 4. MASTER RECONCILIATION ENGINE
   const runFull3WayReconciliation = useCallback(async () => {
-    if (!activeUid || isSyncingRef.current) return;
+    if (isSyncingRef.current) return;
     isSyncingRef.current = true;
     setSyncing(true);
 
     try {
-      // 🛡️ [A] FREE PLAN EXECUTION (Zero Firebase Requests - PC Disk Safe)
-      if (!isCloudSyncAllowed) {
-        setStatusMsg('💾 [1/2] Saving to PC Hard Disk Master JSON...');
-        await DualStorageManager.syncToMasterDiskJson();
-        const jsonRes = await saveAllRecordsToSingleJson(activeUid, fbUser?.email || null);
+      // 🛡️ Always Step 1: Guarantee Local Hard Disk JSON Backup First
+      setStatusMsg('💾 [1/2] PC Hard Disk Single JSON එකට සුරැකෙමින්...');
+      await DualStorageManager.syncToMasterDiskJson();
+      const jsonRes = await saveAllRecordsToSingleJson(activeUid, userEmail);
 
-        // Mark local pending records as backed up to PC Disk
+      // If Free Tier, finish here
+      if (!isCloudSyncAllowed) {
         for (const target of TARGET_DEFINITIONS) {
           const localTable = getValidLocalTable(target.localKeys);
           if (localTable) {
@@ -463,16 +470,21 @@ export default function SyncButton() {
         return { success: true, isFree: true, total: jsonRes?.total || 0 };
       }
 
-      // ☁️ [B] PRO PLAN EXECUTION (Full 3-Way Parity with Firebase Cloud)
-      setStatusMsg('🚀 [1/3] Uploading records to Firebase Cloud...');
-      const uploadRes = await uploadLocalPendingToCloud(activeUid);
+      // ☁️ Step 2: Pro Plan Cloud Sync (With Quota Safety Guard)
+      if (Date.now() < quotaCooldownRef.current) {
+        setStatusMsg('💾 Cloud Quota සීමාව නිසා PC Master JSON එකට පමණක් සුරැකිණි.');
+        return { success: true, total: jsonRes?.total || 0 };
+      }
 
-      setStatusMsg('📥 [2/3] Merging Cloud data into PC Local DB...');
-      const pullRes = await downloadCloudToLocalMerged(activeUid);
+      setStatusMsg('🚀 [2/3] Uploading to Firebase Cloud...');
+      await uploadLocalPendingToCloud(activeUid);
 
-      setStatusMsg('💾 [3/3] Backing up to PC Hard Disk Master JSON...');
+      setStatusMsg('📥 [3/3] Pulling from Firebase Cloud...');
+      await downloadCloudToLocalMerged(activeUid);
+
+      // Re-save Master JSON with cloud-merged data
       await DualStorageManager.syncToMasterDiskJson();
-      const jsonRes = await saveAllRecordsToSingleJson(activeUid, fbUser?.email || null);
+      await saveAllRecordsToSingleJson(activeUid, userEmail);
 
       await refreshPendingCount();
 
@@ -485,36 +497,37 @@ export default function SyncButton() {
         }
       }
 
-      setStatusMsg(`✅ 100% Pro Cloud Synced! (Records: ${totalDexieCount})`);
+      setStatusMsg(`✅ 100% Pro Cloud & Disk Synced! (Records: ${totalDexieCount})`);
       return { success: true, total: totalDexieCount };
     } catch (e) {
-      setStatusMsg('⚠️ Sync completed with local storage saved.');
+      setStatusMsg('⚠️ Local Single JSON සාර්ථකව සුරැකිණි.');
     } finally {
       isSyncingRef.current = false;
       setSyncing(false);
       setTimeout(() => setStatusMsg(''), 5000);
     }
-  }, [activeUid, fbUser, isCloudSyncAllowed, uploadLocalPendingToCloud, downloadCloudToLocalMerged, refreshPendingCount]);
+  }, [activeUid, userEmail, isCloudSyncAllowed, uploadLocalPendingToCloud, downloadCloudToLocalMerged, refreshPendingCount]);
 
-  // Periodic Auto-Sync (Only for Pro users with Cloud enabled)
+  // Periodic Heartbeat Sync
   useEffect(() => {
-    if (isDuplicate || !activeUid) return;
+    if (isDuplicate) return;
 
     refreshPendingCount();
 
     const interval = setInterval(() => {
       if (!isSyncingRef.current) {
-        if (isCloudSyncAllowed && navigator.onLine) {
+        // Guarantee local Hard Disk Master JSON is constantly mirrored
+        DualStorageManager.syncToMasterDiskJson();
+        autoSaveSingleJsonDebounced(activeUid, userEmail, 1000);
+
+        if (isCloudSyncAllowed && navigator.onLine && Date.now() >= quotaCooldownRef.current) {
           uploadLocalPendingToCloud(activeUid);
-        } else {
-          // Free users auto-save to PC Hard Disk JSON periodically
-          DualStorageManager.syncToMasterDiskJson();
         }
       }
     }, 20000);
 
     const handleOnline = () => {
-      if (isCloudSyncAllowed) {
+      if (isCloudSyncAllowed && Date.now() >= quotaCooldownRef.current) {
         setStatusMsg('🌐 Connection restored! Running Pro Cloud Sync...');
         runFull3WayReconciliation();
       }
@@ -525,15 +538,10 @@ export default function SyncButton() {
       clearInterval(interval);
       window.removeEventListener('online', handleOnline);
     };
-  }, [isDuplicate, activeUid, isCloudSyncAllowed, refreshPendingCount, uploadLocalPendingToCloud, runFull3WayReconciliation]);
+  }, [isDuplicate, activeUid, userEmail, isCloudSyncAllowed, refreshPendingCount, uploadLocalPendingToCloud, runFull3WayReconciliation]);
 
   // Deep Fix & Reconcile User Trigger
   const handleDeepMergeAndFix = async () => {
-    if (!activeUid) {
-      alert('❌ කරුණාකර පළමුව Log වන්න.');
-      return;
-    }
-
     setShowMenu(false);
 
     if (!isCloudSyncAllowed) {
@@ -548,19 +556,14 @@ export default function SyncButton() {
       return;
     }
 
-    if (!navigator.onLine) {
-      alert('⚠️ ඔබ දැනට Offline තත්වයේ පසුවේ. අන්තර්ජාලය සම්බන්ධ වූ පසු උත්සාහ කරන්න.');
-      return;
-    }
-
-    setStatusMsg('🛠️ Deep Merging & Fixing all records...');
+    setStatusMsg('🛠️ Deep Merging & Saving all records...');
     const result = await runFull3WayReconciliation();
 
     if (result?.success) {
       alert(
-        `🎉 3-Way Synchronization & Data Merge සාර්ථකයි!\n\n` +
+        `🎉 Data Synchronization & Backup සාර්ථකයි!\n\n` +
         `📦 මුළු Records ගණන: ${result.total}\n` +
-        `☁️ Firebase Cloud, 💻 IndexedDB සහ 📄 Hard Disk JSON ගොනුව යන ත්‍රිත්වයම 100% සමාන (Parity) ලෙස තහවුරු විය!`
+        `📄 Hard Disk Master JSON ගොනුව සහ Local Database එක 100% යාවත්කාලීන විය!`
       );
     }
   };
@@ -602,7 +605,7 @@ export default function SyncButton() {
     };
   }, [isDragging, position, isDuplicate]);
 
-  if (isDuplicate || position.x === null || position.y === null || !activeUid) return null;
+  if (isDuplicate || position.x === null || position.y === null) return null;
   const isTopHalf = position.y < (typeof window !== 'undefined' ? window.innerHeight / 2 : 400);
 
   return (
@@ -627,9 +630,9 @@ export default function SyncButton() {
             disabled={syncing} 
             style={{ padding: '10px 14px', backgroundColor: isCloudSyncAllowed ? '#0284c7' : '#059669', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '13px', boxShadow: '0 2px 6px rgba(0,0,0,0.15)' }}
           >
-            <span>{isCloudSyncAllowed ? '🛠️ Deep Merge & Fix All' : '💾 Backup to PC Hard Disk JSON'}</span>
+            <span>{isCloudSyncAllowed ? '🛠️ Deep Merge & Save All' : '💾 Backup to PC Hard Disk JSON'}</span>
             <small style={{ backgroundColor: 'rgba(255,255,255,0.2)', padding: '2px 6px', borderRadius: '4px' }}>
-              {isCloudSyncAllowed ? '3-Way' : 'Disk'}
+              {isCloudSyncAllowed ? 'All Data' : 'Disk'}
             </small>
           </button>
 
@@ -687,7 +690,7 @@ export default function SyncButton() {
           {syncing 
             ? '⏳ Syncing...' 
             : isCloudSyncAllowed
-            ? (pendingCount > 0 ? `☁️ Syncing (${pendingCount})` : `🟢 Cloud Synced`)
+            ? (pendingCount > 0 ? `☁️ Syncing (${pendingCount})` : `🟢 Synced & Saved`)
             : `🛡️ PC & Disk Saved`}
         </span>
       </div>
