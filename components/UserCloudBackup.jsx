@@ -1,12 +1,12 @@
 'use client';
-// components/UserCloudBackup.jsx · v5.1 (Exclusive Super Admin Licensing & Dual-Tier Engine)
+// components/UserCloudBackup.jsx · v5.2 (Unified Auto-Mirroring & Complete Schema Sync)
 // 👑 Super Admin: wcpriyankara@gmail.com has exclusive rights to approve/revoke Pro Cloud Sync
 // 🔒 Gated Firebase Queries: Free users use 0% Firebase Quota (PC IndexedDB + Hard Disk JSON)
-// 🛡️ Bulletproof Restore & 3-Way Independent Viewer (IndexedDB vs Single JSON vs Cloud)
+// 🛡️ Auto-Mirroring Engine: Syncs to Single JSON instantly upon 'dexie-data-mutated' event
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import localDb, { ensureDbOpen, setupBackupDirectory, restoreFromBackup, getBackupDirHandle } from '@/lib/localDb';
-import { db, auth } from '@/lib/firebase';
+import { db, auth } from '@/firebaseConfig';
 import { 
   collection, 
   query, 
@@ -18,7 +18,6 @@ import {
   serverTimestamp 
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
-import { useUserAuth } from '@/context/UserContext';
 import { PlanManager, SUPER_ADMIN_EMAIL } from '@/lib/planManager';
 import { DualStorageManager } from '@/lib/dualStorageManager';
 import {
@@ -30,18 +29,22 @@ import {
   collectAllSystemRecords,
 } from '@/lib/universalJsonStore';
 
-// Schemas Definitions with Multiple Table Aliases
+// Comprehensive Schemas covering Invoices, Production, Items, Purchases, Expenses, etc.
 const SCHEMAS = [
-  { key: 'invoices', label: '📄 Invoices', localTables: ['invoices', 'sales'], firestoreCols: ['invoices', 'sales'] },
+  { key: 'invoices', label: '📄 Invoices & Sales', localTables: ['invoices', 'sales'], firestoreCols: ['invoices', 'sales'] },
   { key: 'customers', label: '👥 Customers', localTables: ['customers'], firestoreCols: ['customers'] },
   { key: 'customerTransactions', label: '🧾 Transactions', localTables: ['customerTransactions', 'transactions', 'cashTransactions'], firestoreCols: ['customerTransactions', 'transactions'] },
   { key: 'customerLoans', label: '💰 Loans & Debts', localTables: ['customerLoans', 'loans', 'debts'], firestoreCols: ['customerLoans', 'loans', 'debts'] },
   { key: 'payments', label: '💵 Payments', localTables: ['customerPayments', 'payments'], firestoreCols: ['customerPayments', 'payments'] },
-  { key: 'items', label: '📦 Items', localTables: ['items', 'products'], firestoreCols: ['items', 'products'] },
-  { key: 'returns', label: '↩️ Returns', localTables: ['returns'], firestoreCols: ['returns', 'salesReturns'] },
-  { key: 'purchases', label: '🛒 Purchases', localTables: ['purchases', 'grn'], firestoreCols: ['purchases', 'grn'] },
+  { key: 'items', label: '📦 Items & Stock', localTables: ['items', 'products'], firestoreCols: ['items', 'products'] },
+  { key: 'productions', label: '🏭 Production Entries', localTables: ['productions', 'productionEntries', 'outputTypes', 'businessTypes'], firestoreCols: ['productions', 'productionEntries'] },
+  { key: 'purchases', label: '🛒 Purchases & GRN', localTables: ['purchases', 'grn'], firestoreCols: ['purchases', 'grn'] },
   { key: 'suppliers', label: '🏭 Suppliers', localTables: ['suppliers', 'vendors'], firestoreCols: ['suppliers', 'vendors'] },
-  { key: 'bankAccounts', label: '🏦 Banks', localTables: ['bankAccounts'], firestoreCols: ['bankAccounts'] }
+  { key: 'expenses', label: '💸 Expenses', localTables: ['expenses', 'dailyExpenses'], firestoreCols: ['expenses', 'dailyExpenses'] },
+  { key: 'returns', label: '↩️ Returns', localTables: ['returns'], firestoreCols: ['returns', 'salesReturns'] },
+  { key: 'bankAccounts', label: '🏦 Banks & Cash', localTables: ['bankAccounts'], firestoreCols: ['bankAccounts'] },
+  { key: 'vehicleIncome', label: '🚚 Vehicle Income', localTables: ['vehicleIncome', 'vehicles'], firestoreCols: ['vehicleIncome', 'vehicles'] },
+  { key: 'categories', label: '🏷️ Categories', localTables: ['categories'], firestoreCols: ['categories'] }
 ];
 
 const MASTER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
@@ -63,8 +66,7 @@ const sanitizeForDexie = (data) => {
 };
 
 export default function UserCloudBackup({ user: propUser }) {
-  const { user: contextUser } = useUserAuth();
-  const [user, setUser] = useState(propUser || contextUser || auth?.currentUser || null);
+  const [user, setUser] = useState(propUser || auth?.currentUser || null);
   const [stats, setStats] = useState({ _total: 0 });
   const [firebaseCounts, setFirebaseCounts] = useState(null);
   const [jsonCounts, setJsonCounts] = useState(null);
@@ -89,22 +91,26 @@ export default function UserCloudBackup({ user: propUser }) {
   const isMountedRef = useRef(true);
   const isElectron = typeof window !== 'undefined' && !!window.electronAPI;
 
-  const cleanUid = String(user?.uid || user?.id || user?.activeUid || auth?.currentUser?.uid || '').trim();
+  const rawUid = String(user?.uid || user?.id || user?.activeUid || auth?.currentUser?.uid || '').trim();
+  const cleanUid = rawUid || 'local_user';
   const cleanEmail = String(user?.email || auth?.currentUser?.email || '').trim().toLowerCase();
   const isSuperAdmin = cleanEmail === MASTER_ADMIN_EMAIL.toLowerCase();
 
-  // 1. Auth Listener & Server-Side Pro Subscription Verification
+  // 1. Auth Listener & Pro Subscription Verification
   useEffect(() => {
     isMountedRef.current = true;
     const unsub = onAuthStateChanged(auth, async (u) => {
       if (isMountedRef.current) {
-        const activeUser = u || propUser || contextUser || null;
+        const activeUser = u || propUser || null;
         setUser(activeUser);
 
         if (activeUser) {
-          // Live verification: Is this user approved by wcpriyankara@gmail.com?
-          const verified = await PlanManager.verifyUserSubscription(activeUser);
-          if (isMountedRef.current) setPlanStatus(verified);
+          try {
+            const verified = await PlanManager.verifyUserSubscription(activeUser);
+            if (isMountedRef.current) setPlanStatus(verified);
+          } catch {
+            if (isMountedRef.current) setPlanStatus(PlanManager.getPlanStatus());
+          }
         } else {
           if (isMountedRef.current) setPlanStatus(PlanManager.getPlanStatus());
         }
@@ -115,7 +121,7 @@ export default function UserCloudBackup({ user: propUser }) {
       isMountedRef.current = false;
       unsub();
     };
-  }, [propUser, contextUser]);
+  }, [propUser]);
 
   // Load custom backup path
   useEffect(() => {
@@ -138,7 +144,7 @@ export default function UserCloudBackup({ user: propUser }) {
               const all = await database[tName].toArray();
               all.forEach((r) => {
                 const rUid = String(r.uid || r.userId || '').trim();
-                if (r && (!cleanUid || rUid === cleanUid || !rUid || rUid === 'local_user')) {
+                if (r && (!rawUid || rUid === rawUid || !rUid || rUid === 'local_user')) {
                   idSet.add(r.id || r.docId || JSON.stringify(r));
                 }
               });
@@ -152,7 +158,7 @@ export default function UserCloudBackup({ user: propUser }) {
     } catch (e) {
       console.warn('loadStats error:', e);
     }
-  }, [cleanUid]);
+  }, [rawUid]);
 
   // 3. ☁️ LOAD FIREBASE CLOUD COUNTS (Strictly Gated for Approved Paid Users only)
   const loadFirebaseCounts = useCallback(async () => {
@@ -165,7 +171,7 @@ export default function UserCloudBackup({ user: propUser }) {
       return;
     }
 
-    if (!cleanUid || !db || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    if (!rawUid || !db || (typeof navigator !== 'undefined' && !navigator.onLine)) {
       if (isMountedRef.current) setFirebaseCounts({ _total: 0 });
       return;
     }
@@ -176,9 +182,9 @@ export default function UserCloudBackup({ user: propUser }) {
         const ids = new Set();
         for (const col of item.firestoreCols) {
           try {
-            const s1 = await getDocs(query(collection(db, col), where('uid', '==', cleanUid)));
+            const s1 = await getDocs(query(collection(db, col), where('uid', '==', rawUid)));
             s1.forEach((d) => ids.add(d.id));
-            const s2 = await getDocs(query(collection(db, col), where('userId', '==', cleanUid)));
+            const s2 = await getDocs(query(collection(db, col), where('userId', '==', rawUid)));
             s2.forEach((d) => ids.add(d.id));
           } catch {}
         }
@@ -191,11 +197,10 @@ export default function UserCloudBackup({ user: propUser }) {
     } finally {
       if (isMountedRef.current) setLoadingCloud(false);
     }
-  }, [cleanUid, isSuperAdmin]);
+  }, [rawUid, isSuperAdmin]);
 
   // 4. 📄 LOAD SINGLE JSON FILE COUNTS (Hard Disk)
   const loadJsonCounts = useCallback(async () => {
-    if (!cleanUid) return;
     try {
       let c = await getJsonFileCounts(cleanUid);
       if (!c || c._total === undefined) {
@@ -231,7 +236,7 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   }, [isSuperAdmin]);
 
-  // Refresh data on auth change
+  // Refresh data on initial mount
   useEffect(() => {
     loadStats();
     loadFirebaseCounts();
@@ -241,19 +246,39 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   }, [cleanUid, isSuperAdmin, loadStats, loadFirebaseCounts, loadJsonCounts, fetchAdminSubscriptions]);
 
-  // Auto-save debounced loop for Hard Disk JSON
+  // ⚡ 6. REAL-TIME EVENT LISTENER FOR 'dexie-data-mutated'
+  // Dispatched by Production, Sales, Invoices, Purchases whenever any mutation occurs!
   useEffect(() => {
-    if (!cleanUid) return;
+    const handleDexieMutation = async () => {
+      console.log('⚡ [UserCloudBackup] dexie-data-mutated detected! Triggering JSON auto-save...');
+      try {
+        await autoSaveSingleJsonDebounced(cleanUid, user?.email, 1000);
+        await DualStorageManager.syncToMasterDiskJson();
+        await loadStats();
+        await loadJsonCounts();
+      } catch (err) {
+        console.warn('Auto-save on mutation error:', err);
+      }
+    };
+
+    window.addEventListener('dexie-data-mutated', handleDexieMutation);
+
+    // Initial backup trigger on mount
     autoSaveSingleJsonDebounced(cleanUid, user?.email, 1500);
     DualStorageManager.syncToMasterDiskJson();
 
-    const iv = setInterval(() => {
+    // Periodic safety heartbeat (every 15s)
+    const interval = setInterval(() => {
       autoSaveSingleJsonDebounced(cleanUid, user?.email, 1000);
       DualStorageManager.syncToMasterDiskJson();
       loadJsonCounts();
-    }, 20000);
-    return () => clearInterval(iv);
-  }, [cleanUid, user?.email, loadJsonCounts]);
+    }, 15000);
+
+    return () => {
+      window.removeEventListener('dexie-data-mutated', handleDexieMutation);
+      clearInterval(interval);
+    };
+  }, [cleanUid, user?.email, loadJsonCounts, loadStats]);
 
   // ── 3-WAY INDEPENDENT VIEWER ──
   const handleViewRecords = async (source, key) => {
@@ -269,7 +294,7 @@ export default function UserCloudBackup({ user: propUser }) {
               const all = await database[tName].toArray();
               all.forEach((r) => {
                 const rUid = String(r.uid || r.userId || '').trim();
-                if (r && (!cleanUid || rUid === cleanUid || !rUid || rUid === 'local_user')) {
+                if (r && (!rawUid || rUid === rawUid || !rUid || rUid === 'local_user')) {
                   map.set(r.id || r.docId || JSON.stringify(r), r);
                 }
               });
@@ -297,9 +322,9 @@ export default function UserCloudBackup({ user: propUser }) {
         if (schema) {
           for (const col of schema.firestoreCols) {
             try {
-              const s1 = await getDocs(query(collection(db, col), where('uid', '==', cleanUid)));
+              const s1 = await getDocs(query(collection(db, col), where('uid', '==', rawUid)));
               s1.docs.forEach((d) => map.set(d.id, { id: d.id, ...d.data() }));
-              const s2 = await getDocs(query(collection(db, col), where('userId', '==', cleanUid)));
+              const s2 = await getDocs(query(collection(db, col), where('userId', '==', rawUid)));
               s2.docs.forEach((d) => {
                 if (!map.has(d.id)) map.set(d.id, { id: d.id, ...d.data() });
               });
@@ -318,13 +343,7 @@ export default function UserCloudBackup({ user: propUser }) {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!cleanUid) {
-      alert('❌ ආරක්ෂිතව දත්ත Restore කිරීමට කරුණාකර පළමුව Log වන්න!');
-      if (fileInputRef.current) fileInputRef.current.value = '';
-      return;
-    }
-
-    if (!window.confirm(`"${file.name}" වෙතින් ඔබගේ ගිණුමට (${user?.email || cleanUid.slice(0, 8)}) අදාළ දත්ත පමණක් Restore කිරීමට අවශ්‍යද?`)) {
+    if (!window.confirm(`"${file.name}" වෙතින් ඔබගේ ගිණුමට අදාළ දත්ත Restore කිරීමට අවශ්‍යද?`)) {
       if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
@@ -366,7 +385,7 @@ export default function UserCloudBackup({ user: propUser }) {
             .filter((rec) => {
               if (!rec || typeof rec !== 'object') return false;
               const recUid = String(rec.uid || rec.userId || '').trim();
-              return recUid === cleanUid || !recUid || recUid === 'local_user';
+              return recUid === cleanUid || !recUid || recUid === 'local_user' || !rawUid;
             })
             .map((rec) => ({
               ...sanitizeForDexie(rec),
@@ -383,7 +402,7 @@ export default function UserCloudBackup({ user: propUser }) {
       }
 
       if (userRecordCount === 0) {
-        throw new Error('මෙම Backup ගොනුවේ ඔබගේ User ID එකට ගැලපෙන Records කිසිවක් හමු නොවීය.');
+        throw new Error('මෙම Backup ගොනුවේ Records කිසිවක් හමු නොවීය.');
       }
 
       const standardPayload = {
@@ -400,7 +419,7 @@ export default function UserCloudBackup({ user: propUser }) {
       try {
         restoreSuccess = await restoreFromBackup(standardPayload, cleanUid, { activeUid: cleanUid });
       } catch (backupErr) {
-        console.warn('Standard restore failed, activating direct Dexie injection engine:', backupErr);
+        console.warn('Standard restore failed, using direct bulk injection:', backupErr);
       }
 
       if (!restoreSuccess) {
@@ -409,7 +428,7 @@ export default function UserCloudBackup({ user: propUser }) {
           if (database[tblName] && Array.isArray(rows) && rows.length > 0) {
             try {
               await database[tblName].bulkPut(rows);
-            } catch (bulkErr) {
+            } catch {
               for (const r of rows) {
                 try { await database[tblName].put(r); } catch (e) {}
               }
@@ -425,7 +444,7 @@ export default function UserCloudBackup({ user: propUser }) {
 
         setStatus('success');
         setStatusMessage(`✅ ඔබගේ Records ${userRecordCount}ක් සාර්ථකව Restore විය!`);
-        alert(`🎉 සාර්ථකයි!\n\nඔබගේ ගිණුමට අදාළ Records ${userRecordCount}ක් සාර්ථකව Restore කර PC Hard Disk ගොනුවටද Update කරන ලදී.`);
+        alert(`🎉 සාර්ථකයි!\n\nRecords ${userRecordCount}ක් සාර්ථකව Restore කර PC Hard Disk ගොනුවටද Update කරන ලදී.`);
         window.location.reload();
       } else {
         throw new Error('දත්ත ගබඩා කිරීමේදී ගැටලුවක් සිදු විය.');
@@ -450,10 +469,6 @@ export default function UserCloudBackup({ user: propUser }) {
       alert('⚠️ Offline. Cloud එකෙන් ලබා ගැනීමට Internet සම්බන්ධතාවය අවශ්‍යයි.');
       return;
     }
-    if (!cleanUid) {
-      alert('❌ කරුණාකර පළමුව Log වන්න.');
-      return;
-    }
     setPulling(true);
     setStatus('exporting');
     setStatusMessage('📥 Cloud -> PC බාගත වෙමින් පවතී...');
@@ -465,9 +480,9 @@ export default function UserCloudBackup({ user: propUser }) {
         const map = new Map();
         for (const colName of schema.firestoreCols) {
           try {
-            const s1 = await getDocs(query(collection(db, colName), where('uid', '==', cleanUid)));
+            const s1 = await getDocs(query(collection(db, colName), where('uid', '==', rawUid)));
             s1.docs.forEach((d) => map.set(d.id, { ...d.data(), _firestoreCol: colName }));
-            const s2 = await getDocs(query(collection(db, colName), where('userId', '==', cleanUid)));
+            const s2 = await getDocs(query(collection(db, colName), where('userId', '==', rawUid)));
             s2.docs.forEach((d) => {
               if (!map.has(d.id)) map.set(d.id, { ...d.data(), _firestoreCol: colName });
             });
@@ -522,10 +537,6 @@ export default function UserCloudBackup({ user: propUser }) {
   };
 
   const handleSaveSingleJsonNow = async () => {
-    if (!cleanUid) {
-      alert('❌ කරුණාකර පළමුව Log වන්න.');
-      return;
-    }
     setSavingJson(true);
     setStatusMessage('💾 සියලුම Records තනි JSON ගොනුවට Hard Disk එකට Save වෙමින්...');
     try {
@@ -569,7 +580,6 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   };
 
-  // User Upgrade Contact Prompt
   const handleUpgradePrompt = () => {
     alert(
       `🔒 PRO CLOUD SYNC සක්‍රීය කරගැනීම:\n\n` +
@@ -578,7 +588,6 @@ export default function UserCloudBackup({ user: propUser }) {
     );
   };
 
-  // 👑 SUPER ADMIN: Grant Pro License to a Customer
   const handleAdminGrantPro = async (e) => {
     e.preventDefault();
     if (!targetEmail.trim()) {
@@ -617,7 +626,6 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   };
 
-  // 👑 SUPER ADMIN: Revoke Pro License
   const handleAdminRevokePro = async (subId, email) => {
     if (!window.confirm(`⚠️ ${email} ගිණුමේ Pro Cloud Sync අයිතිය අහෝසි (Revoke) කිරීමට අවශ්‍යද?`)) return;
 
@@ -650,11 +658,11 @@ export default function UserCloudBackup({ user: propUser }) {
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
           <span style={{ fontSize: '26px' }}>🗄️</span>
           <div>
-            <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '700' }}>Universal Backup - 3 Sources Viewer (v5.1)</h2>
+            <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '700' }}>Universal Backup - 3 Sources Viewer (v5.2)</h2>
             <div style={{ fontSize: '12px', color: '#93c5fd', marginTop: '4px' }}>
-              👤 {user?.email || (cleanUid ? cleanUid.slice(0, 8) : 'Not Logged In')}{' '}
-              <span style={{ background: cleanUid ? '#059669' : '#ef4444', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px' }}>
-                {cleanUid ? '🔒 Active Tenant' : '⚠️ Offline/Logged Out'}
+              👤 {user?.email || (cleanUid !== 'local_user' ? cleanUid.slice(0, 8) : 'Local / Offline User')}{' '}
+              <span style={{ background: rawUid ? '#059669' : '#0284c7', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px' }}>
+                {rawUid ? '🔒 Active Tenant' : '💻 Local Mode (Dual-Storage)'}
               </span>
               <span style={{ background: (planStatus.isPaid || isSuperAdmin) ? '#0284c7' : '#10b981', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px', fontWeight: 'bold' }}>
                 {(planStatus.isPaid || isSuperAdmin) ? '☁️ PRO TIER (Cloud Sync Active)' : '🛡️ FREE TIER (100% PC Dual-Storage)'}
@@ -705,7 +713,7 @@ export default function UserCloudBackup({ user: propUser }) {
             <strong style={{ color: '#fbbf24' }}>{jsonCounts?._total ?? 0}</strong>
           </div>
           <div style={{ fontSize: '11px', color: '#fde68a', wordBreak: 'break-all', marginBottom: '8px' }}>
-            {jsonCounts?._path || `WeerakkodiPOS_ALL_DATA_${cleanUid ? cleanUid.slice(0, 8) : 'guest'}.json`}
+            {jsonCounts?._path || `WeerakkodiPOS_ALL_DATA_${cleanUid.slice(0, 8)}.json`}
           </div>
           <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
             {SCHEMAS.map((s) => (
@@ -765,7 +773,7 @@ export default function UserCloudBackup({ user: propUser }) {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', marginBottom: '16px' }}>
         <button 
           onClick={handlePullCloudToPc} 
-          disabled={pulling || !cleanUid} 
+          disabled={pulling} 
           style={{ 
             padding: '14px', 
             borderRadius: '10px', 
@@ -779,10 +787,10 @@ export default function UserCloudBackup({ user: propUser }) {
         >
           {pulling ? '⏳ බාගත වෙමින්...' : (planStatus.isCloudEnabled || isSuperAdmin) ? '☁️ ➔ 💻 Pull Cloud to PC + JSON' : '🔒 Pull Cloud (Pro Only)'}
         </button>
-        <button onClick={handleSaveSingleJsonNow} disabled={savingJson || !cleanUid} style={{ padding: '14px', borderRadius: '10px', border: 'none', background: '#d97706', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}>
+        <button onClick={handleSaveSingleJsonNow} disabled={savingJson} style={{ padding: '14px', borderRadius: '10px', border: 'none', background: '#d97706', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}>
           {savingJson ? '⏳ Saving...' : '📄 Save ALL to Single JSON NOW'}
         </button>
-        <button onClick={() => fileInputRef.current?.click()} disabled={!cleanUid} style={{ padding: '14px', borderRadius: '10px', border: 'none', background: '#ea580c', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}>
+        <button onClick={() => fileInputRef.current?.click()} style={{ padding: '14px', borderRadius: '10px', border: 'none', background: '#ea580c', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}>
           📂 Restore JSON File
         </button>
       </div>
@@ -791,7 +799,7 @@ export default function UserCloudBackup({ user: propUser }) {
       <div style={{ padding: '12px 16px', background: 'rgba(255,255,255,0.05)', borderRadius: '12px', border: '1px dashed rgba(255,255,255,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
         <div>
           <div style={{ fontSize: '13px', fontWeight: '700', color: '#fbbf24' }}>
-            📄 Auto Single JSON: WeerakkodiPOS_ALL_DATA_{cleanUid ? cleanUid.slice(0, 8) : 'guest'}.json
+            📄 Auto Single JSON: WeerakkodiPOS_ALL_DATA_{cleanUid.slice(0, 8)}.json
           </div>
           <div style={{ fontSize: '11px', color: '#cbd5e1' }}>Storage Directory: {backupPath}</div>
         </div>
@@ -806,12 +814,9 @@ export default function UserCloudBackup({ user: propUser }) {
         </div>
       )}
 
-      {/* ════════════════════════════════════════════════════════════════════════ */}
-      {/* 👑 EXCLUSIVE SUPER ADMIN CONSOLE — wcpriyankara@gmail.com හට පමණක් පෙනේ */}
-      {/* ════════════════════════════════════════════════════════════════════════ */}
+      {/* 👑 SUPER ADMIN LICENSING CONSOLE */}
       {isSuperAdmin && (
         <div style={{ marginTop: '24px', background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)', border: '2px solid #38bdf8', borderRadius: '16px', padding: '24px', color: '#fff' }}>
-          
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid rgba(56,189,248,0.3)', paddingBottom: '14px', marginBottom: '18px' }}>
             <div>
               <h3 style={{ margin: 0, fontSize: '18px', color: '#38bdf8', display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -826,7 +831,6 @@ export default function UserCloudBackup({ user: propUser }) {
             </button>
           </div>
 
-          {/* Form to Grant Pro */}
           <form onSubmit={handleAdminGrantPro} style={{ background: 'rgba(255,255,255,0.05)', padding: '16px', borderRadius: '12px', marginBottom: '20px' }}>
             <h4 style={{ margin: '0 0 12px 0', fontSize: '14px', color: '#fbbf24' }}>
               ➕ නව පාරිභෝගිකයෙකුට Cloud Sync (Pro) සක්‍රීය කරන්න:
@@ -879,7 +883,6 @@ export default function UserCloudBackup({ user: propUser }) {
             </div>
           )}
 
-          {/* Subscribed Customers Table */}
           <h4 style={{ margin: '0 0 10px 0', fontSize: '14px', color: '#38bdf8' }}>
             📋 Pro License ලබාදී ඇති පාරිභෝගිකයන්:
           </h4>
