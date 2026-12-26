@@ -1,27 +1,28 @@
 'use client';
-// components/VehicleIncomeManager.jsx
+
 // ═══════════════════════════════════════════════════════════════════════════════
+// components/VehicleIncomeManager.jsx
 // v36.0 — Dual-Tier Architecture: Free (0% Firebase Quota) vs Pro Cloud Sync
 //        + Strict Multi-Tenant Data Isolation (Filtered by uid / userId)
 //        + Super Admin Bypass (wcpriyankara@gmail.com)
 //        + Local Dexie IndexedDB + Hard Disk JSON Auto-Mirroring (dexie-data-mutated)
 //        + POS-Style Searchable Vehicle Types + Quick Stock Refill + Cargo Picker
 // ═══════════════════════════════════════════════════════════════════════════════
+
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   collection, addDoc, updateDoc, doc, setDoc,
   onSnapshot, query, where, orderBy, getDoc,
   Timestamp, serverTimestamp, increment, writeBatch
 } from 'firebase/firestore';
-import { db } from '@/shared/firebase-config';
-import * as dexieModule from '@/shared/dexie-db';
-import { useUserAuth } from '@/context/UserContext';
+import { db, auth } from '@/firebaseConfig';
+import { getAuth, onAuthStateChanged } from 'firebase/auth';
+import { db as dexieDb } from '@/lib/dexieDb';
 import VehicleExpenseTab from './VehicleExpenseTab';
 import InvoiceOutputManager from './InvoiceOutputManager';
 
 // Safe Dexie Local DB instance getter
-const localDb = dexieModule.db || dexieModule.default || dexieModule;
-
+const localDb = dexieDb;
 const getTable = (tableName) => {
   try {
     if (localDb?.table) return localDb.table(tableName);
@@ -52,11 +53,12 @@ const generateLocalId = (prefix = 'id') =>
 
 // Strictly defined Super Admin & Pro checker
 const SUPER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
-const checkIsProUser = (user, userProfile) => {
+const checkIsProUser = (user, userProfile, planStatus) => {
   if (!user) return false;
   if (user.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) return true;
   if (userProfile?.role === 'super_admin' || userProfile?.role === 'admin') return true;
   if (userProfile?.isPro === true || userProfile?.subscriptionPlan === 'pro' || userProfile?.tier === 'pro') return true;
+  if (planStatus?.isCloudEnabled) return true;
   return false;
 };
 
@@ -340,12 +342,10 @@ function useLanguage() {
       const saved = localStorage.getItem('language');
       if (saved === 'en' || saved === 'si') setLang(saved);
     } catch {}
-
     const handleLangEvent = (e) => {
       const newLang = e.detail || 'si';
       if (newLang === 'si' || newLang === 'en') setLang(newLang);
     };
-
     const handleStorage = (e) => {
       if (e.key === 'language') {
         try {
@@ -354,7 +354,6 @@ function useLanguage() {
         } catch {}
       }
     };
-
     window.addEventListener('app-language-change', handleLangEvent);
     window.addEventListener('storage', handleStorage);
     return () => {
@@ -865,7 +864,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
   const [selectedSupplierId, setSelectedSupplierId] = useState('');
   const [selectedSupplier, setSelectedSupplier] = useState(null);
   const [saving, setSaving] = useState(false);
-
   const [supplierSearchQ, setSupplierSearchQ] = useState('');
   const [showSupplierDropdown, setShowSupplierDropdown] = useState(false);
   const [showAddNewSupplier, setShowAddNewSupplier] = useState(false);
@@ -898,7 +896,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
         }
       };
       loadDexieData();
-
       const handleMutation = (e) => {
         if (e.detail?.table === 'suppliers' || e.detail?.table === 'bankAccounts') {
           loadDexieData();
@@ -918,7 +915,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
         },
         (error) => console.warn("Firestore suppliers error:", error?.code)
       );
-
       const unsubBanks = onSnapshot(
         collection(db, `users/${user.uid}/bankAccounts`),
         (snap) => {
@@ -1004,7 +1000,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
         updatedAt: new Date().toISOString(),
         source: 'quick_purchase',
       };
-
       let newSupId = generateLocalId('sup');
       if (isPro && navigator.onLine) {
         const docRef = await addDoc(collection(db, 'suppliers'), {
@@ -1014,12 +1009,10 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
         });
         newSupId = docRef.id;
       }
-
       const newSup = { id: newSupId, ...payload };
       const supTable = getTable('suppliers');
       if (supTable) await supTable.put(newSup);
       notifyDataMutation('suppliers', 'add', newSup);
-
       setSelectedSupplierId(newSupId);
       setSelectedSupplier(newSup);
       setShowAddNewSupplier(false);
@@ -1038,14 +1031,12 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
     if (R2(qty) <= 0) return alert(t.validQtyErr);
     if (!selectedSupplierId) return alert(t.supplierErr);
     if (paymentMethod === 'bank' && !selectedBankId) return alert(t.bankAccErr);
-
     setSaving(true);
     try {
       const supplier = suppliers.find(s => s.id === selectedSupplierId);
       const selBank = bankAccounts.find(b => b.id === selectedBankId);
       const billNo = `PUR-QP-${Date.now().toString().slice(-5).toUpperCase()}`;
       const purchaseId = generateLocalId('pur');
-
       const purchasePayload = {
         id: purchaseId,
         uid: user.uid,
@@ -1214,7 +1205,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
             ...purchasePayload,
             createdAt: serverTimestamp(),
           });
-
           const itemRef = doc(db, 'items', item.id);
           batch.update(itemRef, {
             stock: increment(R2(qty)),
@@ -1224,7 +1214,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
             buyingNetPrice: R2(unitCost),
             updatedAt: serverTimestamp(),
           });
-
           if (balanceDue > 0.01) {
             const supRef = doc(db, 'suppliers', selectedSupplierId);
             batch.update(supRef, {
@@ -1233,7 +1222,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
               updatedAt: serverTimestamp(),
             });
           }
-
           if (paid > 0) {
             const paymentRef = doc(collection(db, 'payments'));
             batch.set(paymentRef, {
@@ -1250,7 +1238,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
               date: todayStr(),
               createdAt: serverTimestamp(),
             });
-
             if (paymentMethod === 'bank' && selectedBankId) {
               const bankRef = doc(db, `users/${user.uid}/bankAccounts`, selectedBankId);
               batch.update(bankRef, {
@@ -1270,7 +1257,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
                 createdAt: serverTimestamp(),
               });
             }
-
             const cashTxnRef = doc(collection(db, `users/${user.uid}/cashTransactions`));
             batch.set(cashTxnRef, {
               type: 'out',
@@ -1293,7 +1279,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
               uid: user.uid,
             });
           }
-
           await batch.commit();
         } catch (cloudErr) {
           console.warn('Pro cloud sync deferment:', cloudErr.message);
@@ -1314,7 +1299,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
   };
 
   if (!isOpen) return null;
-
   return (
     <div style={{ ...S.overlay, zIndex: 1100 }}>
       <div style={{ ...S.modal, maxWidth: 520 }}>
@@ -1332,7 +1316,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
           </div>
           <div ref={supplierRef} style={{ position: 'relative' }}>
             <label style={S.label}>🏪 {t.supplier} *</label>
-
             {selectedSupplier ? (
               <div style={{
                 padding: 12, borderRadius: 12, border: '2px solid #10b981',
@@ -1736,7 +1719,6 @@ function AddNewCustomerInline({ uid, isPro, initialName, initialPhone, onSaved, 
         updatedAt: new Date().toISOString(),
         source: 'vehicleTrip',
       };
-
       let newCustId = generateLocalId('cust');
       if (isPro && navigator.onLine) {
         const docRef = await addDoc(collection(db, 'customers'), {
@@ -1746,12 +1728,10 @@ function AddNewCustomerInline({ uid, isPro, initialName, initialPhone, onSaved, 
         });
         newCustId = docRef.id;
       }
-
       const savedCust = { id: newCustId, ...customerData };
       const custTable = getTable('customers');
       if (custTable) await custTable.put(savedCust);
       notifyDataMutation('customers', 'add', savedCust);
-
       onSaved(savedCust);
     } catch (e) {
       console.error('Save customer error:', e);
@@ -1794,7 +1774,6 @@ function CustomerSearch({ uid, isPro, value, onChange, placeholder, t }) {
 
   useEffect(() => {
     if (!uid) return;
-
     if (!isPro) {
       // Free User: strictly local Dexie
       const loadDexieCustomers = async () => {
@@ -1805,7 +1784,6 @@ function CustomerSearch({ uid, isPro, value, onChange, placeholder, t }) {
         }
       };
       loadDexieCustomers();
-
       const handleMutation = (e) => {
         if (e.detail?.table === 'customers') loadDexieCustomers();
       };
@@ -1925,7 +1903,6 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
     isActive: true
   });
   const [saving, setSaving] = useState(false);
-
   const [typeSearchQ, setTypeSearchQ] = useState('');
   const [showTypeDropdown, setShowTypeDropdown] = useState(false);
   const typeDropdownRef = useRef(null);
@@ -2007,15 +1984,12 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
         userId: uid,
         updatedAt: new Date().toISOString(),
       };
-
       const vehTable = getTable('vehicles');
-
       if (vehicle?.id) {
         // Update existing vehicle
         const updatedVeh = { ...vehicle, ...payload };
         if (vehTable) await vehTable.put(updatedVeh);
         notifyDataMutation('vehicles', 'update', updatedVeh);
-
         if (isPro && navigator.onLine) {
           await updateDoc(doc(db, `${basePath}/vehicles`, vehicle.id), {
             ...form,
@@ -2035,12 +2009,10 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
           });
           newVehId = docRef.id;
         }
-
         const newVeh = { id: newVehId, ...payload, createdAt: new Date().toISOString() };
         if (vehTable) await vehTable.put(newVeh);
         notifyDataMutation('vehicles', 'add', newVeh);
       }
-
       onSaved?.();
       onClose();
     } catch (e) {
@@ -2065,7 +2037,6 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
               <label style={S.label}>{t.vehicleNo} *</label>
               <input value={form.vehicleNo} onChange={(e) => setForm((p) => ({ ...p, vehicleNo: e.target.value.toUpperCase() }))} style={S.input} placeholder="ABC-1234" disabled={!!vehicle} />
             </div>
-
             <div ref={typeDropdownRef} style={{ position: 'relative' }}>
               <label style={S.label}>{t.vehicleType}</label>
               <div
@@ -2078,7 +2049,6 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
                 <span>{displayTypeLabel}</span>
                 <span style={{ fontSize: 10, color: '#94a3b8' }}>{showTypeDropdown ? '▲' : '▼'}</span>
               </div>
-
               {showTypeDropdown && (
                 <div style={{
                   position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 100,
@@ -2094,7 +2064,6 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
                       style={{ ...S.input, padding: '8px 10px', fontSize: 13 }}
                     />
                   </div>
-
                   <div style={{ maxHeight: 200, overflowY: 'auto' }}>
                     {filteredTypes.map(opt => (
                       <div
@@ -2111,7 +2080,6 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
                         {opt.label}
                       </div>
                     ))}
-
                     {typeSearchQ.trim() && !exactMatchExists && (
                       <div
                         onClick={() => {
@@ -2135,7 +2103,6 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
               )}
             </div>
           </div>
-
           <div style={S.grid2}>
             <div>
               <label style={S.label}>{t.driverName}</label>
@@ -2197,7 +2164,6 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
   // Fetch Items: Free -> Dexie only, Pro -> Firestore
   useEffect(() => {
     if (!uid) return;
-
     if (!isPro) {
       const loadDexieItems = async () => {
         const table = getTable('items');
@@ -2207,7 +2173,6 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
         }
       };
       loadDexieItems();
-
       const handleMutation = (e) => {
         if (e.detail?.table === 'items') loadDexieItems();
       };
@@ -2276,7 +2241,6 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
     try {
       const vehicle = vehicles.find((v) => v.id === form.vehicleId);
       const tripId = generateLocalId('trp');
-
       const tripData = {
         id: tripId,
         uid,
@@ -2367,7 +2331,6 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
             notifyDataMutation('customers', 'update', updatedCust);
           }
         }
-
         const txnTable = getTable('customerTransactions');
         if (txnTable) {
           const txnCredit = {
@@ -2378,7 +2341,6 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
           };
           await txnTable.put(txnCredit);
           notifyDataMutation('customerTransactions', 'add', txnCredit);
-
           if (paid > 0) {
             const txnPay = {
               id: generateLocalId('ctxn_pay'),
@@ -2721,9 +2683,23 @@ function ReportsTab({ trips, vehicles, t, lang }) {
 /* ═══════════════════════════════════════════════════════════════
    14. MAIN COMPONENT EXPORT (Dual-Tier Free 0% vs Pro)
    ═══════════════════════════════════════════════════════════════ */
-export default function VehicleIncomeManager() {
-  const { user, userProfile } = useUserAuth();
+export default function VehicleIncomeManager({ user: propUser, userProfile: propUserProfile, planStatus: propPlanStatus }) {
+  const [firebaseUser, setFirebaseUser] = useState(propUser || null);
+  const [authChecking, setAuthChecking] = useState(!propUser);
   const { lang, t } = useLanguage();
+
+  useEffect(() => {
+    const activeAuth = auth || getAuth();
+    const unsub = onAuthStateChanged(activeAuth, (u) => {
+      setFirebaseUser(u);
+      setAuthChecking(false);
+    });
+    return () => unsub();
+  }, []);
+
+  const user = propUser || firebaseUser || (auth ? auth.currentUser : null);
+  const userProfile = propUserProfile || null;
+  const planStatus = propPlanStatus || null;
 
   const [activeTab, setActiveTab] = useState('income');
   const [vehicles, setVehicles] = useState([]);
@@ -2737,7 +2713,7 @@ export default function VehicleIncomeManager() {
   const [sortBy, setSortBy] = useState('dateDesc');
   const [payFilter, setPayFilter] = useState('all');
 
-  const isPro = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
+  const isPro = useMemo(() => checkIsProUser(user, userProfile, planStatus), [user, userProfile, planStatus]);
   const basePath = useMemo(() => (user ? `users/${user.uid}` : null), [user]);
 
   // Dual-Tier Data Sync: Free -> Dexie only, Pro -> Firestore Sync
@@ -2832,6 +2808,10 @@ export default function VehicleIncomeManager() {
     { key: 'vehicles', icon: '🚗', label: t.vehicles },
     { key: 'reports', icon: '📊', label: t.reports },
   ];
+
+  if (authChecking) {
+    return <div style={{ padding: 40, textAlign: 'center' }}>⏳ Loading...</div>;
+  }
 
   return (
     <div style={S.container}>
