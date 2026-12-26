@@ -11,7 +11,6 @@ import {
 } from 'firebase/firestore';
 import { db, auth } from '../../firebaseConfig';
 import localDb from '@/lib/dexieDb';
-import { useAuth } from '@/context/AuthContext';
 import { T } from './translations';
 import { S } from './styles';
 import {
@@ -27,7 +26,6 @@ import {
 } from './utils';
 import ContactPickerModal from './ContactPickerModal';
 
-// Helper: Safe Dexie Table selector
 const getDexieTable = (dbInstance, tableName) => {
   if (!dbInstance) return null;
   try {
@@ -41,7 +39,6 @@ const getDexieTable = (dbInstance, tableName) => {
   return null;
 };
 
-// Helper: Dispatch mutation event to mirror data to master JSON on PC Hard Disk
 const notifyDexieMutated = (tableName, detail = {}) => {
   if (typeof window !== 'undefined') {
     try {
@@ -68,10 +65,8 @@ export default function CustomerPicker({
 }) {
   const t = T[lang] || T.si;
 
-  // Authentication & Tier Detection
-  const authContext = useAuth?.() || {};
-  const activeUser = propUser || authContext.user || auth?.currentUser || null;
-  const activeProfile = propUserProfile || authContext.userProfile || null;
+  const activeUser = propUser || auth?.currentUser || null;
+  const activeProfile = propUserProfile || null;
 
   const checkIsProUser = (u, p) => {
     if (propIsPro !== undefined && propIsPro !== null) return Boolean(propIsPro);
@@ -104,7 +99,6 @@ export default function CustomerPicker({
   const vcfRef = useRef(null);
   const supportsNative = useMemo(() => hasNativeContacts(), []);
 
-  // Fetch local customers from Dexie (Strict Multi-tenant isolation)
   const loadLocalCustomers = useCallback(async () => {
     if (!cleanUid) return;
     try {
@@ -122,17 +116,13 @@ export default function CustomerPicker({
     }
   }, [cleanUid]);
 
-  // Load Customers: Free (Dexie Only) vs Pro (Cloud onSnapshot + Dexie Cache)
   useEffect(() => {
     if (!cleanUid) return;
 
-    // Load local Dexie data first
     loadLocalCustomers();
 
-    // FREE TIER: 0% Firestore reads/snapshots
     if (!isPro) return;
 
-    // PRO TIER: Cloud sync with strict multi-tenant query
     let unsubscribe = () => {};
     try {
       const q = query(collection(db, 'customers'), where('uid', '==', cleanUid));
@@ -143,7 +133,6 @@ export default function CustomerPicker({
           docs.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
           setCustomers(docs);
 
-          // Update local Dexie cache
           try {
             const custTable = getDexieTable(localDb, 'customers');
             if (custTable && docs.length > 0) {
@@ -166,7 +155,6 @@ export default function CustomerPicker({
     return () => unsubscribe();
   }, [cleanUid, isPro, loadLocalCustomers]);
 
-  // Listen to Dexie mutations (e.g., when BillModal modifies balance)
   useEffect(() => {
     const handleDexieMutated = (e) => {
       if (e.detail?.table === 'customers') {
@@ -179,7 +167,6 @@ export default function CustomerPicker({
     }
   }, [loadLocalCustomers]);
 
-  // Close on outside click
   useEffect(() => {
     const h = (e) => {
       if (ref.current && !ref.current.contains(e.target)) {
@@ -191,7 +178,6 @@ export default function CustomerPicker({
     return () => document.removeEventListener('mousedown', h);
   }, []);
 
-  // Sync selected customer
   useEffect(() => {
     if (value && customers.length) {
       const f = customers.find((c) => (c.name || '').toLowerCase() === String(value).toLowerCase());
@@ -303,7 +289,6 @@ export default function CustomerPicker({
     [applyContact]
   );
 
-  // Handle Add Customer (Free = Dexie only, Pro = Dexie + Firestore)
   const handleAdd = async () => {
     if (!newName.trim() || !cleanUid) return;
     setAdding(true);
@@ -327,14 +312,12 @@ export default function CustomerPicker({
         updatedAt: nowIso,
       };
 
-      // 1. Local Dexie Storage (0% Firebase Quota)
       const custTable = getDexieTable(localDb, 'customers');
       if (custTable) {
         await custTable.put(createdCustomer);
         notifyDexieMutated('customers', { action: 'create', id: localId });
       }
 
-      // 2. Pro Tier Cloud Sync
       if (isPro) {
         try {
           const docRef = await addDoc(collection(db, 'customers'), {
@@ -365,7 +348,6 @@ export default function CustomerPicker({
         }
       }
 
-      // Update state & notify parent
       setCustomers((prev) => [
         ...prev.filter((c) => c.id !== localId && c.id !== createdCustomer.id),
         createdCustomer,
@@ -420,7 +402,6 @@ export default function CustomerPicker({
     setShowAdd(true);
   };
 
-  // Add Form Sub-component
   const AddForm = () => (
     <div
       style={{
@@ -602,7 +583,6 @@ export default function CustomerPicker({
         onChange={handleVCF}
       />
 
-      {/* Selected customer card */}
       {value && sel ? (
         <div
           style={{
@@ -848,7 +828,6 @@ export default function CustomerPicker({
         </>
       )}
 
-      {/* Dropdown list */}
       {open && !value && (
         <div
           style={{

@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useState, useMemo } from 'react';
-import { useAuth } from '@/context/AuthContext';
 import { auth } from '../../firebaseConfig';
 import { nn, fmt, todayStr, getWeekStart, getMonthStart } from './utils';
 import { PAY_OPTIONS } from './constants';
@@ -18,10 +17,8 @@ export default function HistoryTab({
   userProfile: propUserProfile,
   isPro: propIsPro,
 }) {
-  // Authentication & Tier Identification
-  const authContext = useAuth?.() || {};
-  const activeUser = propUser || authContext.user || auth?.currentUser || null;
-  const activeProfile = propUserProfile || authContext.userProfile || null;
+  const activeUser = propUser || auth?.currentUser || null;
+  const activeProfile = propUserProfile || null;
 
   const checkIsProUser = (u, p) => {
     if (propIsPro !== undefined && propIsPro !== null) return Boolean(propIsPro);
@@ -61,7 +58,6 @@ export default function HistoryTab({
     }
   };
 
-  // Strict Tenant Isolation of entries
   const userEntries = useMemo(() => {
     if (!cleanUid) return entries;
     return entries.filter((e) => {
@@ -134,7 +130,6 @@ export default function HistoryTab({
 
   return (
     <div>
-      {/* Tier & Storage Status Banner */}
       <div
         style={{
           display: 'flex',
@@ -158,7 +153,6 @@ export default function HistoryTab({
         </span>
       </div>
 
-      {/* Filters */}
       <div
         style={{
           background: 'white',
@@ -307,7 +301,6 @@ export default function HistoryTab({
         )}
       </div>
 
-      {/* Summary Row */}
       <div
         className="prod-summary-grid"
         style={{
@@ -345,7 +338,6 @@ export default function HistoryTab({
         ))}
       </div>
 
-      {/* Entries List */}
       {!filtered.length ? (
         <div style={{ textAlign: 'center', padding: 50, color: '#94a3b8' }}>
           📭 {t.noData}
@@ -364,7 +356,6 @@ export default function HistoryTab({
                 overflow: 'hidden',
               }}
             >
-              {/* Header row */}
               <div
                 onClick={() => setExpanded(isO ? null : e.id)}
                 style={{
@@ -506,7 +497,6 @@ export default function HistoryTab({
                 </div>
               </div>
 
-              {/* Expanded detail */}
               {isO && (
                 <div
                   style={{
