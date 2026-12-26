@@ -1,387 +1,302 @@
-'use client';
+"use client";
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { useAuth } from '@/context/AuthContext';
-import { auth } from '../../firebaseConfig';
-import localDb from '@/lib/dexieDb';
-import { T } from './translations';
+import React, { useState, useEffect, useRef } from "react";
 import {
-  getDocStock,
-  getItemImg,
-  getSinhala,
-  getRack,
-  getBaseUnit,
-  onImgErr,
-  fmt,
-  nn,
-} from './utils';
-import StockBadge from './StockBadge';
+  Search,
+  Package,
+  Plus,
+  AlertTriangle,
+  Check,
+  Tag,
+  ChevronDown,
+  Layers,
+  X
+} from "lucide-react";
+import { db } from "@/lib/dexieDb";
+import { auth, firestore } from "@/firebaseConfig";
+import { onAuthStateChanged } from "firebase/auth";
+import { collection, query, where, getDocs } from "firebase/firestore";
 
-// Helper: Safe Dexie table selector
-const getDexieTable = (dbInstance, tableName) => {
-  if (!dbInstance) return null;
-  try {
-    if (dbInstance[tableName]) return dbInstance[tableName];
-    if (typeof dbInstance.table === 'function') {
-      return dbInstance.table(tableName);
-    }
-  } catch {
-    return null;
-  }
-  return null;
-};
+const SUPER_ADMIN_EMAIL = "wcpriyankara@gmail.com";
 
 export default function ItemPicker({
-  lang,
   value,
-  items: propItems,
-  onChange,
-  onItemSelect,
-  stockControlEnabled = true,
-  uid: propUid,
-  user: propUser,
-  userProfile: propUserProfile,
-  isPro: propIsPro,
+  onSelect,
+  placeholder = "Search and select raw material or item...",
+  itemType = "all", // 'all' | 'raw_material' | 'finished_good' | 'packing'
+  disabled = false,
+  onAddNew = null,
+  activeUid = null,
 }) {
-  const t = T[lang] || T.si;
+  const [items, setItems] = useState([]);
+  const [searchTerm, setSearchTerm] = useState("");
+  const [isOpen, setIsOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [isPro, setIsPro] = useState(false);
+  const dropdownRef = useRef(null);
 
   // Authentication & Tier Detection
-  const authContext = useAuth?.() || {};
-  const activeUser = propUser || authContext.user || auth?.currentUser || null;
-  const activeProfile = propUserProfile || authContext.userProfile || null;
-
-  const checkIsProUser = (u, p, explicitIsPro) => {
-    if (explicitIsPro !== undefined && explicitIsPro !== null) return Boolean(explicitIsPro);
-    const email = (u?.email || p?.email || '').toLowerCase().trim();
-    if (email === 'wcpriyankara@gmail.com') return true;
-    if (p?.role === 'super_admin' || u?.role === 'super_admin') return true;
-    if (p?.isPro === true || u?.isPro === true) return true;
-    if (p?.subscriptionPlan === 'pro' || u?.subscriptionPlan === 'pro') return true;
-    return false;
-  };
-
-  const isPro = checkIsProUser(activeUser, activeProfile, propIsPro);
-  const cleanUid = (propUid || activeUser?.uid || '').trim();
-
-  const [open, setOpen] = useState(false);
-  const [s, setS] = useState(value || '');
-  const [localItems, setLocalItems] = useState([]);
-  const r = useRef(null);
-
   useEffect(() => {
-    setS(value || '');
-  }, [value]);
-
-  // Fallback: If propItems is empty or not passed, load from local Dexie IndexedDB (0% Cloud Quota)
-  useEffect(() => {
-    if (Array.isArray(propItems) && propItems.length > 0) return;
-    if (!cleanUid) return;
-
-    let isMounted = true;
-    const loadFromDexie = async () => {
-      try {
-        const itemsTable = getDexieTable(localDb, 'items');
-        if (itemsTable) {
-          const all = await itemsTable.toArray();
-          const userItems = all.filter((i) => {
-            const u = i.uid || i.userId || '';
-            return !u || u === cleanUid;
-          });
-          if (isMounted) setLocalItems(userItems);
-        }
-      } catch (err) {
-        console.warn('[ItemPicker] Dexie fetch items error:', err);
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        setCurrentUser(user);
+        const email = (user.email || "").toLowerCase().trim();
+        setIsPro(email === SUPER_ADMIN_EMAIL.toLowerCase());
+      } else {
+        setCurrentUser(null);
+        setIsPro(false);
       }
-    };
+    });
 
-    loadFromDexie();
-
-    const handleDataMutated = (e) => {
-      if (e.detail?.table === 'items') {
-        loadFromDexie();
-      }
-    };
-
-    if (typeof window !== 'undefined') {
-      window.addEventListener('dexie-data-mutated', handleDataMutated);
-      return () => {
-        isMounted = false;
-        window.removeEventListener('dexie-data-mutated', handleDataMutated);
-      };
-    }
-  }, [propItems, cleanUid]);
-
-  // Close dropdown on outside click
-  useEffect(() => {
-    const h = (e) => {
-      if (r.current && !r.current.contains(e.target)) setOpen(false);
-    };
-    document.addEventListener('mousedown', h);
-    return () => document.removeEventListener('mousedown', h);
+    return () => unsubscribe();
   }, []);
 
-  // Strict multi-tenant isolation
-  const activeItemList = useMemo(() => {
-    const sourceList = Array.isArray(propItems) && propItems.length > 0 ? propItems : localItems;
-    if (!cleanUid) return sourceList;
-    return sourceList.filter((item) => {
-      const itemUid = item.uid || item.userId || '';
-      return !itemUid || itemUid === cleanUid;
-    });
-  }, [propItems, localItems, cleanUid]);
+  const tenantId = activeUid || currentUser?.uid;
 
-  const filtered = useMemo(() => {
-    const q = (s || '').toLowerCase().trim();
-    if (!q) return activeItemList.slice(0, 30);
-    return activeItemList
-      .filter((i) => {
-        const x = [i.name, getSinhala(i), i.itemCode, i.barcode, getRack(i)]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        return q.split(/\s+/).every((w) => x.includes(w));
-      })
-      .slice(0, 50);
-  }, [activeItemList, s]);
+  // Load items scoped to active tenant
+  const loadTenantItems = async () => {
+    if (!tenantId) return;
+    setLoading(true);
+    try {
+      // 1. Always load from local Dexie IndexedDB (0% Firebase quota drain)
+      let localItems = await db.items
+        ?.where("tenantId")
+        .equals(tenantId)
+        .toArray()
+        .catch(() => []);
+
+      if (!localItems || localItems.length === 0) {
+        // Fallback check by userId column
+        localItems = await db.items
+          ?.where("userId")
+          .equals(tenantId)
+          .toArray()
+          .catch(() => []);
+      }
+
+      // Filter by itemType if specified
+      let filtered = localItems || [];
+      if (itemType && itemType !== "all") {
+        filtered = filtered.filter(
+          (it) =>
+            it.type === itemType ||
+            it.category?.toLowerCase() === itemType.toLowerCase() ||
+            (itemType === "raw_material" && (it.isRawMaterial || it.category === "Raw Material")) ||
+            (itemType === "finished_good" && (it.isFinishedGood || it.category === "Finished Goods"))
+        );
+      }
+
+      setItems(filtered);
+
+      // 2. If Pro / Super Admin and local items empty, fetch from Firestore cloud
+      if (filtered.length === 0 && isPro) {
+        try {
+          const q = query(
+            collection(firestore, "items"),
+            where("userId", "==", tenantId)
+          );
+          const snap = await getDocs(q);
+          const cloudItems = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+
+          let filteredCloud = cloudItems;
+          if (itemType && itemType !== "all") {
+            filteredCloud = filteredCloud.filter(
+              (it) =>
+                it.type === itemType ||
+                it.category?.toLowerCase() === itemType.toLowerCase() ||
+                (itemType === "raw_material" && (it.isRawMaterial || it.category === "Raw Material")) ||
+                (itemType === "finished_good" && (it.isFinishedGood || it.category === "Finished Goods"))
+            );
+          }
+
+          setItems(filteredCloud);
+
+          // Cache cloud items to local Dexie
+          for (const item of cloudItems) {
+            await db.items?.put({ ...item, tenantId }).catch(() => {});
+          }
+        } catch (err) {
+          console.warn("Pro cloud items sync skipped or failed:", err);
+        }
+      }
+    } catch (err) {
+      console.error("Error loading items in ItemPicker:", err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadTenantItems();
+
+    // Listen for Dexie mutation events
+    const handleMutation = () => loadTenantItems();
+    window.addEventListener("dexie-data-mutated", handleMutation);
+    return () => window.removeEventListener("dexie-data-mutated", handleMutation);
+  }, [tenantId, itemType, isPro]);
+
+  // Click outside listener
+  useEffect(() => {
+    const handleClickOutside = (event) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(event.target)) {
+        setIsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  const filteredItems = items.filter((item) => {
+    const term = searchTerm.toLowerCase();
+    const name = (item.name || item.itemName || "").toLowerCase();
+    const code = (item.code || item.sku || "").toLowerCase();
+    const category = (item.category || "").toLowerCase();
+    return name.includes(term) || code.includes(term) || category.includes(term);
+  });
+
+  const selectedItem = items.find((i) => i.id === value || i.name === value);
 
   return (
-    <div ref={r} style={{ position: 'relative', width: '100%' }}>
-      <div style={{ position: 'relative' }}>
-        <input
-          value={s}
-          onChange={(e) => {
-            const val = e.target.value;
-            setS(val);
-            onChange?.(val);
-            setOpen(true);
-          }}
-          onFocus={() => setOpen(true)}
-          placeholder={t.searchItem || 'Search...'}
-          style={{
-            width: '100%',
-            padding: '12px 14px 12px 38px',
-            borderRadius: 10,
-            border: '2px solid #e2e8f0',
-            fontSize: 14,
-            boxSizing: 'border-box',
-            background: open ? 'white' : '#f8fafc',
-          }}
-        />
-        <span
-          style={{
-            position: 'absolute',
-            left: 12,
-            top: '50%',
-            transform: 'translateY(-50%)',
-            fontSize: 16,
-            pointerEvents: 'none',
-          }}
-        >
-          🔍
-        </span>
-        {s && (
-          <button
-            type="button"
-            onClick={() => {
-              setS('');
-              onChange?.('');
-            }}
-            style={{
-              position: 'absolute',
-              right: 10,
-              top: '50%',
-              transform: 'translateY(-50%)',
-              background: 'none',
-              border: 'none',
-              color: '#94a3b8',
-              cursor: 'pointer',
-              fontSize: 16,
-            }}
-          >
-            ✕
-          </button>
-        )}
-      </div>
-
-      {open && filtered.length > 0 && (
-        <div
-          style={{
-            position: 'absolute',
-            top: '100%',
-            left: 0,
-            right: 0,
-            background: 'white',
-            border: '1px solid #cbd5e1',
-            borderRadius: 10,
-            zIndex: 500,
-            maxHeight: 360,
-            overflowY: 'auto',
-            boxShadow: '0 10px 40px rgba(0,0,0,0.15)',
-            marginTop: 6,
-          }}
-        >
-          <div
-            style={{
-              position: 'sticky',
-              top: 0,
-              zIndex: 2,
-              padding: '8px 12px',
-              background: '#f8fafc',
-              borderBottom: '1px solid #e2e8f0',
-              fontSize: 12,
-              color: '#64748b',
-              fontWeight: 600,
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-            }}
-          >
-            <span>🔍 {filtered.length}</span>
-            <span style={{ fontSize: 11, color: isPro ? '#16a34a' : '#64748b' }}>
-              {isPro ? '☁️ Pro Cloud' : '💻 PC Offline'}
-            </span>
+    <div className="relative w-full" ref={dropdownRef}>
+      {/* Selector Trigger Input */}
+      <div
+        onClick={() => !disabled && setIsOpen(!isOpen)}
+        className={`w-full flex items-center justify-between px-3 py-2 bg-white border rounded-lg cursor-pointer transition text-xs ${
+          disabled
+            ? "bg-slate-100 border-slate-200 cursor-not-allowed opacity-75"
+            : isOpen
+            ? "border-blue-500 ring-2 ring-blue-100 shadow-sm"
+            : "border-slate-300 hover:border-slate-400"
+        }`}
+      >
+        <div className="flex items-center gap-2 overflow-hidden">
+          <Package className="w-4 h-4 text-slate-400 shrink-0" />
+          {selectedItem ? (
+            <div className="truncate">
+              <span className="font-semibold text-slate-800">{selectedItem.name || selectedItem.itemName}</span>
+              <span className="text-[11px] text-slate-500 ml-1.5 font-normal">
+                ({selectedItem.unit || "units"} &bull; Cost: LKR {Number(selectedItem.unitCost || selectedItem.costPrice || 0).toFixed(2)})
+              </span>
+            </div>
+          ) : (
+            <span className="text-slate-400 truncate">{placeholder}</span>
+          )}
+        </div>
+        <div className="flex items-center gap-1">
+          {selectedItem && (
             <button
               type="button"
-              onClick={() => setOpen(false)}
-              style={{
-                background: 'none',
-                border: 'none',
-                fontSize: 16,
-                color: '#94a3b8',
-                cursor: 'pointer',
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelect(null);
               }}
+              className="p-1 text-slate-400 hover:text-slate-600 rounded"
             >
-              ✕
+              <X className="w-3.5 h-3.5" />
             </button>
+          )}
+          <ChevronDown className={`w-4 h-4 text-slate-400 transition-transform ${isOpen ? "rotate-180" : ""}`} />
+        </div>
+      </div>
+
+      {/* Dropdown Menu */}
+      {isOpen && (
+        <div className="absolute z-50 mt-1 w-full bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden text-xs">
+          {/* Search box inside dropdown */}
+          <div className="p-2 border-b border-slate-100 bg-slate-50">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-slate-400" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Type name, barcode or SKU..."
+                className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                autoFocus
+              />
+            </div>
           </div>
 
-          {filtered.map((i) => {
-            const stock = getDocStock(i);
-            const isOut = stock <= 0;
-            const op = parseFloat(i.sellingPriceRetail || i.buyingPrice || i.price || 0);
-            const disc = parseFloat(i.retailDiscount || i.discount || 0);
-            const yp = disc > 0 ? op - (op * disc) / 100 : op;
+          {/* List items */}
+          <div className="max-h-60 overflow-y-auto divide-y divide-slate-100">
+            {loading ? (
+              <div className="p-4 text-center text-slate-400">Loading catalog items...</div>
+            ) : filteredItems.length > 0 ? (
+              filteredItems.map((item) => {
+                const stockQty = Number(item.stockQty ?? item.quantity ?? item.currentStock ?? 0);
+                const isLow = stockQty <= (Number(item.minStock) || 5);
+                const isSelected = selectedItem?.id === item.id;
 
-            return (
-              <div
-                key={i.id}
-                onClick={() => {
-                  if (stockControlEnabled && isOut) return;
-                  setS(i.name);
-                  setOpen(false);
-                  onItemSelect?.(i);
-                }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 10,
-                  padding: '10px 14px',
-                  cursor: stockControlEnabled && isOut ? 'not-allowed' : 'pointer',
-                  borderBottom: '1px solid #f1f5f9',
-                  opacity: stockControlEnabled && isOut ? 0.55 : 1,
-                  background: stockControlEnabled && isOut ? '#fef2f2' : 'white',
-                }}
-                onMouseEnter={(e) => {
-                  if (!(stockControlEnabled && isOut)) e.currentTarget.style.background = '#f0f9ff';
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.background =
-                    stockControlEnabled && isOut ? '#fef2f2' : 'white';
-                }}
-              >
-                <img
-                  src={getItemImg(i)}
-                  alt=""
-                  onError={onImgErr}
-                  style={{
-                    width: 44,
-                    height: 44,
-                    borderRadius: 8,
-                    objectFit: 'cover',
-                    border: '1px solid #e2e8f0',
-                    flexShrink: 0,
-                  }}
-                />
-                <div style={{ flex: 1, minWidth: 0 }}>
+                return (
                   <div
-                    style={{
-                      fontWeight: 800,
-                      fontSize: 14,
-                      color: '#1e293b',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
+                    key={item.id}
+                    onClick={() => {
+                      onSelect(item);
+                      setIsOpen(false);
+                      setSearchTerm("");
                     }}
+                    className={`flex items-center justify-between p-2.5 cursor-pointer transition ${
+                      isSelected ? "bg-blue-50 font-medium" : "hover:bg-slate-50"
+                    }`}
                   >
-                    {i.name}
-                    {getSinhala(i) && (
-                      <span
-                        style={{
-                          color: '#64748b',
-                          fontWeight: 600,
-                          marginLeft: 6,
-                          fontSize: 12,
-                        }}
-                      >
-                        {getSinhala(i)}
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
-                    {i.itemCode && (
-                      <span style={{ fontSize: 11, color: '#94a3b8', fontWeight: 600 }}>
-                        #{i.itemCode}
-                      </span>
-                    )}
-                    {getRack(i) && (
-                      <span style={{ fontSize: 11, color: '#8b5cf6', fontWeight: 700 }}>
-                        📍{getRack(i)}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                  <div style={{ fontWeight: 900, color: '#16a34a', fontSize: 15 }}>
-                    Rs.{fmt(yp)}
-                  </div>
-                  <StockBadge stock={stock} uom={getBaseUnit(i)} />
-                </div>
-                <span
-                  style={{
-                    fontSize: 20,
-                    color: isOut ? '#fca5a5' : '#cbd5e1',
-                    flexShrink: 0,
-                    marginLeft: 4,
-                  }}
-                >
-                  {isOut ? '⛔' : '＋'}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      )}
+                    <div className="flex flex-col gap-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-slate-800">{item.name || item.itemName}</span>
+                        {item.code && (
+                          <span className="px-1.5 py-0.2 bg-slate-100 text-slate-600 rounded text-[10px]">
+                            {item.code}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-500 flex items-center gap-2">
+                        <span>Cost: LKR {Number(item.unitCost || item.costPrice || 0).toFixed(2)}</span>
+                        <span>&bull;</span>
+                        <span>Price: LKR {Number(item.unitPrice || item.salePrice || 0).toFixed(2)}</span>
+                        {item.unit && <span>({item.unit})</span>}
+                      </div>
+                    </div>
 
-      {open && filtered.length === 0 && (
-        <div
-          style={{
-            position: 'absolute',
-            top: '100%',
-            left: 0,
-            right: 0,
-            background: 'white',
-            border: '1px solid #fecaca',
-            borderRadius: 8,
-            zIndex: 500,
-            padding: 16,
-            textAlign: 'center',
-            color: '#dc2626',
-            fontWeight: 'bold',
-            boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
-            marginTop: 4,
-          }}
-        >
-          🔍 &quot;{s}&quot; {lang === 'si' ? 'සඳහා ප්‍රතිඵල නැත' : 'not found'}
+                    <div className="text-right">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold ${
+                          stockQty <= 0
+                            ? "bg-rose-100 text-rose-700"
+                            : isLow
+                            ? "bg-amber-100 text-amber-800"
+                            : "bg-emerald-100 text-emerald-800"
+                        }`}
+                      >
+                        {stockQty} {item.unit || "units"}
+                      </span>
+                      {isSelected && <Check className="w-3.5 h-3.5 text-blue-600 inline ml-1.5" />}
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="p-4 text-center text-slate-400">
+                <p>No matching items found.</p>
+              </div>
+            )}
+          </div>
+
+          {/* Quick Add Footer button if callback provided */}
+          {onAddNew && (
+            <div className="p-2 border-t border-slate-100 bg-slate-50">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsOpen(false);
+                  onAddNew();
+                }}
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Create New Output Type / Item
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
