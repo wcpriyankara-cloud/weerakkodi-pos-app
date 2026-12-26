@@ -2,10 +2,10 @@
 
 // ═══════════════════════════════════════════════════════════════
 // src/components/Suppliers.jsx
-// v3.0 — Strict Multi-Tenant Data Isolation + Dual-Tier Architecture
-// Free: 0% Firebase Quota (Dexie LocalDB + Master JSON)
+// v3.1 — Strict Multi-Tenant Data Isolation + Dual-Tier Architecture
+// Free: 0% Firebase Quota (Dexie LocalDB + Master JSON via dexie-data-mutated)
 // Pro & Super Admin (wcpriyankara@gmail.com): Live Cloud Sync
-// ═══════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════
 
 import React, {
   useState, useEffect, useRef, useCallback, useMemo, memo
@@ -13,14 +13,31 @@ import React, {
 import { useRouter } from "next/navigation";
 import { db, auth } from "@/lib/firebase";
 import { getAuth, onAuthStateChanged } from "firebase/auth";
-import { localDb, ensureDbOpen } from "@/lib/localDb";
-import { dualStorageManager } from "@/lib/dualStorageManager";
-import { useUserAuth } from "@/context/UserAuthContext";
+import { db as dexieDb } from "@/lib/dexieDb";
 import {
   collection, doc, setDoc, updateDoc, deleteDoc,
   getDocs, onSnapshot, query, where,
   serverTimestamp
 } from "firebase/firestore";
+
+// Safe reference to Dexie DB
+const localDb = dexieDb;
+const ensureDbOpen = async () => {
+  try {
+    if (localDb && typeof localDb.isOpen === "function" && !localDb.isOpen()) {
+      await localDb.open();
+    }
+  } catch (err) {
+    console.warn("Dexie open notice:", err);
+  }
+};
+
+// Dispatch event for PC Hard Disk Master JSON auto-mirroring
+const notifyDexieMutation = (table = "suppliers") => {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("dexie-data-mutated", { detail: { table } }));
+  }
+};
 
 // ═══════════════════════════════════════════════════════════
 // CONSTANTS
@@ -91,15 +108,19 @@ const repairFromPurchaseInvoices = async (activeUid, activeEmail, isCloudEnabled
 
     // 1. Fetch strictly local user-scoped invoices
     for (const colName of PURCHASE_COLLECTIONS) {
-      if (localDb[colName]) {
-        const localInvs = await localDb[colName].toArray();
-        const userScopedInvs = localInvs.filter((inv) => {
-          if (!inv) return false;
-          const rUid = String(inv.userId || inv.uid || "").trim();
-          const rEmail = String(inv.userEmail || inv.email_owner || "").trim().toLowerCase();
-          return rUid === activeUid || (activeEmail && rEmail === activeEmail);
-        });
-        allInvoices.push(...userScopedInvs);
+      if (localDb && localDb[colName]) {
+        try {
+          const localInvs = await localDb[colName].toArray();
+          const userScopedInvs = localInvs.filter((inv) => {
+            if (!inv) return false;
+            const rUid = String(inv.userId || inv.uid || "").trim();
+            const rEmail = String(inv.userEmail || inv.email_owner || "").trim().toLowerCase();
+            return rUid === activeUid || (activeEmail && rEmail === activeEmail);
+          });
+          allInvoices.push(...userScopedInvs);
+        } catch (dexErr) {
+          console.warn(`Local table read notice for ${colName}:`, dexErr);
+        }
       }
 
       // 2. Only fetch from Firestore IF user is PRO / Super Admin
@@ -128,6 +149,10 @@ const repairFromPurchaseInvoices = async (activeUid, activeEmail, isCloudEnabled
       const bal = parseFloat(data.balanceAmount ?? data.currentBalance ?? data.balance ?? 0);
       balMap.set(sid, (balMap.get(sid) || 0) + bal);
     });
+
+    if (!localDb || !localDb.suppliers) {
+      throw new Error("Local suppliers table is not available.");
+    }
 
     const localSuppliers = await localDb.suppliers.toArray();
     const userSuppliers = localSuppliers.filter((s) => {
@@ -169,6 +194,9 @@ const repairFromPurchaseInvoices = async (activeUid, activeEmail, isCloudEnabled
       }
       fixed++;
     }
+
+    // Trigger local master JSON backup
+    notifyDexieMutation("suppliers");
 
     alert(`✅ ඔබේ සැපයුම්කරුවන් ${fixed} දෙනෙකුගේ ණය මුදල් ගණනය කර සාර්ථකව යාවත්කාලීන කරන ලදී!`);
   } catch (err) {
@@ -277,13 +305,16 @@ function useSuppliers(activeUid, activeEmail, isCloudEnabled) {
       await ensureDbOpen();
 
       // 1. Local Dexie DB query (strictly user-isolated)
-      const localData = await localDb.suppliers.toArray();
-      const userLocal = localData.filter((s) => {
-        if (!s) return false;
-        const rUid = String(s.userId || s.uid || "").trim();
-        const rEmail = String(s.userEmail || s.email_owner || "").trim().toLowerCase();
-        return rUid === activeUid || (activeEmail && rEmail === activeEmail);
-      });
+      let userLocal = [];
+      if (localDb && localDb.suppliers) {
+        const localData = await localDb.suppliers.toArray();
+        userLocal = localData.filter((s) => {
+          if (!s) return false;
+          const rUid = String(s.userId || s.uid || "").trim();
+          const rEmail = String(s.userEmail || s.email_owner || "").trim().toLowerCase();
+          return rUid === activeUid || (activeEmail && rEmail === activeEmail);
+        });
+      }
 
       setSup(userLocal.sort((a, b) => getTS(b) - getTS(a)));
       setL(false);
@@ -305,22 +336,24 @@ function useSuppliers(activeUid, activeEmail, isCloudEnabled) {
               ...d.data()
             }));
 
-            // Strictly double-check that cloud data matches current user
+            // Strictly verify tenant isolation
             const filteredCloud = cloudData.filter(
-              (c) => String(c.userId || c.uid) === activeUid
+              (c) => String(c.userId || c.uid).trim() === activeUid
             );
 
             setSup(filteredCloud.sort((a, b) => getTS(b) - getTS(a)));
-            localDb.suppliers.bulkPut(filteredCloud).catch(() => {});
+            if (localDb && localDb.suppliers) {
+              localDb.suppliers.bulkPut(filteredCloud).catch(() => {});
+            }
           },
           (err) => {
-            console.warn("Firestore suppliers snapshot error:", err);
+            console.warn("Firestore suppliers snapshot notice:", err);
           }
         );
         return unsubscribe;
       }
     } catch (e) {
-      console.warn("Suppliers load warning:", e);
+      console.warn("Suppliers load notice:", e);
       setL(false);
     }
   }, [activeUid, activeEmail, isCloudEnabled]);
@@ -489,30 +522,49 @@ const SupRow = memo(({ sup, idx, t, onNav, onRecv, onPay, onEdit, onDel }) => {
 // ═══════════════════════════════════════════════════════════
 // MAIN COMPONENT
 // ═══════════════════════════════════════════════════════════
-export default function Suppliers({ lang: externalLang }) {
+export default function Suppliers({ lang: externalLang, user: propUser, planStatus: propPlanStatus }) {
   const router = useRouter();
   const { t } = useLanguage(externalLang);
   const { toast, show: showToast, hide: hideToast } = useToast();
 
-  // 🛡️ USER CONTEXT & CLOUD STATUS
-  const { user: authUser, planStatus } = useUserAuth();
-  const [firebaseUser, setFirebaseUser] = useState(null);
-  const [authChecking, setAuthChecking] = useState(true);
+  // 🛡️ USER AUTH & CLOUD STATUS (NO NON-EXISTENT CONTEXTS)
+  const [firebaseUser, setFirebaseUser] = useState(propUser || null);
+  const [authChecking, setAuthChecking] = useState(!propUser);
+  const [isCloudEnabled, setIsCloudEnabled] = useState(false);
 
   useEffect(() => {
     const activeAuth = auth || getAuth();
     const unsub = onAuthStateChanged(activeAuth, (u) => {
       setFirebaseUser(u);
       setAuthChecking(false);
+
+      if (u) {
+        const email = (u.email || "").trim().toLowerCase();
+        const isSuper = email === "wcpriyankara@gmail.com";
+
+        let hasPro = false;
+        if (propPlanStatus?.isCloudEnabled) {
+          hasPro = true;
+        } else {
+          try {
+            const savedPlan = localStorage.getItem("user_plan") || localStorage.getItem("pos_plan") || localStorage.getItem("planStatus");
+            if (savedPlan) {
+              const parsed = typeof savedPlan === "string" && savedPlan.startsWith("{") ? JSON.parse(savedPlan) : savedPlan;
+              hasPro = Boolean(parsed?.isCloudEnabled || parsed === "pro" || parsed === "PRO");
+            }
+          } catch {}
+        }
+        setIsCloudEnabled(isSuper || hasPro);
+      } else {
+        setIsCloudEnabled(false);
+      }
     });
     return () => unsub();
-  }, []);
+  }, [propPlanStatus]);
 
-  const currentUser = authUser || firebaseUser;
+  const currentUser = propUser || firebaseUser;
   const activeUid = currentUser?.uid || "";
   const activeEmail = (currentUser?.email || "").trim().toLowerCase();
-  const isSuperAdmin = activeEmail === "wcpriyankara@gmail.com";
-  const isCloudEnabled = Boolean(planStatus?.isCloudEnabled || isSuperAdmin);
 
   // Load suppliers strictly scoped to activeUid
   const { suppliers, loading, refresh } = useSuppliers(activeUid, activeEmail, isCloudEnabled);
@@ -565,7 +617,7 @@ export default function Suppliers({ lang: externalLang }) {
     setShowForm(true);
   }, []);
 
-  // 🛡️ SAVE (SUPPORTS BOTH DEXIE AND GATED CLOUD SYNC)
+  // 🛡️ SAVE (DEXIE LOCAL + GATED CLOUD SYNC + AUTO MASTER BACKUP)
   const doSave = useCallback(async (e) => {
     e?.preventDefault();
     if (!activeUid) {
@@ -605,23 +657,19 @@ export default function Suppliers({ lang: externalLang }) {
       };
 
       // 1. Save to Local Dexie DB
-      await localDb.suppliers.put(supPayload);
-
-      // 2. Trigger DualStorageManager local master backup if available
-      try {
-        if (dualStorageManager?.saveRecord) {
-          await dualStorageManager.saveRecord("suppliers", supPayload);
-        }
-      } catch (dmErr) {
-        console.warn("DualStorage save notice:", dmErr);
+      if (localDb && localDb.suppliers) {
+        await localDb.suppliers.put(supPayload);
       }
+
+      // 2. Trigger PC Hard Disk Master JSON auto-mirroring
+      notifyDexieMutation("suppliers");
 
       // 3. Save to Firestore ONLY if Cloud Sync is Enabled (Pro / Super Admin)
       if (isCloudEnabled && navigator.onLine && db) {
         try {
           await setDoc(doc(db, "suppliers", supId), supPayload, { merge: true });
         } catch (e) {
-          console.warn("Firestore save error:", e);
+          console.warn("Firestore save notice:", e);
         }
       }
 
@@ -647,15 +695,20 @@ export default function Suppliers({ lang: externalLang }) {
       const newB = isPay ? cur - amount : cur + amount;
 
       // 1. Update Local Dexie DB
-      await localDb.suppliers.update(sup.id, {
-        balance: newB,
-        currentBalance: newB,
-        updatedAt: nowIso,
-        synced: isCloudEnabled,
-        _isPendingSync: !isCloudEnabled
-      });
+      if (localDb && localDb.suppliers) {
+        await localDb.suppliers.update(sup.id, {
+          balance: newB,
+          currentBalance: newB,
+          updatedAt: nowIso,
+          synced: isCloudEnabled,
+          _isPendingSync: !isCloudEnabled
+        });
+      }
 
-      // 2. Update Firestore ONLY for Pro / Super Admin
+      // 2. Trigger Hard Disk Master JSON update
+      notifyDexieMutation("suppliers");
+
+      // 3. Update Firestore ONLY for Pro / Super Admin
       if (isCloudEnabled && navigator.onLine && db) {
         try {
           await updateDoc(doc(db, "suppliers", String(sup.id)), {
@@ -664,7 +717,7 @@ export default function Suppliers({ lang: externalLang }) {
             updatedAt: serverTimestamp()
           });
         } catch (e) {
-          console.warn("Firestore supplier pay update error:", e);
+          console.warn("Firestore supplier pay update notice:", e);
         }
       }
 
@@ -793,7 +846,11 @@ export default function Suppliers({ lang: externalLang }) {
                 onDel={async (id) => {
                   if (confirm(t.confirmDel)) {
                     // Local delete
-                    await localDb.suppliers.delete(id);
+                    if (localDb && localDb.suppliers) {
+                      await localDb.suppliers.delete(id);
+                    }
+                    notifyDexieMutation("suppliers");
+
                     // Cloud delete only if enabled
                     if (isCloudEnabled && navigator.onLine && db) {
                       await deleteDoc(doc(db, "suppliers", String(id))).catch(() => {});
