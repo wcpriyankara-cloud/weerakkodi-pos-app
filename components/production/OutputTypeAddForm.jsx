@@ -1,255 +1,348 @@
-'use client';
+"use client";
 
-import React, { useMemo } from 'react';
-import { useAuth } from '@/context/AuthContext';
-import { auth } from '../../firebaseConfig';
-import { S } from './styles';
+import React, { useState, useEffect } from "react";
+import {
+  X,
+  Plus,
+  Save,
+  Package,
+  Layers,
+  DollarSign,
+  Tag,
+  AlertCircle,
+  CheckCircle2
+} from "lucide-react";
+import { db } from "@/lib/dexieDb";
+import { auth, firestore } from "@/firebaseConfig";
+import { onAuthStateChanged } from "firebase/auth";
+import { collection, addDoc, serverTimestamp } from "firebase/firestore";
 
-export default function OutputTypeAddForm({
-  t,
-  lang,
-  icons = [],
-  color = '#3b82f6',
-  newOutputName,
-  setNewOutputName,
-  newOutputNameEn,
-  setNewOutputNameEn,
-  newOutputIcon,
-  setNewOutputIcon,
-  newOutputUnit,
-  setNewOutputUnit,
-  onAdd,
-  onCancel,
-  customOutputTypes = [],
-  businessType,
-  onDelete,
-  uid: propUid,
-  user: propUser,
-  userProfile: propUserProfile,
-  isPro: propIsPro,
-}) {
-  // Authentication & Tier Detection
-  const authContext = useAuth?.() || {};
-  const activeUser = propUser || authContext.user || auth?.currentUser || null;
-  const activeProfile = propUserProfile || authContext.userProfile || null;
+const SUPER_ADMIN_EMAIL = "wcpriyankara@gmail.com";
 
-  const checkIsProUser = (u, p, explicitIsPro) => {
-    if (explicitIsPro !== undefined && explicitIsPro !== null) return Boolean(explicitIsPro);
-    const email = (u?.email || p?.email || '').toLowerCase().trim();
-    if (email === 'wcpriyankara@gmail.com') return true;
-    if (p?.role === 'super_admin' || u?.role === 'super_admin') return true;
-    if (p?.isPro === true || u?.isPro === true) return true;
-    if (p?.subscriptionPlan === 'pro' || u?.subscriptionPlan === 'pro') return true;
-    return false;
+const notifyDexieMutation = () => {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("dexie-data-mutated"));
+  }
+};
+
+export default function OutputTypeAddForm({ isOpen, onClose, onCreated, activeUid = null }) {
+  const [currentUser, setCurrentUser] = useState(null);
+  const [isPro, setIsPro] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState("");
+
+  const [formData, setFormData] = useState({
+    name: "",
+    code: "",
+    category: "Finished Goods",
+    unit: "kg",
+    unitCost: "",
+    unitPrice: "",
+    minStock: "10",
+    initialStock: "0",
+    description: "",
+  });
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        setCurrentUser(user);
+        const email = (user.email || "").toLowerCase().trim();
+        setIsPro(email === SUPER_ADMIN_EMAIL.toLowerCase());
+      } else {
+        setCurrentUser(null);
+        setIsPro(false);
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  if (!isOpen) return null;
+
+  const tenantId = activeUid || currentUser?.uid;
+
+  const handleChange = (e) => {
+    const { name, value } = e.target;
+    setFormData((prev) => ({ ...prev, [name]: value }));
+    if (errorMsg) setErrorMsg("");
   };
 
-  const isPro = checkIsProUser(activeUser, activeProfile, propIsPro);
-  const cleanUid = (propUid || activeUser?.uid || '').trim();
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!formData.name.trim()) {
+      setErrorMsg("Product / Output Name is required.");
+      return;
+    }
+    if (!tenantId) {
+      setErrorMsg("Please log in to register an item.");
+      return;
+    }
 
-  // Strict multi-tenant isolation for custom output types
-  const userCustomOutputs = useMemo(() => {
-    if (!Array.isArray(customOutputTypes)) return [];
-    return customOutputTypes.filter((c) => {
-      if (c.businessType !== businessType) return false;
-      if (!cleanUid) return true;
-      const itemUid = c.uid || c.userId || '';
-      return !itemUid || itemUid === cleanUid;
-    });
-  }, [customOutputTypes, businessType, cleanUid]);
+    setSubmitting(true);
+    setErrorMsg("");
+
+    try {
+      const newItem = {
+        name: formData.name.trim(),
+        itemName: formData.name.trim(),
+        code: formData.code.trim() || `FG-${Date.now().toString().slice(-6)}`,
+        category: formData.category || "Finished Goods",
+        unit: formData.unit || "kg",
+        unitCost: Number(formData.unitCost) || 0,
+        costPrice: Number(formData.unitCost) || 0,
+        unitPrice: Number(formData.unitPrice) || 0,
+        salePrice: Number(formData.unitPrice) || 0,
+        minStock: Number(formData.minStock) || 0,
+        stockQty: Number(formData.initialStock) || 0,
+        quantity: Number(formData.initialStock) || 0,
+        isFinishedGood: true,
+        isRawMaterial: false,
+        type: "finished_good",
+        description: formData.description.trim(),
+        tenantId: tenantId,
+        userId: tenantId,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      // 1. Dual-Tier: Free tier saves to local Dexie IndexedDB (0% Firebase quota drain)
+      const localId = await db.items.add(newItem);
+      const createdItem = { ...newItem, id: localId };
+
+      // 2. Pro tier & Super Admin: Sync to Firestore cloud
+      if (isPro) {
+        try {
+          const docRef = await addDoc(collection(firestore, "items"), {
+            ...newItem,
+            cloudCreatedAt: serverTimestamp(),
+          });
+          // Update local record with cloud reference if desired
+          await db.items.update(localId, { firestoreId: docRef.id });
+        } catch (cloudErr) {
+          console.warn("Pro cloud sync skipped or deferred:", cloudErr);
+        }
+      }
+
+      // Notify auto-mirroring & UI components
+      notifyDexieMutation();
+
+      if (onCreated) {
+        onCreated(createdItem);
+      }
+
+      // Reset form & close
+      setFormData({
+        name: "",
+        code: "",
+        category: "Finished Goods",
+        unit: "kg",
+        unitCost: "",
+        unitPrice: "",
+        minStock: "10",
+        initialStock: "0",
+        description: "",
+      });
+      onClose();
+    } catch (err) {
+      console.error("Failed to add output type item:", err);
+      setErrorMsg("Failed to save output item. Please try again.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
-    <div
-      style={{
-        padding: 16,
-        borderRadius: 14,
-        background: `${color}08`,
-        border: `2px solid ${color}40`,
-        marginBottom: 16,
-      }}
-    >
-      {/* Title & Mode Indicator */}
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          marginBottom: 12,
-        }}
-      >
-        <div style={{ fontWeight: 800, color, fontSize: 14 }}>
-          ➕ {t?.addOutput || (lang === 'si' ? 'නිෂ්පාදන වර්ගය එක් කරන්න' : 'Add Output Product')}
-        </div>
-        <span
-          style={{
-            fontSize: 10,
-            padding: '2px 8px',
-            borderRadius: 6,
-            background: isPro ? '#dcfce7' : '#f1f5f9',
-            color: isPro ? '#16a34a' : '#64748b',
-            fontWeight: 700,
-            border: `1px solid ${isPro ? '#bbf7d0' : '#e2e8f0'}`,
-          }}
-        >
-          {isPro ? '☁️ Pro Cloud' : '💻 PC Offline (0% Quota)'}
-        </span>
-      </div>
-
-      {/* Icon Picker */}
-      <div style={{ display: 'flex', gap: 6, marginBottom: 10, flexWrap: 'wrap' }}>
-        {icons.map((icon) => (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 overflow-y-auto">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden border border-slate-200">
+        
+        {/* Modal Header */}
+        <div className="flex items-center justify-between px-6 py-4 bg-slate-900 text-white">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 bg-emerald-600 rounded-lg">
+              <Layers className="w-5 h-5 text-white" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold">New Output Product Type</h2>
+              <p className="text-xs text-slate-400">Add finished goods to plant catalog</p>
+            </div>
+          </div>
           <button
-            key={icon}
             type="button"
-            onClick={() => setNewOutputIcon?.(icon)}
-            style={{
-              width: 38,
-              height: 38,
-              borderRadius: 8,
-              border:
-                newOutputIcon === icon
-                  ? `3px solid ${color}`
-                  : '2px solid #e2e8f0',
-              background: newOutputIcon === icon ? `${color}15` : 'white',
-              cursor: 'pointer',
-              fontSize: 20,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
+            onClick={onClose}
+            className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition"
           >
-            {icon}
+            <X className="w-5 h-5" />
           </button>
-        ))}
-      </div>
-
-      {/* Name Inputs */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '1fr 1fr',
-          gap: 10,
-          marginBottom: 10,
-        }}
-      >
-        <input
-          value={newOutputName || ''}
-          onChange={(e) => setNewOutputName?.(e.target.value)}
-          placeholder={lang === 'si' ? 'සිංහල නම *' : 'Name *'}
-          style={{ ...S.inp, fontWeight: 600 }}
-          autoFocus
-        />
-        <input
-          value={newOutputNameEn || ''}
-          onChange={(e) => setNewOutputNameEn?.(e.target.value)}
-          placeholder="English Name"
-          style={S.inp}
-        />
-      </div>
-
-      {/* Unit Input */}
-      <input
-        value={newOutputUnit || ''}
-        onChange={(e) => setNewOutputUnit?.(e.target.value)}
-        placeholder={
-          lang === 'si' ? 'ඒකකය (cube, ton, kg, nos)' : 'Unit (cube, ton, kg, nos)'
-        }
-        style={{ ...S.inp, marginBottom: 10 }}
-      />
-
-      {/* Action Buttons */}
-      <div style={{ display: 'flex', gap: 8 }}>
-        <button
-          type="button"
-          onClick={onCancel}
-          style={{
-            flex: 1,
-            padding: 12,
-            borderRadius: 10,
-            border: '2px solid #e2e8f0',
-            background: 'white',
-            color: '#64748b',
-            cursor: 'pointer',
-            fontWeight: 700,
-          }}
-        >
-          {t?.cancel || (lang === 'si' ? 'අවලංගු කරන්න' : 'Cancel')}
-        </button>
-        <button
-          type="button"
-          onClick={onAdd}
-          disabled={!newOutputName?.trim()}
-          style={{
-            flex: 2,
-            padding: 12,
-            borderRadius: 10,
-            border: 'none',
-            background: !newOutputName?.trim() ? '#cbd5e1' : color,
-            color: 'white',
-            cursor: !newOutputName?.trim() ? 'not-allowed' : 'pointer',
-            fontWeight: 800,
-          }}
-        >
-          ✅ {t?.addOutput || (lang === 'si' ? 'එක් කරන්න' : 'Add')}
-        </button>
-      </div>
-
-      {/* User Custom Output Types List (Strict Multi-tenant) */}
-      {userCustomOutputs.length > 0 && (
-        <div
-          style={{
-            marginTop: 14,
-            paddingTop: 12,
-            borderTop: `1px dashed ${color}40`,
-          }}
-        >
-          <div
-            style={{
-              fontSize: 12,
-              fontWeight: 700,
-              color,
-              marginBottom: 8,
-            }}
-          >
-            {t?.customOutputs || (lang === 'si' ? 'ඔබගේ නිෂ්පාදන වර්ග' : 'Custom Outputs')}:
-          </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {userCustomOutputs.map((co) => (
-              <div
-                key={co.id}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  padding: '4px 10px',
-                  borderRadius: 8,
-                  background: 'white',
-                  border: `1px solid ${color}40`,
-                  fontSize: 12,
-                  fontWeight: 600,
-                }}
-              >
-                {co.icon} {lang === 'si' ? co.labelSi || co.label : co.label}
-                <button
-                  type="button"
-                  onClick={() => onDelete?.(co.id)}
-                  style={{
-                    background: 'none',
-                    border: 'none',
-                    color: '#dc2626',
-                    cursor: 'pointer',
-                    fontSize: 14,
-                    padding: 0,
-                    marginLeft: 4,
-                  }}
-                  title={t?.delete || 'Delete'}
-                >
-                  ✕
-                </button>
-              </div>
-            ))}
-          </div>
         </div>
-      )}
+
+        {/* Modal Form Body */}
+        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-xs">
+          {errorMsg && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-2 text-rose-700 font-medium">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {/* Product Name & SKU */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Product Name *</label>
+              <input
+                type="text"
+                name="name"
+                value={formData.name}
+                onChange={handleChange}
+                placeholder="e.g. 500g Packaged Flour"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium text-slate-800"
+                required
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Product Code / SKU</label>
+              <input
+                type="text"
+                name="code"
+                value={formData.code}
+                onChange={handleChange}
+                placeholder="e.g. FG-1002"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800"
+              />
+            </div>
+          </div>
+
+          {/* Category & Unit of Measurement */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Category</label>
+              <select
+                name="category"
+                value={formData.category}
+                onChange={handleChange}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800"
+              >
+                <option value="Finished Goods">Finished Goods</option>
+                <option value="By-Products">By-Products</option>
+                <option value="Bulk Bags">Bulk Bags</option>
+                <option value="Intermediate Goods">Intermediate Goods</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Unit of Measurement</label>
+              <select
+                name="unit"
+                value={formData.unit}
+                onChange={handleChange}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800"
+              >
+                <option value="kg">kg (Kilograms)</option>
+                <option value="units">units (Pieces)</option>
+                <option value="bags">bags (Sacks)</option>
+                <option value="liters">liters (L)</option>
+                <option value="packs">packs (Packets)</option>
+                <option value="meters">meters (m)</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Production Standard Cost & Target Sale Price */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Standard Unit Cost (LKR)</label>
+              <input
+                type="number"
+                step="any"
+                name="unitCost"
+                value={formData.unitCost}
+                onChange={handleChange}
+                placeholder="0.00"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Target Selling Price (LKR)</label>
+              <input
+                type="number"
+                step="any"
+                name="unitPrice"
+                value={formData.unitPrice}
+                onChange={handleChange}
+                placeholder="0.00"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800"
+              />
+            </div>
+          </div>
+
+          {/* Initial Stock & Low Stock Threshold */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Initial Stock On Hand</label>
+              <input
+                type="number"
+                step="any"
+                name="initialStock"
+                value={formData.initialStock}
+                onChange={handleChange}
+                placeholder="0"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Low Stock Alert Level</label>
+              <input
+                type="number"
+                step="any"
+                name="minStock"
+                value={formData.minStock}
+                onChange={handleChange}
+                placeholder="10"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800"
+              />
+            </div>
+          </div>
+
+          {/* Description */}
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">Description / Spec Notes</label>
+            <textarea
+              name="description"
+              rows="2"
+              value={formData.description}
+              onChange={handleChange}
+              placeholder="Optional notes regarding packaging or grade..."
+              className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800"
+            ></textarea>
+          </div>
+
+          {/* Submit Actions */}
+          <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={submitting}
+              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg transition"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg shadow transition disabled:opacity-50"
+            >
+              {submitting ? (
+                <>Saving Output Type...</>
+              ) : (
+                <>
+                  <Save className="w-4 h-4" />
+                  Save & Register Product
+                </>
+              )}
+            </button>
+          </div>
+        </form>
+
+      </div>
     </div>
   );
 }
