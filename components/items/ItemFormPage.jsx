@@ -1,32 +1,44 @@
 ﻿'use client';
-
 // ═══════════════════════════════════════════════════════════════
-// components/items/ItemFormPage.jsx · v6.0 (Zero-Freeze & Dual-Tier Engine)
+// components/items/ItemFormPage.jsx · v6.2 (Bulletproof Dual-Tier Engine)
 // 👑 Super Admin: wcpriyankara@gmail.com
 // 🔒 Free Plan: 0% Firebase Quota (PC IndexedDB + Hard Disk Master JSON)
 // ☁️ Pro Plan / Super Admin: Live Firebase Cloud Sync
-// 🛡️ Strict Multi-Tenant Isolation
+// 🛡️ Strict Multi-Tenant Isolation & Zero Crash Protection
 // ═══════════════════════════════════════════════════════════════
-
-import { useState, useEffect, useCallback, useRef, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useRef, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { auth, db, storage } from '@/firebaseConfig';
+import { auth, db, app } from '@/lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
-  collection, addDoc, updateDoc, setDoc, deleteDoc,
+  collection, addDoc, setDoc, deleteDoc,
   doc, query, where, getDoc, getDocs,
 } from 'firebase/firestore';
 import {
+  getStorage,
   ref as storageRef,
   uploadBytes,
   getDownloadURL,
   deleteObject,
 } from 'firebase/storage';
-import { localDb } from '@/lib/dexieDb';
+import { localDb } from '@/lib/localDb';
 import SafeItemImage from '@/components/common/SafeItemImage';
-import { PlanManager, SUPER_ADMIN_EMAIL, isSuperAdmin } from '@/lib/planManager';
+import * as PlanManagerModule from '@/lib/planManager';
 import * as DualStorageModule from '@/lib/dualStorageManager';
-import { autoSaveSingleJsonDebounced } from '@/lib/universalJsonStore';
+import * as UniversalJsonModule from '@/lib/universalJsonStore';
+
+// Safe PlanManager helpers (Prevents undefined.toLowerCase() crash)
+const PlanManager = PlanManagerModule?.PlanManager || PlanManagerModule?.default || PlanManagerModule || {};
+const SUPER_ADMIN_EMAIL = String(PlanManagerModule?.SUPER_ADMIN_EMAIL || 'wcpriyankara@gmail.com').trim().toLowerCase();
+const isSuperAdminFn = PlanManagerModule?.isSuperAdmin || ((e) => String(e).trim().toLowerCase() === SUPER_ADMIN_EMAIL);
+
+// Safe Firebase Storage Initialization
+let storage = null;
+try {
+  if (app) {
+    storage = getStorage(app);
+  }
+} catch (_) {}
 
 /* ══════════════════════════════════════════
    CONSTANTS & PLACEHOLDERS
@@ -81,11 +93,11 @@ const ensureDbOpen = async () => {
   try {
     if (!localDb) return false;
     if (typeof localDb.isOpen === 'function' && !localDb.isOpen()) {
-      await localDb.open();
+      await localDb.open().catch(() => {});
     }
     return true;
   } catch (err) {
-    console.warn('[Dexie] Open fallback warning:', err);
+    console.warn('[Dexie] Open notice:', err?.message);
     return false;
   }
 };
@@ -95,6 +107,15 @@ const safeSyncToMasterJson = () => {
     const mgr = DualStorageModule.DualStorageManager || DualStorageModule.dualStorageManager || DualStorageModule.default;
     if (mgr && typeof mgr.syncToMasterDiskJson === 'function') {
       mgr.syncToMasterDiskJson();
+    }
+  } catch (_) {}
+};
+
+const safeAutoSaveSingleJson = (uid, email) => {
+  try {
+    const fn = UniversalJsonModule.autoSaveSingleJsonDebounced || UniversalJsonModule.default?.autoSaveSingleJsonDebounced;
+    if (typeof fn === 'function') {
+      fn(uid, email, 500);
     }
   } catch (_) {}
 };
@@ -188,9 +209,12 @@ const blobToBase64 = (blob) =>
 
 function Toast({ message, type, onClose }) {
   useEffect(() => {
-    const t = setTimeout(onClose, 4000);
+    const t = setTimeout(() => {
+      if (typeof onClose === 'function') onClose();
+    }, 4000);
     return () => clearTimeout(t);
   }, [onClose]);
+
   return (
     <div style={{
       position: 'fixed', top: 20, right: 20, zIndex: 9999,
@@ -254,6 +278,7 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
     setUploading(true);
     const newImages = [];
     const newPaths  = [];
+
     for (let i = 0; i < files.length; i++) {
       setUploadProgress(`පින්තූර සකසමින්... ${i + 1}/${files.length}`);
       try {
@@ -276,13 +301,16 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
         } catch (e2) {}
       }
     }
+
     const updatedImages = [...(formData.images || []), ...newImages];
     const updatedPaths  = [...(formData.imagePaths || []), ...newPaths];
+
     onImagesChange({
       images: updatedImages,
       imagePaths: updatedPaths,
       picture: updatedImages[0] || '',
     });
+
     if (fileInputRef.current) fileInputRef.current.value = '';
     setUploading(false);
     setUploadProgress('');
@@ -291,11 +319,14 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
   const removeImage = async (idx) => {
     const imgs  = [...(formData.images || [])];
     const paths = [...(formData.imagePaths || [])];
+
     if (paths[idx] && isOnlineStatus && isCloudAllowed && !paths[idx].startsWith('local_') && storage) {
       try { await deleteObject(storageRef(storage, paths[idx])); } catch {}
     }
+
     imgs.splice(idx, 1);
     paths.splice(idx, 1);
+
     onImagesChange({
       images: imgs,
       imagePaths: paths,
@@ -326,6 +357,7 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
         <label className="block font-bold text-gray-800 text-sm">📷 භාණ්ඩයේ පින්තූර (Images)</label>
         <span className="text-xs text-gray-500">පළමු රූපය Main Image එක වේ</span>
       </div>
+
       {safeImages.length > 0 ? (
         <div className="flex overflow-x-auto gap-3 pb-3 mb-3">
           {safeImages.map((img, idx) => (
@@ -343,6 +375,7 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
                   fallbackClassName="w-full h-full bg-gray-100 flex items-center justify-center text-gray-400"
                 />
               </div>
+
               {idx === 0 ? (
                 <span className="absolute bottom-1 left-1 bg-blue-600 text-white text-[9px] px-2 py-0.5 rounded-md font-bold shadow">
                   ⭐ Main
@@ -356,6 +389,7 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
                   Set Main
                 </button>
               )}
+
               <button
                 type="button"
                 onClick={() => removeImage(idx)}
@@ -376,12 +410,14 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
           <div className="text-[11px] text-gray-400 mt-0.5">JPG, PNG, WEBP (උපරිම 5MB)</div>
         </div>
       )}
+
       {uploading && (
         <div className="mb-3 p-3 bg-blue-50 border border-blue-200 rounded-xl flex items-center gap-3">
           <div className="w-5 h-5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
           <span className="text-blue-700 text-sm font-bold">{uploadProgress}</span>
         </div>
       )}
+
       <button
         type="button"
         onClick={() => fileInputRef.current?.click()}
@@ -416,15 +452,8 @@ function SmartSelectWithManage({
 }) {
   const [isOpen, setIsOpen]             = useState(false);
   const [search, setSearch]             = useState('');
-  const [isManageOpen, setIsManageOpen] = useState(false);
-  const [editItem, setEditItem]         = useState(null);
-  const [editName, setEditName]         = useState('');
-  const [editColor, setEditColor]       = useState('#3b82f6');
-  const [editExtras, setEditExtras]     = useState({});
   const [isSaving, setIsSaving]         = useState(false);
-  const [isDeleting, setIsDeleting]     = useState(null);
   const ref = useRef(null);
-
   const cleanUid = String(uid || '').trim();
 
   const filteredByParent = (options || []).filter(o => {
@@ -463,27 +492,22 @@ function SmartSelectWithManage({
         userId: effectiveUid,
         createdAt: new Date().toISOString()
       };
-      if (colorPicker) newDoc.color = editColor;
       if (parentFilter) newDoc[parentFilter.field] = parentFilter.value;
-      extraFields.forEach(ef => { if (editExtras[ef.key]) newDoc[ef.key] = editExtras[ef.key]; });
 
-      // 1. Local Dexie Save
       await ensureDbOpen();
       if (localDb && localDb[collectionName]) {
         await localDb[collectionName].put(newDoc);
       }
 
-      // 2. Dual Storage Master JSON backup
       safeSyncToMasterJson();
-      autoSaveSingleJsonDebounced(effectiveUid);
+      safeAutoSaveSingleJson(effectiveUid, '');
 
-      // 3. Gated Cloud Save (Pro only)
       if (isCloudAllowed && navigator.onLine && db) {
         try {
           const docRef = await addDoc(collection(db, collectionName), newDoc);
           showToast?.(`✅ "${nameToAdd.trim()}" එක් කරන ලදී`);
           return docRef.id;
-        } catch (cloudErr) {}
+        } catch (_) {}
       }
 
       showToast?.(`💾 "${nameToAdd.trim()}" Hard Disk එකට සුරකින ලදී`);
@@ -507,19 +531,7 @@ function SmartSelectWithManage({
     <div className="relative" ref={ref}>
       <div className="flex items-center justify-between mb-1">
         <label className="block text-sm font-bold text-gray-800">{icon} {label}</label>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (parentMissing) { showToast?.(`කරුණාකර පළමුව ${parentLabel} තෝරන්න`, 'error'); return; }
-            setIsManageOpen(true);
-          }}
-          className="text-xs bg-indigo-100 text-indigo-700 px-2 py-1 rounded-lg font-bold hover:bg-indigo-200"
-        >
-          ⚙️ කළමනාකරණය
-        </button>
       </div>
-
       <div
         onClick={() => {
           if (parentMissing) { showToast?.(`කරුණාකර පළමුව ${parentLabel} තෝරන්න`, 'error'); return; }
@@ -585,7 +597,7 @@ function SmartSelectWithManage({
               </div>
             )}
             {!search && filtered.length === 0 && (
-              <div className="p-4 text-center text-gray-400 text-sm">දත්ත නොමැත. ⚙️ කළමනාකරණය තුළින් එක් කරන්න</div>
+              <div className="p-4 text-center text-gray-400 text-sm">දත්ත නොමැත. නව නමක් ටයිප් කර එක් කරන්න</div>
             )}
           </div>
         </div>
@@ -603,11 +615,10 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [newUomName, setNewUomName]     = useState('');
   const [newUomSymbol, setNewUomSymbol] = useState('');
-  const [conversions, setConversions]   = useState([]);
   const [isSaving, setIsSaving]         = useState(false);
   const ref = useRef(null);
-
   const cleanUid = String(uid || '').trim();
+
   const tenantUoms = (uoms || []).filter(u => {
     if (!u) return false;
     const uUid = String(u.uid || u.userId || '').trim();
@@ -631,20 +642,19 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
     return () => document.removeEventListener('mousedown', handler);
   }, []);
 
-  const openCreate = () => { setNewUomName(''); setNewUomSymbol(''); setConversions([]); setIsCreateOpen(true); };
+  const openCreate = () => { setNewUomName(''); setNewUomSymbol(''); setIsCreateOpen(true); };
 
   const saveNewUom = async () => {
     if (!newUomName.trim()) { showToast?.('කරුණාකර මිනුම් නම ඇතුළත් කරන්න', 'error'); return; }
     const effectiveUid = cleanUid || 'local_user';
     setIsSaving(true);
     try {
-      const validConversions = conversions.filter(c => c.toUnitName?.trim() && c.rate).map(c => ({ toUnitName: c.toUnitName.trim(), rate: Number(c.rate) || 1, symbol: c.symbol || '' }));
       const localId = `uom_${Date.now()}`;
       const uomData = {
         id: localId,
         fromUnitName: newUomName.trim(),
         symbol: newUomSymbol.trim(),
-        conversions: validConversions,
+        conversions: [],
         uid: effectiveUid,
         userId: effectiveUid,
         createdAt: new Date().toISOString()
@@ -655,20 +665,19 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
         await localDb.uoms.put(uomData);
       }
       safeSyncToMasterJson();
-      autoSaveSingleJsonDebounced(effectiveUid);
+      safeAutoSaveSingleJson(effectiveUid, '');
 
       if (isCloudAllowed && navigator.onLine && db) {
         try {
           const docRef = await addDoc(collection(db, 'uoms'), uomData);
           showToast?.(`✅ "${newUomName.trim()}" UOM එක් කරන ලදී`);
-          onSelect(docRef.id, newUomName.trim(), validConversions);
+          onSelect(docRef.id, newUomName.trim(), []);
           setIsCreateOpen(false);
           return;
         } catch (_) {}
       }
-
       showToast?.(`💾 "${newUomName.trim()}" Hard Disk එකට සුරකින ලදී`);
-      onSelect(localId, newUomName.trim(), validConversions);
+      onSelect(localId, newUomName.trim(), []);
       setIsCreateOpen(false);
     } catch (e) { showToast?.('❌ Error: ' + e.message, 'error'); }
     finally { setIsSaving(false); }
@@ -771,7 +780,9 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
 
   const cleanUid = String(user?.uid || user?.id || user?.activeUid || '').trim();
   const cleanEmail = String(user?.email || '').trim().toLowerCase();
-  const isSuperAdminUser = cleanEmail === SUPER_ADMIN_EMAIL.toLowerCase() || isSuperAdmin(cleanEmail);
+  
+  // 🛡️ Super Admin Check with absolute Zero-Crash safety
+  const isSuperAdminUser = cleanEmail === SUPER_ADMIN_EMAIL || isSuperAdminFn(cleanEmail);
 
   const rawParamId = searchParams?.get('id') || searchParams?.get('itemId') || '';
   const resolvedItemId = (directId || propItemId || rawParamId || '').trim() || null;
@@ -826,7 +837,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
     return () => window.removeEventListener('weerakkodi-plan-changed', checkPlan);
   }, [user]);
 
-  const isCloudAllowed = Boolean((planStatus.isCloudEnabled || isSuperAdminUser) && cleanUid);
+  const isCloudAllowed = Boolean((planStatus?.isCloudEnabled || isSuperAdminUser) && cleanUid);
 
   useEffect(() => {
     const onOn = () => setOnline(true);
@@ -940,6 +951,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
         }
 
         if (!isMounted) return;
+
         if (rawData) {
           loadedIdRef.current = resolvedItemId;
           const data = sanitizeForStorage(rawData);
@@ -1012,14 +1024,16 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
     showToast(`⚡ Barcode එකක් සෑදිණි: ${randomBarcode}`);
   };
 
-  // 4. GUARANTEED SAVE (Free: 0% Firebase Quota / Pro: Cloud Sync)
+  // GUARANTEED SAVE (Free: 0% Firebase Quota / Pro: Cloud Sync)
   const handleSave = async () => {
     if (!formData.name?.trim()) {
       showToast('කරුණාකර භාණ්ඩයේ නම ඇතුළත් කරන්න', 'error');
       return;
     }
+
     const effectiveUid = cleanUid || 'local_user';
     setSaving(true);
+
     try {
       const primaryPic = (formData.images && formData.images.length > 0)
         ? formData.images[0]
@@ -1081,7 +1095,8 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
 
       // 📄 ස්ථාන 2: Master JSON
       safeSyncToMasterJson();
-      autoSaveSingleJsonDebounced(effectiveUid, cleanEmail, 500);
+      safeAutoSaveSingleJson(effectiveUid, cleanEmail);
+
       window.dispatchEvent(new CustomEvent('dexie-data-mutated', {
         detail: { table: 'items', id: targetId, action: 'put' }
       }));
@@ -1122,14 +1137,18 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
   const handleDelete = async () => {
     if (!resolvedItemId) return;
     if (!confirm(`"${formData.name}" භාණ්ඩය මකා දැමීමට අවශ්‍ය බව සහතිකද?`)) return;
+
     const effectiveUid = cleanUid || 'local_user';
     setSaving(true);
+
     try {
       await ensureDbOpen();
       if (localDb?.items) await localDb.items.delete(resolvedItemId);
       if (localDb?.products) await localDb.products.delete(resolvedItemId);
+
       safeSyncToMasterJson();
-      autoSaveSingleJsonDebounced(effectiveUid);
+      safeAutoSaveSingleJson(effectiveUid, cleanEmail);
+
       window.dispatchEvent(new CustomEvent('dexie-data-mutated', {
         detail: { table: 'items', id: resolvedItemId, action: 'delete' }
       }));
@@ -1138,6 +1157,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
       if (isCloudAllowed && navigator.onLine && db && !String(resolvedItemId).startsWith('itm_')) {
         await deleteDoc(doc(db, 'items', resolvedItemId)).catch(() => {});
       }
+
       showToast('🗑️ භාණ්ඩය සාර්ථකව මකා දමන ලදී');
       setTimeout(() => {
         if (onCancel) onCancel();
@@ -1608,15 +1628,52 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
   );
 }
 
+// React Error Boundary to catch any unexpected exceptions
+class ItemFormErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+  static getDerivedStateFromError(error) {
+    return { hasError: true, error };
+  }
+  componentDidCatch(error, errorInfo) {
+    console.error('[ItemFormPage] Crash caught by boundary:', error, errorInfo);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-slate-900 text-white flex flex-col items-center justify-center p-6">
+          <div className="bg-slate-800 p-6 rounded-2xl border border-red-500/50 max-w-md text-center shadow-2xl">
+            <p className="text-red-400 text-xl font-bold mb-2">⚠️ පද්ධතියේ දෝෂයක් හටගැනිණි</p>
+            <p className="text-slate-300 text-xs mb-4 bg-slate-950 p-3 rounded-lg font-mono text-left break-all">
+              {this.state.error?.message || 'Client Exception'}
+            </p>
+            <button
+              onClick={() => window.location.reload()}
+              className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2 rounded-xl text-sm transition-colors"
+            >
+              🔄 පිටුව Refresh කරන්න
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function ItemFormPage(props) {
   return (
-    <Suspense fallback={
-      <div className="min-h-screen bg-slate-900 text-slate-300 flex items-center justify-center p-6">
-        <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mr-3" />
-        <span className="font-medium text-slate-200">භාණ්ඩ Form එක සූදානම් වෙමින් පවතී...</span>
-      </div>
-    }>
-      <ItemFormContent {...props} />
-    </Suspense>
+    <ItemFormErrorBoundary>
+      <Suspense fallback={
+        <div className="min-h-screen bg-slate-900 text-slate-300 flex items-center justify-center p-6">
+          <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mr-3" />
+          <span className="font-medium text-slate-200">භාණ්ඩ Form එක සූදානම් වෙමින් පවතී...</span>
+        </div>
+      }>
+        <ItemFormContent {...props} />
+      </Suspense>
+    </ItemFormErrorBoundary>
   );
 }
