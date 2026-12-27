@@ -1,5 +1,5 @@
 'use client';
-// components/SyncButton.jsx · v5.6 (Resilient Dual-Storage & Instant JSON Auto-Mirroring)
+// components/SyncButton.jsx · v5.7 (Bulletproof Safe PlanManager & Dual-Storage)
 // 🛡️ Free Tier: 0% Firebase Requests -> Syncs 100% locally to IndexedDB & Hard Disk JSON
 // ☁️ Pro Tier: Full 3-Way Cloud Parity with Automatic Local JSON Fallback on Quota Exhaustion
 
@@ -17,8 +17,15 @@ import {
 import localDb from '@/lib/dexieDb';
 import { onAuthStateChanged } from 'firebase/auth';
 import { autoSaveSingleJsonDebounced, saveAllRecordsToSingleJson } from '@/lib/universalJsonStore';
-import { PlanManager, SUPER_ADMIN_EMAIL } from '@/lib/planManager';
+import PlanManagerModule, { PlanManager as NamedPlanManager, SUPER_ADMIN_EMAIL as NAMED_SUPER_ADMIN } from '@/lib/planManager';
 import { DualStorageManager } from '@/lib/dualStorageManager';
+
+// Fallback-Safe PlanManager Resolution (Never crashes even if Webpack splits bundle)
+const PlanManager = NamedPlanManager || PlanManagerModule || {
+  getPlanStatus: () => ({ isPaid: false, isCloudEnabled: false }),
+  verifyUserSubscription: async () => ({ isPaid: false, isCloudEnabled: false }),
+};
+const SUPER_ADMIN_EMAIL = NAMED_SUPER_ADMIN || 'wcpriyankara@gmail.com';
 
 const PRO_SUPPORT_CONTACT = 'WhatsApp +94787666999';
 
@@ -117,7 +124,6 @@ const getRecordTime = (rec) => {
   return isNaN(parsed) ? 0 : parsed;
 };
 
-// Comprehensive Target Definitions including Production, Vehicles, and Expenses
 const TARGET_DEFINITIONS = [
   { key: 'items', firestoreCols: ['items', 'products'], localKeys: ['items', 'products'] },
   { key: 'customers', firestoreCols: ['customers'], localKeys: ['customers'] },
@@ -182,9 +188,19 @@ export default function SyncButton() {
     setPosition({ x: Math.max(10, window.innerWidth - 220), y: Math.max(10, window.innerHeight - 80) });
   }, [isDuplicate]);
 
-  // Plan verification listener
+  // Safe Plan verification listener
   useEffect(() => {
-    const updatePlan = () => setPlanStatus(PlanManager.getPlanStatus());
+    const updatePlan = () => {
+      try {
+        if (typeof PlanManager?.getPlanStatus === 'function') {
+          setPlanStatus(PlanManager.getPlanStatus());
+        } else {
+          setPlanStatus({ isPaid: false, isCloudEnabled: false });
+        }
+      } catch (_) {
+        setPlanStatus({ isPaid: false, isCloudEnabled: false });
+      }
+    };
     updatePlan();
     window.addEventListener('weerakkodi-plan-changed', updatePlan);
     return () => window.removeEventListener('weerakkodi-plan-changed', updatePlan);
@@ -196,10 +212,18 @@ export default function SyncButton() {
       setFbUser(u);
       if (u) {
         try {
-          const verified = await PlanManager.verifyUserSubscription(u);
-          setPlanStatus(verified);
+          if (typeof PlanManager?.verifyUserSubscription === 'function') {
+            const verified = await PlanManager.verifyUserSubscription(u);
+            setPlanStatus(verified || { isPaid: false, isCloudEnabled: false });
+          } else if (typeof PlanManager?.getPlanStatus === 'function') {
+            setPlanStatus(PlanManager.getPlanStatus(u));
+          }
         } catch {
-          setPlanStatus(PlanManager.getPlanStatus());
+          if (typeof PlanManager?.getPlanStatus === 'function') {
+            setPlanStatus(PlanManager.getPlanStatus(u));
+          } else {
+            setPlanStatus({ isPaid: false, isCloudEnabled: false });
+          }
         }
       }
     });
@@ -232,7 +256,6 @@ export default function SyncButton() {
   }, [activeUid]);
 
   // ⚡ 1. REAL-TIME AUTO-MIRRORING EVENT LISTENER FOR 'dexie-data-mutated'
-  // Saves to Hard Disk Master JSON immediately whenever invoices, items, or production are saved
   useEffect(() => {
     if (isDuplicate) return;
 
@@ -516,7 +539,6 @@ export default function SyncButton() {
 
     const interval = setInterval(() => {
       if (!isSyncingRef.current) {
-        // Guarantee local Hard Disk Master JSON is constantly mirrored
         DualStorageManager.syncToMasterDiskJson();
         autoSaveSingleJsonDebounced(activeUid, userEmail, 1000);
 
