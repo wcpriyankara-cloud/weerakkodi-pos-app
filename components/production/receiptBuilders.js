@@ -1,248 +1,726 @@
-// components/production/receiptBuilders.js
+'use client';
 
-import { nn, fmt, esc, getPortalLink, partLineNet, partLineGross } from './utils';
-import { PAY_OPTIONS } from './constants';
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  collection,
+  getDocs,
+  updateDoc,
+  doc,
+  query,
+  where,
+  Timestamp,
+  increment,
+  serverTimestamp,
+} from 'firebase/firestore';
+import { db, auth } from '../../firebaseConfig';
+import localDb from '@/lib/dexieDb';
 import { T } from './translations';
+import { S } from './styles';
+import { PAY_OPTIONS } from './constants';
+import { nn, fmt, genInvoice, getPortalLink, displayPhone } from './utils';
+import { syncIncome } from './cashSync';
+import ShareActions from './ShareActions';
 
-export function buildReceiptText(entry, invSettings, lang = 'si') {
+// Helper: Dexie table safe getter
+const getDexieTable = (dbInstance, tableName) => {
+  if (!dbInstance) return null;
+  try {
+    if (dbInstance[tableName]) return dbInstance[tableName];
+    if (typeof dbInstance.table === 'function') {
+      return dbInstance.table(tableName);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
+// Helper: Trigger Hard Disk master JSON auto-mirroring
+const notifyDexieMutated = (tableName, detail = {}) => {
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(
+        new CustomEvent('dexie-data-mutated', {
+          detail: { table: tableName, timestamp: Date.now(), ...detail },
+        })
+      );
+    } catch (err) {
+      console.warn('[BillModal] Failed to dispatch dexie-data-mutated:', err);
+    }
+  }
+};
+
+export default function BillModal({
+  show,
+  onClose,
+  billData,
+  lang,
+  onPaymentSaved,
+  uid,
+  invSettings,
+  user: propUser,
+  userProfile: propUserProfile,
+  isPro: propIsPro,
+}) {
   const t = T[lang] || T.si;
-  const L = [];
 
-  const bizName  = invSettings?.businessName || invSettings?.shopName || entry.businessName || '';
-  const bizPhone = invSettings?.phone || '';
-  const bizAddr  = invSettings?.address || '';
+  // Authentication & Tier Detection
+  const activeUser = propUser || auth?.currentUser || null;
+  const activeProfile = propUserProfile || null;
 
-  L.push(`🧾 *${bizName}*`);
-  if (bizAddr)  L.push(`📍 ${bizAddr}`);
-  if (bizPhone) L.push(`📞 ${bizPhone}`);
-  L.push(`📋 ${entry.batchNumber || entry.invoiceNumber || ''}`);
-  L.push('━━━━━━━━━━━━━━━');
+  const checkIsProUser = (u, p) => {
+    if (propIsPro !== undefined && propIsPro !== null) return Boolean(propIsPro);
+    const email = (u?.email || p?.email || '').toLowerCase().trim();
+    if (email === 'wcpriyankara@gmail.com') return true;
+    if (p?.role === 'super_admin' || u?.role === 'super_admin') return true;
+    if (p?.isPro === true || u?.isPro === true) return true;
+    if (p?.subscriptionPlan === 'pro' || u?.subscriptionPlan === 'pro') return true;
+    return false;
+  };
 
-  if (entry.customerName)  L.push(`👤 ${entry.customerName}`);
-  if (entry.vehicleNumber) L.push(`🚗 ${entry.vehicleNumber}`);
-  L.push(`📅 ${entry.date || ''}`);
-  if (entry.shift) L.push(`⏰ ${t[entry.shift] || entry.shift}`);
-  L.push('');
+  const isPro = checkIsProUser(activeUser, activeProfile);
+  const cleanUid = (uid || activeUser?.uid || '').trim();
 
-  entry.outputs?.forEach((o) => {
-    if (nn(o.qty) > 0) {
-      const up = nn(o.unitPrice);
-      const lt = nn(o.qty) * up;
-      if (up > 0)
-        L.push(`🪨 ${o.product}: ${nn(o.qty)} ${o.unit} × Rs.${fmt(up)} = Rs.${fmt(lt)}`);
-      else
-        L.push(`🪨 ${o.product}: ${nn(o.qty)} ${o.unit}`);
+  const [payments, setPayments] = useState([{ method: 'cash', amount: '' }]);
+  const [saving, setSaving] = useState(false);
+  const [done, setDone] = useState(false);
+  const [custData, setCustData] = useState(null);
+  const [accountLinkCopied, setAccountLinkCopied] = useState(false);
+  const billRef = useRef(null);
+
+  // Load customer information (Dexie for Free / Firestore for Pro)
+  useEffect(() => {
+    if (!show || !billData) return;
+    setDone(false);
+    setSaving(false);
+    setAccountLinkCopied(false);
+    setPayments([{ method: 'cash', amount: String(billData.grandTotal || '') }]);
+    setCustData(null);
+
+    if (!cleanUid || !billData.customerName) return;
+
+    let isMounted = true;
+
+    const fetchCustomer = async () => {
+      const searchName = String(billData.customerName).trim().toLowerCase();
+
+      // 1. Read from local Dexie IndexedDB (0% Firebase Quota)
+      try {
+        const custTable = getDexieTable(localDb, 'customers');
+        if (custTable) {
+          const allCustomers = await custTable.toArray();
+          const matched = allCustomers.find((c) => {
+            const isUserRecord = !c.uid && !c.userId ? true : c.uid === cleanUid || c.userId === cleanUid;
+            return isUserRecord && String(c.name || '').trim().toLowerCase() === searchName;
+          });
+
+          if (matched && isMounted) {
+            setCustData(matched);
+            if (!isPro) return;
+          }
+        }
+      } catch (err) {
+        console.warn('[BillModal] Dexie customer lookup error:', err);
+      }
+
+      // 2. Cloud Sync if Pro Tier
+      if (isPro) {
+        try {
+          const q = query(
+            collection(db, 'customers'),
+            where('uid', '==', cleanUid),
+            where('name', '==', billData.customerName)
+          );
+          const snap = await getDocs(q);
+          if (!snap.empty && isMounted) {
+            const cloudCust = { id: snap.docs[0].id, ...snap.docs[0].data() };
+            setCustData(cloudCust);
+
+            try {
+              const custTable = getDexieTable(localDb, 'customers');
+              if (custTable) {
+                await custTable.put(cloudCust);
+              }
+            } catch {}
+          }
+        } catch (cloudErr) {
+          console.warn('[BillModal] Firestore customer lookup error:', cloudErr);
+        }
+      }
+    };
+
+    fetchCustomer();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [show, billData, cleanUid, isPro]);
+
+  if (!show || !billData) return null;
+
+  const previousDebt = nn(billData.previousCustomerBalance ?? 0);
+  const actualPayments = payments
+    .map((p) => ({ method: p.method, amount: nn(p.amount) }))
+    .filter((p) => p.method !== 'credit' && p.amount > 0);
+  const creditSelected = payments.some((p) => p.method === 'credit');
+  const totalPaid = actualPayments.reduce((s, p) => s + p.amount, 0);
+  const balance = Math.max(0, nn(billData.grandTotal) - totalPaid);
+  const totalDebt = previousDebt + balance;
+  const accountUrl = getPortalLink(custData?.portalAccessKey || billData.customerPortalKey || '');
+  const customerPhone = custData?.phone || billData.customerPhone || '';
+
+  const handleSave = async () => {
+    if (!billData.entryId || done || !cleanUid) return;
+    setSaving(true);
+
+    try {
+      const cusId = custData?.id || billData.customerId || '';
+      const savedPayments =
+        actualPayments.length > 0
+          ? actualPayments
+          : creditSelected
+          ? [{ method: 'credit', amount: 0 }]
+          : [];
+
+      const paymentStatus = balance <= 0 ? 'paid' : totalPaid > 0 ? 'partial' : 'pending';
+      const nowIso = new Date().toISOString();
+
+      const entryUpdateData = {
+        invoiceNumber: billData.invoiceNo,
+        payments: savedPayments,
+        totalPaid,
+        balanceDue: balance,
+        paymentStatus,
+        billGeneratedAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      // 1. LOCAL DEXIE OPERATIONS (Free & Pro)
+      const prodTable = getDexieTable(localDb, 'productionEntries');
+      if (prodTable) {
+        const existingEntry = await prodTable.get(billData.entryId);
+        if (existingEntry) {
+          await prodTable.put({
+            ...existingEntry,
+            ...entryUpdateData,
+            uid: cleanUid,
+            userId: cleanUid,
+          });
+        } else {
+          await prodTable.put({
+            id: billData.entryId,
+            ...billData,
+            ...entryUpdateData,
+            uid: cleanUid,
+            userId: cleanUid,
+          });
+        }
+        notifyDexieMutated('productionEntries', { action: 'update', id: billData.entryId });
+      }
+
+      // Customer Balance update locally
+      if (cusId && totalPaid > 0) {
+        const custTable = getDexieTable(localDb, 'customers');
+        if (custTable) {
+          const existingCust = await custTable.get(cusId);
+          if (existingCust) {
+            const currentBal = Number(existingCust.currentBalance || existingCust.balance || 0);
+            await custTable.put({
+              ...existingCust,
+              currentBalance: currentBal - totalPaid,
+              updatedAt: nowIso,
+            });
+            notifyDexieMutated('customers', { action: 'update', id: cusId });
+          }
+        }
+      }
+
+      // Cash transaction record locally
+      if (totalPaid > 0) {
+        const cashTable = getDexieTable(localDb, 'cashTransactions');
+        if (cashTable) {
+          const cashRecord = {
+            id: `cash_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+            uid: cleanUid,
+            userId: cleanUid,
+            type: 'income',
+            category: 'Production / Sales',
+            amount: totalPaid,
+            date: billData.date || nowIso.split('T')[0],
+            time: new Date().toLocaleTimeString(),
+            description: `Payment for Inv #${billData.invoiceNo} (${billData.businessName || ''})`,
+            source: 'production_bill',
+            referenceId: billData.entryId,
+            invoiceNo: billData.invoiceNo,
+            customerName: billData.customerName || '',
+            customerId: cusId,
+            payments: actualPayments,
+            createdAt: nowIso,
+          };
+          await cashTable.put(cashRecord);
+          notifyDexieMutated('cashTransactions', { action: 'create', id: cashRecord.id });
+        }
+      }
+
+      // 2. CLOUD SYNC (Pro Tier & Super Admin)
+      if (isPro) {
+        try {
+          await updateDoc(doc(db, 'productionEntries', billData.entryId), {
+            ...entryUpdateData,
+            billGeneratedAt: Timestamp.now(),
+          });
+
+          if (cusId && totalPaid > 0) {
+            try {
+              await updateDoc(doc(db, 'customers', cusId), {
+                currentBalance: increment(-totalPaid),
+                updatedAt: serverTimestamp(),
+              });
+            } catch (err) {
+              console.warn('[BillModal] Cloud customer balance update error:', err);
+            }
+          }
+
+          if (totalPaid > 0) {
+            try {
+              await syncIncome(cleanUid, {
+                entryId: billData.entryId,
+                invoiceNo: billData.invoiceNo,
+                batchNumber: billData.batchNumber || '',
+                customerName: billData.customerName || '',
+                customerId: cusId,
+                customerPhone,
+                vehicleNumber: billData.vehicleNumber || '',
+                businessType: billData.businessType,
+                businessName: billData.businessName,
+                businessIcon: billData.businessIcon,
+                payments: actualPayments,
+                date: billData.date,
+                shift: billData.shift || '',
+              });
+            } catch (err) {
+              console.warn('[BillModal] Cloud syncIncome error:', err);
+            }
+          }
+        } catch (cloudErr) {
+          console.warn('[BillModal] Cloud update error:', cloudErr);
+        }
+      }
+
+      setDone(true);
+      onPaymentSaved?.();
+    } catch (e) {
+      alert(e.message || 'Payment processing error');
+    } finally {
+      setSaving(false);
     }
-  });
+  };
 
-  entry.serviceItems?.forEach((si) => {
-    if (si.name && nn(si.rate) > 0)
-      L.push(`🔧 ${si.name}: Rs.${fmt(nn(si.qty) * nn(si.rate))}`);
-  });
-
-  entry.partsUsed?.forEach((p) => {
-    if (p.name) L.push(`🔩 ${p.name} ×${p.qty}: Rs.${fmt(partLineNet(p))}`);
-  });
-
-  entry.harvests?.forEach((h) => {
-    if (nn(h.qty) > 0)
-      L.push(`🌿 ${h.crop}: ${nn(h.qty)} ${h.unit || 'kg'} × Rs.${fmt(h.pricePerUnit)}`);
-  });
-
-  L.push('━━━━━━━━━━━━━━━');
-  const total = nn(entry.grandTotal || entry.totalIncome || entry.totalCost || 0);
-  L.push(`💰 *Total: Rs.${fmt(total)}*`);
-
-  if (entry.payments?.length) {
-    entry.payments.forEach((p) => {
-      const pm = PAY_OPTIONS.find((po) => po.key === p.method);
-      if (nn(p.amount) > 0)
-        L.push(`${pm?.icon || '💵'} ${pm?.label || p.method}: Rs.${fmt(p.amount)}`);
-    });
-  }
-
-  if (nn(entry.balanceDue) > 0)
-    L.push(`❗ *Balance: Rs.${fmt(entry.balanceDue)}*`);
-
-  const prevDebt = nn(entry.previousCustomerBalance || 0);
-  const balDue   = nn(entry.balanceDue || 0);
-
-  if (entry.customerName && (prevDebt > 0 || balDue > 0)) {
-    L.push('');
-    L.push('📊 *ණය සාරාංශය*');
-    if (prevDebt > 0) L.push(`  පෙර: Rs.${fmt(prevDebt)}`);
-    if (balDue   > 0) L.push(`  මෙම බිල: Rs.${fmt(balDue)}`);
-    L.push(`  *මුළු: Rs.${fmt(prevDebt + balDue)}*`);
-  }
-
-  if (entry.remark) {
-    L.push('');
-    L.push(`📝 ${entry.remark}`);
-  }
-
-  const portalLink = getPortalLink(entry.customerPortalKey);
-  if (portalLink && entry.customerName) {
-    L.push('');
-    L.push(`👤 ගිණුම: ${portalLink}`);
-  }
-
-  L.push('\n🙏 ස්තූතියි!');
-  return L.join('\n');
-}
-
-export function buildReceiptHTML(entry, invSettings) {
-  const bizName  = invSettings?.businessName || invSettings?.shopName || entry.businessName || '';
-  const bizPhone = invSettings?.phone || '';
-  const bizAddr  = invSettings?.address || '';
-  const logo     = invSettings?.logo || '';
-  const footer   = invSettings?.footerMessage || 'Thank You!';
-  const total    = nn(entry.grandTotal || entry.totalIncome || entry.totalCost || 0);
-  const balDue   = nn(entry.balanceDue || 0);
-  const prevDebt = nn(entry.previousCustomerBalance || 0);
-  const newTotalDebt = prevDebt + balDue;
-  const portalLink   = getPortalLink(entry.customerPortalKey || entry.customerId);
-
-  let h = `<!DOCTYPE html><html><head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1.0">
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Courier New',monospace;width:80mm;max-width:80mm;margin:0 auto;padding:3mm;font-size:12px;line-height:1.5;color:#000!important;font-weight:bold!important}
-div,span,td,th,p{color:#000!important;font-weight:bold!important}
-.center{text-align:center}.right{text-align:right}
-.line{border-top:1px dashed #000;margin:6px 0}
-.dbl-line{border-top:2px solid #000;margin:6px 0}
-.row{display:flex;justify-content:space-between;padding:2px 0}
-.big{font-size:18px}.xl{font-size:22px}
-.sm{font-size:10px}.xs{font-size:9px}
-.mt4{margin-top:4px}.mt8{margin-top:8px}.mb4{margin-bottom:4px}
-.border-box{border:1px solid #000;padding:6px;margin:6px 0}
-.debt-box{border:2px solid #000;padding:8px;margin:8px 0;text-align:center}
-.portal-box{border:1px dashed #000;padding:8px;margin:8px 0;text-align:center}
-.logo-img{max-height:45px;margin-bottom:4px}
-@media print{
-  body{width:80mm!important;padding:2mm!important}
-  .no-print{display:none!important}
-  @page{size:80mm auto;margin:1mm}
-}
-@media screen{
-  body{background:#f8f8f8;padding:16px}
-  .print-wrap{background:white;padding:12px;box-shadow:0 2px 10px rgba(0,0,0,0.1);max-width:80mm;margin:0 auto}
-}
-</style>
-</head><body><div class="print-wrap">`;
-
-  if (logo)
-    h += `<div class="center"><img src="${esc(logo)}" alt="Logo" class="logo-img"/></div>`;
-
-  h += `<div class="center big">${esc(bizName)}</div>`;
-  if (bizAddr)  h += `<div class="center sm">${esc(bizAddr)}</div>`;
-  if (bizPhone) h += `<div class="center sm">Tel: ${esc(bizPhone)}</div>`;
-  h += `<div class="line"></div>`;
-  h += `<div class="row">
-    <span>${esc(entry.batchNumber || entry.invoiceNumber || '')}</span>
-    <span>${esc(entry.date || '')}</span>
-  </div>`;
-
-  const shiftLabel = T.si?.[entry.shift] || entry.shift;
-  if (entry.shift)         h += `<div class="sm">⏰ ${esc(shiftLabel)}</div>`;
-  if (entry.customerName)  h += `<div class="mt4">👤 ${esc(entry.customerName)}</div>`;
-  if (entry.customerPhone) h += `<div class="sm">📱 ${esc(entry.customerPhone)}</div>`;
-  if (entry.vehicleNumber) h += `<div>🚗 ${esc(entry.vehicleNumber)}</div>`;
-  h += `<div class="line"></div>`;
-
-  // Outputs
-  entry.outputs?.forEach((o) => {
-    if (nn(o.qty) > 0) {
-      const up = nn(o.unitPrice);
-      const lt = nn(o.qty) * up;
-      if (up > 0)
-        h += `<div class="row"><span>🪨 ${esc(o.product)} ${nn(o.qty)} ${esc(o.unit)}</span><span>${fmt(lt)}</span></div>`;
-      else
-        h += `<div class="row"><span>🪨 ${esc(o.product)}</span><span>${nn(o.qty)} ${esc(o.unit)}</span></div>`;
+  const handleCopyLink = async () => {
+    if (!accountUrl) return;
+    try {
+      await navigator.clipboard.writeText(accountUrl);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = accountUrl;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
     }
-  });
+    setAccountLinkCopied(true);
+    setTimeout(() => setAccountLinkCopied(false), 3000);
+  };
 
-  // Services
-  entry.serviceItems?.forEach((si) => {
-    if (si.name && nn(si.rate) > 0) {
-      const lt = nn(si.qty) * nn(si.rate);
-      h += `<div class="row"><span>🔧 ${esc(si.name)}${nn(si.qty) > 1 ? ' ×' + nn(si.qty) : ''}</span><span>${fmt(lt)}</span></div>`;
-    }
-  });
+  const entryForShare = {
+    ...billData,
+    batchNumber: billData.batchNumber || billData.invoiceNo,
+    payments: actualPayments,
+    totalPaid,
+    balanceDue: balance,
+    previousCustomerBalance: previousDebt,
+    customerPortalKey: custData?.portalAccessKey || billData.customerPortalKey || '',
+  };
 
-  // Parts
-  entry.partsUsed?.forEach((p) => {
-    if (p.name) {
-      h += `<div class="row"><span>🔩 ${esc(p.name)} ×${p.qty}</span><span>${fmt(partLineNet(p))}</span></div>`;
-      if (nn(p.discount) > 0)
-        h += `<div class="row sm"><span>   Disc ${p.discount}%</span><span>-${fmt(partLineGross(p) * nn(p.discount) / 100)}</span></div>`;
-    }
-  });
+  return (
+    <div style={S.overlay}>
+      <div
+        style={{
+          background: 'white',
+          borderRadius: 16,
+          width: '100%',
+          maxWidth: 480,
+          padding: 24,
+          boxShadow: '0 20px 60px rgba(0,0,0,0.3)',
+          maxHeight: '90vh',
+          overflowY: 'auto',
+        }}
+      >
+        <div ref={billRef}>
+          {invSettings?.logo && (
+            <div style={{ textAlign: 'center', marginBottom: 6 }}>
+              <img src={invSettings.logo} alt="Logo" style={{ maxHeight: 50 }} />
+            </div>
+          )}
+          <h2 style={{ textAlign: 'center', margin: '0 0 4px' }}>
+            {billData.businessIcon} {invSettings?.businessName || billData.businessName}
+          </h2>
+          {invSettings?.address && (
+            <p style={{ textAlign: 'center', margin: '0 0 2px', color: '#64748b', fontSize: 11 }}>
+              📍 {invSettings.address}
+            </p>
+          )}
+          {invSettings?.phone && (
+            <p style={{ textAlign: 'center', margin: '0 0 8px', color: '#64748b', fontSize: 11 }}>
+              📞 {invSettings.phone}
+            </p>
+          )}
+          <p style={{ textAlign: 'center', margin: '0 0 14px', color: '#64748b', fontSize: 13 }}>
+            {billData.invoiceNo}
+          </p>
 
-  // Harvests
-  entry.harvests?.forEach((hr) => {
-    if (nn(hr.qty) > 0) {
-      const lv = nn(hr.qty) * nn(hr.pricePerUnit);
-      h += `<div class="row"><span>🌿 ${esc(hr.crop)} ${nn(hr.qty)} ${esc(hr.unit || 'kg')}</span><span>${fmt(lv)}</span></div>`;
-    }
-  });
+          <div
+            style={{
+              background: '#f8fafc',
+              borderRadius: 10,
+              padding: 12,
+              marginBottom: 16,
+              fontSize: 14,
+            }}
+          >
+            {billData.customerName && (
+              <div>
+                👤 <strong>{billData.customerName}</strong>
+              </div>
+            )}
+            {customerPhone && <div style={{ marginTop: 4 }}>📱 {displayPhone(customerPhone)}</div>}
+            {billData.vehicleNumber && <div style={{ marginTop: 4 }}>🚗 {billData.vehicleNumber}</div>}
+            {billData.date && (
+              <div style={{ color: '#64748b', fontSize: 12, marginTop: 4 }}>📅 {billData.date}</div>
+            )}
+          </div>
 
-  // Total
-  h += `<div class="dbl-line"></div>`;
-  h += `<div class="row"><span class="big">TOTAL</span><span class="xl">Rs.${fmt(total)}</span></div>`;
-  h += `<div class="dbl-line"></div>`;
+          {billData.serviceItems
+            ?.filter((si) => si.name && nn(si.rate) > 0)
+            .map((si, i) => (
+              <div
+                key={i}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  padding: '6px 0',
+                  borderBottom: '1px solid #f1f5f9',
+                  fontSize: 13,
+                }}
+              >
+                <span>🔧 {si.name}</span>
+                <span style={{ fontWeight: 700 }}>Rs.{fmt(nn(si.qty) * nn(si.rate))}</span>
+              </div>
+            ))}
 
-  // Payments
-  if (entry.payments?.length) {
-    entry.payments.forEach((p) => {
-      const pm = PAY_OPTIONS.find((po) => po.key === p.method);
-      if (nn(p.amount) > 0)
-        h += `<div class="row"><span>${pm?.icon || '💵'} ${pm?.label || p.method}</span><span>Rs.${fmt(p.amount)}</span></div>`;
-      else if (p.method === 'credit')
-        h += `<div class="row"><span>📌 Credit</span><span>—</span></div>`;
-    });
-  }
+          {billData.partsUsed
+            ?.filter((p) => p.name)
+            .map((p, i) => (
+              <div
+                key={i}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  padding: '6px 0',
+                  borderBottom: '1px solid #f1f5f9',
+                  fontSize: 13,
+                }}
+              >
+                <span>
+                  🔩 {p.name} ×{p.qty}
+                </span>
+                <span style={{ fontWeight: 700, color: '#16a34a' }}>
+                  Rs.{fmt(nn(p.qty) * nn(p.sellPrice) * (1 - nn(p.discount) / 100))}
+                </span>
+              </div>
+            ))}
 
-  // Balance
-  if (balDue > 0)
-    h += `<div class="border-box center"><div class="sm">මෙම බිල ශේෂය</div><div class="xl">Rs.${fmt(balDue)}</div></div>`;
-  else if (total > 0)
-    h += `<div class="center mt4" style="font-size:14px">✅ PAID IN FULL</div>`;
+          {billData.remark && (
+            <div
+              style={{
+                padding: 10,
+                background: '#fffbeb',
+                border: '1px solid #fde68a',
+                borderRadius: 8,
+                marginTop: 10,
+                fontSize: 12,
+              }}
+            >
+              📝 {billData.remark}
+            </div>
+          )}
 
-  // Debt summary
-  if (entry.customerName && (prevDebt > 0 || balDue > 0)) {
-    h += `<div class="debt-box"><div class="sm mb4">📊 ණය සාරාංශය</div>`;
-    if (prevDebt > 0)
-      h += `<div class="row"><span>පෙර ණය</span><span>Rs.${fmt(prevDebt)}</span></div>`;
-    if (balDue > 0)
-      h += `<div class="row"><span>මෙම බිල</span><span>Rs.${fmt(balDue)}</span></div>`;
-    h += `<div class="line"></div>`;
-    h += `<div class="row"><span class="big">මුළු ණය</span><span class="big">Rs.${fmt(newTotalDebt)}</span></div></div>`;
-  }
+          <div
+            style={{
+              fontWeight: 900,
+              fontSize: 30,
+              textAlign: 'center',
+              padding: 16,
+              background: '#f0f9ff',
+              color: '#0369a1',
+              borderRadius: 12,
+              marginBottom: 16,
+              marginTop: 12,
+            }}
+          >
+            Rs.{fmt(billData.grandTotal)}
+          </div>
 
-  // Remark
-  if (entry.remark)
-    h += `<div class="border-box"><div class="xs">📝 සටහන:</div><div class="sm">${esc(entry.remark)}</div></div>`;
+          {balance > 0 && (
+            <div
+              style={{
+                padding: 12,
+                background: '#fef2f2',
+                border: '1px solid #fecaca',
+                borderRadius: 12,
+                marginBottom: 12,
+                textAlign: 'center',
+              }}
+            >
+              <div style={{ fontSize: 12, color: '#991b1b', fontWeight: 700 }}>{t.balanceDue}</div>
+              <div style={{ fontSize: 22, fontWeight: 900, color: '#dc2626' }}>Rs.{fmt(balance)}</div>
+            </div>
+          )}
 
-  // Footer
-  h += `<div class="center mt8 sm">${esc(footer)}</div>`;
+          {totalDebt > 0 && (
+            <div
+              style={{
+                padding: 14,
+                background: 'linear-gradient(135deg,#fff1f2,#fef2f2)',
+                border: '2px solid #fecaca',
+                borderRadius: 12,
+                marginBottom: 14,
+                textAlign: 'center',
+              }}
+            >
+              <div style={{ fontSize: 11, color: '#991b1b', fontWeight: 800 }}>📌 {t.totalDebt}</div>
+              <div style={{ fontSize: 26, fontWeight: 900, color: '#b91c1c', marginTop: 4 }}>
+                Rs.{fmt(totalDebt)}
+              </div>
+              <div
+                style={{
+                  fontSize: 11,
+                  color: '#991b1b',
+                  marginTop: 6,
+                  display: 'flex',
+                  justifyContent: 'center',
+                  gap: 16,
+                  flexWrap: 'wrap',
+                }}
+              >
+                {previousDebt > 0 && (
+                  <span>
+                    {t.previousDebt}: Rs.{fmt(previousDebt)}
+                  </span>
+                )}
+                {balance > 0 && (
+                  <span>
+                    {t.thisBalance}: Rs.{fmt(balance)}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
-  // Portal link
-  if (portalLink && entry.customerName)
-    h += `<div class="portal-box"><div class="xs mb4">👤 ඔබේ ගිණුම බලන්න</div><div class="xs" style="word-break:break-all">${esc(portalLink)}</div></div>`;
+        {/* Payment Method */}
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+            {PAY_OPTIONS.map((po) => (
+              <button
+                key={po.key}
+                onClick={() =>
+                  setPayments([
+                    {
+                      method: po.key,
+                      amount: po.key === 'credit' ? '0' : String(billData.grandTotal || ''),
+                    },
+                  ])
+                }
+                style={{
+                  flex: 1,
+                  minWidth: 48,
+                  padding: '8px 4px',
+                  borderRadius: 8,
+                  cursor: 'pointer',
+                  fontSize: 18,
+                  border:
+                    payments[0]?.method === po.key
+                      ? '2px solid #3b82f6'
+                      : '1px solid #e2e8f0',
+                  background: payments[0]?.method === po.key ? '#eff6ff' : 'white',
+                }}
+              >
+                {po.icon}
+              </button>
+            ))}
+          </div>
 
-  // Timestamp
-  h += `<div class="center xs mt4">${new Date().toLocaleString('si-LK')}</div>`;
+          <input
+            type="text"
+            inputMode="decimal"
+            pattern="[0-9]*\.?[0-9]*"
+            value={payments[0]?.amount || ''}
+            disabled={payments[0]?.method === 'credit'}
+            onChange={(e) => {
+              const val = e.target.value;
+              if (val === '' || /^\d*\.?\d{0,2}$/.test(val))
+                setPayments([{ ...payments[0], amount: val }]);
+            }}
+            onBlur={(e) => {
+              const val = e.target.value.trim();
+              if (val === '' || val === '.') {
+                setPayments([{ ...payments[0], amount: '' }]);
+                return;
+              }
+              const num = parseFloat(val);
+              if (!isNaN(num)) setPayments([{ ...payments[0], amount: String(num) }]);
+            }}
+            onFocus={(e) => {
+              setTimeout(() => {
+                try {
+                  e.target.setSelectionRange(0, e.target.value.length);
+                } catch {}
+              }, 50);
+            }}
+            placeholder="0.00"
+            style={{
+              width: '100%',
+              padding: 14,
+              borderRadius: 10,
+              border:
+                payments[0]?.method === 'credit'
+                  ? '1px solid #e2e8f0'
+                  : '2px solid #3b82f6',
+              fontSize: 22,
+              fontWeight: 900,
+              textAlign: 'center',
+              boxSizing: 'border-box',
+              fontFamily: 'monospace',
+              letterSpacing: 1,
+              background: payments[0]?.method === 'credit' ? '#f8fafc' : 'white',
+              color: payments[0]?.method === 'credit' ? '#94a3b8' : '#1e293b',
+              outline: 'none',
+            }}
+          />
+        </div>
 
-  // Print button
-  h += `<div class="no-print" style="text-align:center;margin-top:16px">
-<button
-  onclick="window.print();setTimeout(()=>window.close(),800)"
-  style="padding:14px 36px;background:#000;color:#fff;border:none;border-radius:8px;font-size:16px;font-weight:900;cursor:pointer">
-  🖨️ PRINT
-</button></div>`;
+        {/* Buttons */}
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+          {done ? (
+            <div
+              style={{
+                flex: 2,
+                textAlign: 'center',
+                color: '#16a34a',
+                fontWeight: 900,
+                padding: 14,
+                background: '#dcfce7',
+                borderRadius: 10,
+              }}
+            >
+              ✅
+            </div>
+          ) : (
+            <button
+              onClick={handleSave}
+              disabled={saving || (totalPaid <= 0 && !creditSelected)}
+              style={{
+                flex: 2,
+                padding: 14,
+                borderRadius: 10,
+                background: saving ? '#86efac' : '#16a34a',
+                color: 'white',
+                border: 'none',
+                fontWeight: 900,
+                cursor: 'pointer',
+                fontSize: 14,
+              }}
+            >
+              {saving ? '⏳' : `✅ ${t.savePayment}`}
+            </button>
+          )}
+          <button
+            onClick={onClose}
+            style={{
+              padding: '14px 20px',
+              borderRadius: 10,
+              background: '#f1f5f9',
+              border: 'none',
+              cursor: 'pointer',
+              fontSize: 16,
+            }}
+          >
+            ✕
+          </button>
+        </div>
 
-  h += `</div></body></html>`;
-  return h;
+        <ShareActions
+          entry={entryForShare}
+          invSettings={invSettings}
+          lang={lang}
+          phone={customerPhone}
+        />
+
+        {accountUrl && (
+          <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+            <a
+              href={accountUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{
+                flex: 1,
+                padding: '12px 14px',
+                borderRadius: 10,
+                textAlign: 'center',
+                textDecoration: 'none',
+                background: '#eff6ff',
+                color: '#1d4ed8',
+                fontWeight: 700,
+                border: '2px solid #bfdbfe',
+                fontSize: 13,
+              }}
+            >
+              👤 {t.viewAccount}
+            </a>
+            <button
+              onClick={handleCopyLink}
+              style={{
+                flex: 1,
+                padding: '12px 14px',
+                borderRadius: 10,
+                border: '2px solid #e2e8f0',
+                background: accountLinkCopied ? '#dcfce7' : '#f8fafc',
+                color: accountLinkCopied ? '#16a34a' : '#475569',
+                fontWeight: 700,
+                cursor: 'pointer',
+                fontSize: 13,
+              }}
+            >
+              {accountLinkCopied ? t.accountLinkCopied : t.copyAccountLink}
+            </button>
+          </div>
+        )}
+
+        <div
+          style={{
+            textAlign: 'center',
+            marginTop: 14,
+            fontSize: 11,
+            color: isPro ? '#16a34a' : '#64748b',
+            fontWeight: 600,
+          }}
+        >
+          {isPro
+            ? '☁️ Cloud Sync Active (Pro Plan)'
+            : '💻 PC Offline Storage (Free Tier - 0% Cloud Quota)'}
+        </div>
+      </div>
+    </div>
+  );
 }
