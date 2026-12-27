@@ -18,7 +18,7 @@ export default function AddItemPage() {
       }
     >
       <ItemFormPage
-        mode="add"
+        mode="new"
         onSuccess={() => router.push('/items')}
         onCancel={() => router.push('/items')}
       />

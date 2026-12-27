@@ -19,10 +19,12 @@ function ItemEditContent({ id: propId }) {
       <div className="min-h-screen bg-slate-900 text-slate-300 flex flex-col items-center justify-center p-6">
         <div className="bg-slate-800 p-6 rounded-2xl border border-slate-700 text-center max-w-md shadow-xl">
           <p className="text-amber-400 text-lg font-bold mb-2">⚠️ භාණ්ඩයේ ID අංකය හමු නොවීය</p>
-          <p className="text-slate-400 text-sm mb-4">කරුණාකර භාණ්ඩ ලැයිස්තුවෙන් සංස්කරණය කිරීමට අවශ්‍ය භාණ්ඩය නැවත තෝරන්න.</p>
+          <p className="text-slate-400 text-sm mb-4">
+            කරුණාකර භාණ්ඩ ලැයිස්තුවෙන් සංස්කරණය කිරීමට අවශ්‍ය භාණ්ඩය නැවත තෝරන්න.
+          </p>
           <button
             onClick={() => router.push('/items')}
-            className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2 rounded-lg text-sm transition-colors"
+            className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2 rounded-lg text-sm transition-colors shadow-md"
           >
             භාණ්ඩ ලැයිස්තුවට යන්න
           </button>
@@ -42,7 +44,7 @@ function ItemEditContent({ id: propId }) {
   );
 }
 
-// Next.js Static Export හිදී useSearchParams සඳහා අත්‍යවශ්‍ය Suspense Wrapper එක
+// Next.js Static Export & useSearchParams සඳහා අත්‍යවශ්‍ය Suspense Wrapper එක
 export default function ItemEditClient(props) {
   return (
     <Suspense

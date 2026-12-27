@@ -11,7 +11,7 @@ import {
   onSnapshot, deleteDoc, doc,
 } from 'firebase/firestore';
 
-// ★ OFFLINE IMPORTS
+// ★ OFFLINE / LOCAL STORAGE IMPORTS
 import {
   saveItemsBulkLocal, getItemsLocal, deleteItemLocal,
   addToSyncQueue, getSyncQueue,
@@ -23,30 +23,47 @@ import { processSyncQueue } from '@/lib/syncManager';
 import { getSafeImageUrl, DEFAULT_IMG as HELPER_DEFAULT_IMG, deleteImageFromStorage }
   from '@/helpers/imageHelpers';
 
+// ✅ Defensive Dual Storage Sync Helper
+const syncLocalMasterJson = async (uid, email) => {
+  try {
+    const DualModule = await import('@/lib/dualStorageManager').catch(() => null);
+    const syncFunc = DualModule?.syncToMasterJson || DualModule?.default?.syncToMasterJson;
+    if (typeof syncFunc === 'function') {
+      await syncFunc(uid, email);
+    }
+  } catch (err) {
+    console.warn('[ItemsPage] Master JSON sync notice:', err?.message);
+  }
+};
+
 // ✅ Offline-Safe Default Image Fallback (Infinite Loop වැළැක්වීමට)
 const DEFAULT_IMG = HELPER_DEFAULT_IMG || "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='18' height='18' x='3' y='3' rx='2' ry='2'/%3E%3Ccircle cx='9' cy='9' r='2'/%3E%3Cpath d='m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21'/%3E%3C/svg%3E";
 
 export default function ItemsPage() {
-  const { user } = useUserAuth();
-  const router   = useRouter();
+  const { user, userProfile } = useUserAuth();
+  const router = useRouter();
   const { lang } = useLang();
 
-  const [items, setItems]             = useState([]);
-  const [isLoading, setIsLoading]     = useState(true);
+  const [items, setItems] = useState([]);
+  const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
 
+  // Cloud Access Verification (Super Admin or Pro Plan)
+  const isSuperAdmin = user?.email === 'wcpriyankara@gmail.com';
+  const isCloudEnabled = isSuperAdmin || Boolean(userProfile?.isCloudEnabled || userProfile?.plan === 'pro');
+
   // ★ OFFLINE: Online/Offline state + sync status
-  const [online, setOnline]           = useState(
+  const [online, setOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
-  const [syncCount, setSyncCount]     = useState(0);
-  const [syncing, setSyncing]         = useState(false);
-  const [syncMsg, setSyncMsg]         = useState('');
-  const isCachingRef                  = useRef(false);
+  const [syncCount, setSyncCount] = useState(0);
+  const [syncing, setSyncing] = useState(false);
+  const [syncMsg, setSyncMsg] = useState('');
+  const isCachingRef = useRef(false);
 
-  // ★ OFFLINE: Track online/offline events
+  // ★ Track online/offline events
   useEffect(() => {
-    const goOnline  = () => setOnline(true);
+    const goOnline = () => setOnline(true);
     const goOffline = () => setOnline(false);
     window.addEventListener('online', goOnline);
     window.addEventListener('offline', goOffline);
@@ -56,7 +73,7 @@ export default function ItemsPage() {
     };
   }, []);
 
-  // ★ OFFLINE: Update sync queue count
+  // ★ Update sync queue count
   const refreshSyncCount = useCallback(async () => {
     if (!user?.uid) return;
     try {
@@ -69,14 +86,14 @@ export default function ItemsPage() {
     refreshSyncCount();
   }, [refreshSyncCount]);
 
-  // ★ OFFLINE: Auto-sync when coming back online
+  // ★ Auto-sync when coming back online (Pro / Cloud users only)
   useEffect(() => {
-    if (!online || !user?.uid || syncing) return;
+    if (!online || !user?.uid || syncing || !isCloudEnabled) return;
     if (syncCount === 0) return;
 
     const doSync = async () => {
       setSyncing(true);
-      setSyncMsg('🔄 Syncing...');
+      setSyncMsg('🔄 දත්ත Cloud වෙත සමමුහුර්ත වෙමින් පවතී...');
       try {
         await processSyncQueue(user.uid, ({ total, done, status }) => {
           if (status === 'done') {
@@ -95,9 +112,9 @@ export default function ItemsPage() {
       }
     };
     doSync();
-  }, [online, user?.uid, syncCount, syncing, refreshSyncCount]);
+  }, [online, user?.uid, syncCount, syncing, isCloudEnabled, refreshSyncCount]);
 
-  // ★ OFFLINE: Load from local Hard Disk cache (Dexie WeerakkodiPOS_DB & offlineDB)
+  // ★ Local Hard Disk Load (Dexie WeerakkodiPOS_DB & offlineDB)
   const loadFromCache = useCallback(async () => {
     if (!user?.uid) return;
     try {
@@ -120,6 +137,8 @@ export default function ItemsPage() {
 
       if (cached && cached.length > 0) {
         setItems(cached);
+      } else {
+        setItems([]);
       }
     } catch (e) {
       console.error('Cache load error:', e);
@@ -128,16 +147,17 @@ export default function ItemsPage() {
     }
   }, [user?.uid]);
 
-  // Main data loading effect
+  // Main data loading effect (Zero Quota Protection for Free Plan)
   useEffect(() => {
     if (!user?.uid) return;
 
-    // Offline නම් Local Cache එකෙන් පමණක් Load කරයි
-    if (!online || !db) {
+    // 🔒 FREE PLAN හෝ OFFLINE නම්: කිසිදු Firebase Quota එකක් වැය නොකර Hard Disk එකෙන් පමණක් Load කරයි (0% Quota)
+    if (!isCloudEnabled || !online || !db) {
       loadFromCache();
       return;
     }
 
+    // ☁️ PRO PLAN / SUPER ADMIN: Cloud Listener සක්‍රිය කරයි
     let unsub = () => {};
     try {
       const q = query(
@@ -158,18 +178,15 @@ export default function ItemsPage() {
         setItems(firestoreItems);
         setIsLoading(false);
 
-        // ✅ SAFE BULK CACHE TO HARD DISK (භාණ්ඩ 1542 ම තනි Transaction එකකින් ලියයි - No LevelDB Freeze)
+        // ✅ SAFE BULK CACHE TO HARD DISK (භාණ්ඩ සියල්ල තනි Transaction එකකින් ලියයි)
         if (!isCachingRef.current && firestoreItems.length > 0) {
           isCachingRef.current = true;
           (async () => {
             try {
-              // 1. Dexie WeerakkodiPOS_DB Bulk Put
               await ensureDbOpen();
               if (localDb.isOpen() && localDb.items) {
                 await localDb.items.bulkPut(firestoreItems);
               }
-
-              // 2. offlineDB Single-Transaction Bulk Save
               if (typeof saveItemsBulkLocal === 'function') {
                 await saveItemsBulkLocal(firestoreItems, user.uid);
               }
@@ -182,7 +199,7 @@ export default function ItemsPage() {
           })();
         }
       }, (error) => {
-        console.warn('Firestore snapshot / Quota exceeded, falling back to PC disk:', error?.message);
+        console.warn('Firestore snapshot notice, falling back to local disk:', error?.message);
         loadFromCache();
       });
     } catch (err) {
@@ -193,8 +210,9 @@ export default function ItemsPage() {
     return () => {
       try { unsub(); } catch (e) {}
     };
-  }, [user?.uid, online, loadFromCache]);
+  }, [user?.uid, online, isCloudEnabled, loadFromCache]);
 
+  // Search Filter
   const filtered = useMemo(() => {
     if (!searchQuery.trim()) return items;
     const terms = searchQuery.trim().toLowerCase().split(/\s+/);
@@ -217,26 +235,32 @@ export default function ItemsPage() {
     return { totalTypes, totalStock, filteredTypes, filteredStock };
   }, [items, filtered]);
 
-  // ★ OFFLINE: Delete with offline support
+  // Delete item with multi-tier storage protection
   const handleDelete = async (item) => {
-    if (!confirm('මකා දැමීම තහවුරු කරන්න?')) return;
+    if (!confirm('මෙම භාණ්ඩය මකා දැමීම තහවුරු කරන්නද?')) return;
     try {
       const itemId = item.id || item.localId || item.firestoreId;
-      if (online && db && !String(itemId).startsWith('local_')) {
+
+      // 1. Delete from Firestore if Cloud is enabled
+      if (isCloudEnabled && online && db && !String(itemId).startsWith('local_')) {
         const paths = Array.isArray(item.imagePaths) ? item.imagePaths : [];
         await Promise.all(paths.map((p) => deleteImageFromStorage(p))).catch(() => {});
         await deleteDoc(doc(db, 'items', itemId)).catch(() => {});
-      } else {
+      } else if (isCloudEnabled) {
         await addToSyncQueue(user.uid, 'delete', 'items', {}, item.firestoreId || itemId);
       }
-      
-      await deleteItemLocal(itemId);
+
+      // 2. Delete from Dexie & Offline DB
+      await deleteItemLocal(itemId).catch(() => {});
       try {
         await ensureDbOpen();
         if (localDb.isOpen() && localDb.items) {
           await localDb.items.delete(itemId);
         }
       } catch (_) {}
+
+      // 3. Sync to Single Master JSON
+      await syncLocalMasterJson(user.uid, user.email);
 
       setItems((prev) => prev.filter((i) => (i.localId || i.id) !== itemId));
       await refreshSyncCount();
@@ -245,9 +269,9 @@ export default function ItemsPage() {
     }
   };
 
-  // ★ OFFLINE: Manual sync trigger
+  // Manual Sync trigger (Pro / Cloud users only)
   const handleManualSync = async () => {
-    if (!user?.uid || syncing) return;
+    if (!user?.uid || syncing || !isCloudEnabled) return;
     setSyncing(true);
     setSyncMsg('🔄 Syncing...');
     try {
@@ -279,25 +303,27 @@ export default function ItemsPage() {
             <span className="bg-blue-100 text-blue-800 text-xs font-bold px-3 py-1 rounded-full border border-blue-200">
               මුළු භාණ්ඩ: {summaryStats.totalTypes}
             </span>
+            {!isCloudEnabled && (
+              <span className="bg-emerald-100 text-emerald-800 text-xs font-bold px-2.5 py-0.5 rounded-full border border-emerald-300">
+                💾 Local Master JSON (0% Quota)
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
-            {/* ★ OFFLINE: Sync button */}
-            {syncCount > 0 && (
+            {/* Sync button for Cloud Users */}
+            {isCloudEnabled && syncCount > 0 && (
               <button
                 onClick={handleManualSync}
                 disabled={syncing || !online}
-                className="bg-orange-500 text-white px-3 py-2 rounded-lg
-                           font-bold text-sm hover:bg-orange-600
-                           disabled:opacity-50 flex items-center gap-1"
+                className="bg-orange-500 text-white px-3 py-2 rounded-lg font-bold text-sm hover:bg-orange-600 disabled:opacity-50 flex items-center gap-1 shadow-sm"
               >
                 {syncing ? '⏳' : '🔄'} {syncCount}
               </button>
             )}
             <button
               onClick={() => router.push('/items/add')}
-              className="bg-blue-600 text-white px-4 py-2 rounded-lg
-                         font-bold hover:bg-blue-700 shadow-sm"
+              className="bg-blue-600 text-white px-4 py-2 rounded-lg font-bold hover:bg-blue-700 shadow-sm transition-colors flex items-center gap-1"
             >
               ➕ නව+
             </button>
@@ -305,7 +331,7 @@ export default function ItemsPage() {
         </div>
 
         <input
-          className="w-full p-3 border-2 rounded-xl focus:border-blue-400 outline-none"
+          className="w-full p-3 border-2 rounded-xl focus:border-blue-400 outline-none transition-colors"
           placeholder="🔍 සොයන්න (නම, කේතය, බාර්කෝඩ්, සන්නාමය...)..."
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
@@ -330,16 +356,10 @@ export default function ItemsPage() {
           )}
         </div>
 
-        {/* ★ OFFLINE: Status banners */}
+        {/* Status banners */}
         {!online && (
           <div className="mt-2 p-2 bg-orange-100 border border-orange-300 rounded-lg text-orange-800 text-sm font-bold flex items-center gap-2">
-            <span>📡</span>
-            <span>Offline Mode — 💾 Local දත්ත පෙන්වයි</span>
-            {syncCount > 0 && (
-              <span className="bg-orange-500 text-white text-xs px-2 py-0.5 rounded-full ml-auto">
-                ⏳ {syncCount} pending
-              </span>
-            )}
+            <span>📡 Offline Mode — 💾 Local දත්ත පෙන්වයි</span>
           </div>
         )}
         {syncMsg && (
@@ -351,25 +371,25 @@ export default function ItemsPage() {
 
       <div className="p-4 space-y-3">
         {isLoading ? (
-          <div className="text-center py-10 text-gray-500">
-            දත්ත ලබා ගනිමින්...
+          <div className="text-center py-10 text-gray-500 font-medium">
+            භාණ්ඩ දත්ත ලබා ගනිමින් පවතී...
           </div>
         ) : filtered.length === 0 ? (
-          <div className="text-center py-10 text-gray-500">
-            භාණ්ඩ නොමැත
+          <div className="text-center py-10 text-gray-500 font-medium">
+            භාණ්ඩ හමු නොවීය
           </div>
         ) : filtered.map((item) => {
-          const price    = parseFloat(item.sellingPriceRetail || item.sellingPrice || 0);
-          const stock    = parseFloat(item.currentStock ?? item.stock ?? item.quantity ?? 0);
-          const img      = getSafeImageUrl ? getSafeImageUrl(item) : (item.imageUrl || item.image || DEFAULT_IMG);
+          const price = parseFloat(item.sellingPriceRetail || item.sellingPrice || 0);
+          const stock = parseFloat(item.currentStock ?? item.stock ?? item.quantity ?? 0);
+          const img = getSafeImageUrl ? getSafeImageUrl(item) : (item.imageUrl || item.image || DEFAULT_IMG);
           const imgCount = item.images?.length || (item.picture ? 1 : 0);
-          const isLocal  = item._offlineSaved || String(item.id || '').startsWith('local_');
-          const itemId   = item.firestoreId || item.id || item.localId;
+          const isLocal = item._offlineSaved || String(item.id || '').startsWith('local_');
+          const itemId = item.firestoreId || item.id || item.localId;
 
           return (
             <div
               key={item.localId || item.id}
-              className={`bg-white p-4 rounded-xl shadow-sm flex gap-4 border hover:shadow-md transition-shadow ${isLocal ? 'border-orange-300 bg-orange-50/30' : ''}`}
+              className={`bg-white p-4 rounded-xl shadow-sm flex gap-4 border hover:shadow-md transition-shadow ${isLocal ? 'border-blue-200 bg-blue-50/20' : ''}`}
             >
               <div className="w-20 h-20 bg-gray-100 rounded-lg overflow-hidden border shrink-0 relative">
                 <img
@@ -377,7 +397,6 @@ export default function ItemsPage() {
                   loading="lazy"
                   className="w-full h-full object-cover"
                   onError={(e) => {
-                    // 404 infinite network loop වැළැක්වීම
                     e.currentTarget.onerror = null;
                     e.currentTarget.src = DEFAULT_IMG;
                   }}
@@ -386,12 +405,6 @@ export default function ItemsPage() {
                 {imgCount > 1 && (
                   <div className="absolute bottom-0 right-0 bg-black/60 text-white text-xs px-1.5 py-0.5 rounded-tl-lg font-bold">
                     +{imgCount - 1}
-                  </div>
-                )}
-                {/* ★ OFFLINE: Local indicator */}
-                {isLocal && (
-                  <div className="absolute top-0 left-0 bg-orange-500 text-white text-[8px] px-1 py-0.5 rounded-br-lg font-bold">
-                    💾
                   </div>
                 )}
               </div>
@@ -420,12 +433,6 @@ export default function ItemsPage() {
                       🛡️ {item.warrantyPeriod}
                     </span>
                   )}
-                  {/* ★ OFFLINE: Pending sync badge */}
-                  {isLocal && (
-                    <span className="text-[10px] bg-orange-100 text-orange-700 px-1.5 py-0.5 rounded font-bold">
-                      ⏳ Sync Pending
-                    </span>
-                  )}
                 </div>
                 <div className="mt-1.5 font-bold text-green-700">
                   Rs. {price.toFixed(2)}
@@ -436,17 +443,16 @@ export default function ItemsPage() {
               </div>
 
               <div className="flex flex-col gap-2 justify-center">
-                {/* ✅ Static Export & Electron Safe Edit Route */}
                 <button
                   onClick={() => router.push(`/items/edit?id=${itemId}`)}
-                  className="bg-blue-100 text-blue-700 px-3 py-2 rounded text-sm font-bold hover:bg-blue-200"
+                  className="bg-blue-100 text-blue-700 px-3 py-2 rounded text-sm font-bold hover:bg-blue-200 transition-colors"
                   title="Edit Item"
                 >
                   ✏️
                 </button>
                 <button
                   onClick={() => handleDelete(item)}
-                  className="bg-red-100 text-red-700 px-3 py-2 rounded text-sm font-bold hover:bg-red-200"
+                  className="bg-red-100 text-red-700 px-3 py-2 rounded text-sm font-bold hover:bg-red-200 transition-colors"
                   title="Delete Item"
                 >
                   🗑️

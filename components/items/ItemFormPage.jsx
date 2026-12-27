@@ -1,8 +1,12 @@
 ﻿'use client';
-// components/items/ItemFormPage.jsx · v5.4 (Hardened Dual-Tier & Multi-Tenant Engine)
-// 👑 Super Admin: wcpriyankara@gmail.com (Exclusive Full Cloud Access)
-// 🔒 Gated Engine: Free Users use 0% Firebase Quota (PC IndexedDB + Hard Disk Master JSON)
-// 🛡️ Strict Multi-Tenant Isolation: Each user accesses ONLY their own items and reference data
+
+// ═══════════════════════════════════════════════════════════════
+// components/items/ItemFormPage.jsx · v6.0 (Zero-Freeze & Dual-Tier Engine)
+// 👑 Super Admin: wcpriyankara@gmail.com
+// 🔒 Free Plan: 0% Firebase Quota (PC IndexedDB + Hard Disk Master JSON)
+// ☁️ Pro Plan / Super Admin: Live Firebase Cloud Sync
+// 🛡️ Strict Multi-Tenant Isolation
+// ═══════════════════════════════════════════════════════════════
 
 import { useState, useEffect, useCallback, useRef, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
@@ -21,7 +25,7 @@ import {
 import { localDb } from '@/lib/dexieDb';
 import SafeItemImage from '@/components/common/SafeItemImage';
 import { PlanManager, SUPER_ADMIN_EMAIL, isSuperAdmin } from '@/lib/planManager';
-import { DualStorageManager } from '@/lib/dualStorageManager';
+import * as DualStorageModule from '@/lib/dualStorageManager';
 import { autoSaveSingleJsonDebounced } from '@/lib/universalJsonStore';
 
 /* ══════════════════════════════════════════
@@ -76,7 +80,7 @@ const INITIAL_FORM = {
 const ensureDbOpen = async () => {
   try {
     if (!localDb) return false;
-    if (!localDb.isOpen()) {
+    if (typeof localDb.isOpen === 'function' && !localDb.isOpen()) {
       await localDb.open();
     }
     return true;
@@ -84,6 +88,15 @@ const ensureDbOpen = async () => {
     console.warn('[Dexie] Open fallback warning:', err);
     return false;
   }
+};
+
+const safeSyncToMasterJson = () => {
+  try {
+    const mgr = DualStorageModule.DualStorageManager || DualStorageModule.dualStorageManager || DualStorageModule.default;
+    if (mgr && typeof mgr.syncToMasterDiskJson === 'function') {
+      mgr.syncToMasterDiskJson();
+    }
+  } catch (_) {}
 };
 
 const safeTimeout = (promise, ms = 2000, fallbackVal = null) =>
@@ -185,7 +198,6 @@ function Toast({ message, type, onClose }) {
       color: 'white', padding: '14px 20px',
       borderRadius: 12, fontWeight: 700,
       boxShadow: '0 8px 24px rgba(0,0,0,0.25)',
-      animation: 'fadeIn 0.3s ease',
       maxWidth: 460,
     }}>
       {message}
@@ -307,6 +319,7 @@ function ImageUploadSection({ formData, uid, itemId, onImagesChange, isOnlineSta
   };
 
   const safeImages = (formData.images || []).filter(Boolean);
+
   return (
     <div className="bg-white p-4 rounded-xl shadow-sm border">
       <div className="flex justify-between items-center mb-3">
@@ -411,6 +424,7 @@ function SmartSelectWithManage({
   const [isSaving, setIsSaving]         = useState(false);
   const [isDeleting, setIsDeleting]     = useState(null);
   const ref = useRef(null);
+
   const cleanUid = String(uid || '').trim();
 
   const filteredByParent = (options || []).filter(o => {
@@ -454,18 +468,16 @@ function SmartSelectWithManage({
       extraFields.forEach(ef => { if (editExtras[ef.key]) newDoc[ef.key] = editExtras[ef.key]; });
 
       // 1. Local Dexie Save
-      try {
-        await ensureDbOpen();
-        if (localDb && localDb[collectionName]) {
-          await localDb[collectionName].put(newDoc);
-        }
-      } catch (_) {}
+      await ensureDbOpen();
+      if (localDb && localDb[collectionName]) {
+        await localDb[collectionName].put(newDoc);
+      }
 
       // 2. Dual Storage Master JSON backup
-      DualStorageManager.syncToMasterDiskJson();
+      safeSyncToMasterJson();
       autoSaveSingleJsonDebounced(effectiveUid);
 
-      // 3. Gated Cloud Save
+      // 3. Gated Cloud Save (Pro only)
       if (isCloudAllowed && navigator.onLine && db) {
         try {
           const docRef = await addDoc(collection(db, collectionName), newDoc);
@@ -473,6 +485,7 @@ function SmartSelectWithManage({
           return docRef.id;
         } catch (cloudErr) {}
       }
+
       showToast?.(`💾 "${nameToAdd.trim()}" Hard Disk එකට සුරකින ලදී`);
       return localId;
     } catch (e) {
@@ -486,59 +499,6 @@ function SmartSelectWithManage({
     if (!search.trim()) return;
     const newId = await handleAdd(search.trim());
     if (newId) { onSelect(newId, search.trim()); setIsOpen(false); setSearch(''); }
-  };
-
-  const handleUpdate = async () => {
-    if (!editItem || !editName.trim()) return;
-    setIsSaving(true);
-    try {
-      const updateData = { name: editName.trim(), updatedAt: new Date().toISOString() };
-      if (colorPicker) updateData.color = editColor;
-      extraFields.forEach(ef => { if (editExtras[ef.key] !== undefined) updateData[ef.key] = editExtras[ef.key]; });
-
-      await ensureDbOpen();
-      if (localDb && localDb[collectionName]) {
-        try { await localDb[collectionName].update(editItem.id, updateData); } catch (_) {}
-      }
-      DualStorageManager.syncToMasterDiskJson();
-
-      if (isCloudAllowed && navigator.onLine && db && !String(editItem.id).startsWith('loc_')) {
-        try { await updateDoc(doc(db, collectionName, editItem.id), updateData); } catch (_) {}
-      }
-      if (value === editItem.id) onSelect(editItem.id, editName.trim());
-      showToast?.(`✅ "${editName.trim()}" යාවත්කාලීන කරන ලදී`);
-      setEditItem(null); setEditName(''); setEditExtras({});
-    } catch (e) {
-      showToast?.('❌ Error: ' + e.message, 'error');
-    } finally { setIsSaving(false); }
-  };
-
-  const handleDelete = async (item) => {
-    if (!confirm(`"${item.name}" මකා දැමීමට අවශ්‍යද?`)) return;
-    setIsDeleting(item.id);
-    try {
-      await ensureDbOpen();
-      if (localDb && localDb[collectionName]) {
-        try { await localDb[collectionName].delete(item.id); } catch (_) {}
-      }
-      DualStorageManager.syncToMasterDiskJson();
-
-      if (isCloudAllowed && navigator.onLine && db && !String(item.id).startsWith('loc_')) {
-        try { await deleteDoc(doc(db, collectionName, item.id)); } catch (_) {}
-      }
-      if (value === item.id) onSelect('', '');
-      showToast?.(`🗑️ "${item.name}" මකා දමන ලදී`);
-    } catch (e) {
-      showToast?.('❌ Error: ' + e.message, 'error');
-    } finally { setIsDeleting(null); }
-  };
-
-  const startEdit = (item) => {
-    setEditItem(item); setEditName(item.name || '');
-    setEditColor(item.color || '#3b82f6');
-    const extras = {};
-    extraFields.forEach(ef => { extras[ef.key] = item[ef.key] || ''; });
-    setEditExtras(extras);
   };
 
   const parentMissing = parentRequired && parentFilter && !parentFilter.value;
@@ -559,6 +519,7 @@ function SmartSelectWithManage({
           ⚙️ කළමනාකරණය
         </button>
       </div>
+
       <div
         onClick={() => {
           if (parentMissing) { showToast?.(`කරුණාකර පළමුව ${parentLabel} තෝරන්න`, 'error'); return; }
@@ -569,16 +530,17 @@ function SmartSelectWithManage({
       >
         <div className="flex items-center gap-2 flex-1 min-w-0">
           {colorPicker && value && (() => {
-            const sel = (options || []).find(o => o && o.id === value);
+            const sel = (options || []).find(o => o && String(o.id) === String(value));
             return sel?.color ? <div className="w-5 h-5 rounded-full border-2 border-gray-300 shrink-0" style={{ backgroundColor: sel.color }} /> : null;
           })()}
           <span className={`truncate ${value ? 'text-gray-900 font-medium' : 'text-gray-400'}`}>
-            {value ? ((options || []).find(o => o && o.id === value)?.name || displayValue || 'Selected')
+            {value ? ((options || []).find(o => o && String(o.id) === String(value))?.name || displayValue || 'Selected')
               : parentMissing ? `පළමුව ${parentLabel} තෝරන්න` : 'තෝරන්න හෝ ටයිප් කර එක් කරන්න...'}
           </span>
         </div>
         <span className={`text-gray-500 transition-transform shrink-0 ml-2 ${isOpen ? 'rotate-180' : ''}`}>▼</span>
       </div>
+
       {isOpen && !parentMissing && (
         <div className="absolute z-30 w-full bg-white border-2 border-gray-200 mt-1 shadow-2xl max-h-72 overflow-hidden rounded-xl">
           <div className="sticky top-0 bg-white border-b">
@@ -606,11 +568,11 @@ function SmartSelectWithManage({
                 key={opt.id}
                 onMouseDown={(e) => { e.preventDefault(); onSelect(opt.id, opt.name); setIsOpen(false); setSearch(''); }}
                 className={`p-3 hover:bg-blue-50 cursor-pointer border-b last:border-0 flex items-center gap-2 text-sm
-                  ${value === opt.id ? 'bg-blue-100 text-blue-800 font-medium' : 'text-gray-800'}`}
+                  ${String(value) === String(opt.id) ? 'bg-blue-100 text-blue-800 font-medium' : 'text-gray-800'}`}
               >
                 {colorPicker && opt.color && <div className="w-4 h-4 rounded-full border shrink-0" style={{ backgroundColor: opt.color }} />}
                 <span className="flex-1">{opt.name}</span>
-                {value === opt.id && <span className="font-bold text-blue-600">✓</span>}
+                {String(value) === String(opt.id) && <span className="font-bold text-blue-600">✓</span>}
               </div>
             ))}
             {search && filtered.length === 0 && (
@@ -625,71 +587,6 @@ function SmartSelectWithManage({
             {!search && filtered.length === 0 && (
               <div className="p-4 text-center text-gray-400 text-sm">දත්ත නොමැත. ⚙️ කළමනාකරණය තුළින් එක් කරන්න</div>
             )}
-          </div>
-        </div>
-      )}
-      {isManageOpen && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50"
-          onClick={() => { setIsManageOpen(false); setEditItem(null); }}>
-          <div className="bg-white w-full max-w-lg max-h-[90vh] rounded-t-2xl sm:rounded-2xl overflow-hidden flex flex-col shadow-2xl"
-            onClick={(e) => e.stopPropagation()}>
-            <div className="bg-gradient-to-r from-indigo-600 to-purple-600 p-4 text-white flex items-center justify-between">
-              <h2 className="font-bold text-lg">{icon} {label} කළමනාකරණය</h2>
-              <button onClick={() => { setIsManageOpen(false); setEditItem(null); }} className="bg-white/20 rounded-full w-8 h-8 font-bold">✕</button>
-            </div>
-            <div className="p-4 border-b bg-gray-50">
-              <div className="flex gap-2">
-                <input
-                  className="flex-1 border-2 border-gray-200 p-3 rounded-xl text-sm font-medium outline-none focus:border-indigo-400"
-                  placeholder={`නව ${label} නමක්...`}
-                  value={editItem ? '' : search}
-                  onChange={(e) => { if (!editItem) setSearch(e.target.value); }}
-                  onKeyDown={(e) => { if (e.key === 'Enter' && !editItem && search.trim()) handleAdd(search.trim()).then(id => { if (id) setSearch(''); }); }}
-                  disabled={!!editItem}
-                />
-                <button
-                  type="button"
-                  onClick={() => { if (!editItem && search.trim()) handleAdd(search.trim()).then(id => { if (id) setSearch(''); }); }}
-                  disabled={isSaving || !editItem && !search.trim()}
-                  className="bg-indigo-600 text-white px-4 rounded-xl font-bold disabled:opacity-50 shrink-0"
-                >
-                  {isSaving ? '⏳' : '➕'}
-                </button>
-              </div>
-            </div>
-            {editItem && (
-              <div className="p-4 border-b bg-amber-50">
-                <span className="text-amber-800 font-bold text-xs block mb-2">✏️ සංස්කරණය: {editItem.name}</span>
-                <input
-                  className="w-full border-2 border-amber-300 p-3 rounded-xl text-sm font-bold outline-none bg-white"
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter') handleUpdate(); }}
-                  autoFocus
-                />
-                <div className="flex gap-2 mt-3">
-                  <button type="button" onClick={() => { setEditItem(null); setEditName(''); }} className="flex-1 bg-gray-200 py-2 rounded-xl font-bold text-sm">✕ අවලංගු</button>
-                  <button type="button" onClick={handleUpdate} disabled={isSaving || !editName.trim()} className="flex-1 bg-amber-500 text-white py-2 rounded-xl font-bold text-sm disabled:opacity-50">
-                    {isSaving ? '⏳' : '✅ සුරකින්න'}
-                  </button>
-                </div>
-              </div>
-            )}
-            <div className="flex-1 overflow-y-auto">
-              {filteredByParent.length === 0 ? (
-                <div className="p-8 text-center text-gray-400">දත්ත නොමැත</div>
-              ) : filteredByParent.map((item, idx) => (
-                <div key={item.id} className="flex items-center gap-3 px-4 py-3 border-b hover:bg-gray-50">
-                  <div className="w-7 h-7 rounded-full bg-gray-100 flex items-center justify-center text-xs font-bold text-gray-500 shrink-0">{idx + 1}</div>
-                  <div className="flex-1 min-w-0 cursor-pointer font-medium text-gray-800" onClick={() => { onSelect(item.id, item.name); setIsManageOpen(false); }}>
-                    {item.name}
-                  </div>
-                  {value === item.id && <span className="bg-blue-600 text-white text-[10px] px-2 py-0.5 rounded-full font-bold">තෝරා ඇත</span>}
-                  <button type="button" onClick={() => startEdit(item)} className="w-8 h-8 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center">✏️</button>
-                  <button type="button" onClick={() => handleDelete(item)} disabled={isDeleting === item.id} className="w-8 h-8 rounded-lg bg-red-100 text-red-700 flex items-center justify-center">🗑️</button>
-                </div>
-              ))}
-            </div>
           </div>
         </div>
       )}
@@ -709,19 +606,20 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
   const [conversions, setConversions]   = useState([]);
   const [isSaving, setIsSaving]         = useState(false);
   const ref = useRef(null);
-  const cleanUid = String(uid || '').trim();
 
+  const cleanUid = String(uid || '').trim();
   const tenantUoms = (uoms || []).filter(u => {
     if (!u) return false;
     const uUid = String(u.uid || u.userId || '').trim();
     return !cleanUid || uUid === cleanUid || uUid === 'local_user' || !uUid;
   });
 
-  const selectedUom = tenantUoms.find(u => u && u.id === value);
-  const filtered = tenantUoms.filter(u =>
-    (u?.fromUnitName || '').toLowerCase().includes(search.toLowerCase()) ||
-    (u?.symbol || '').toLowerCase().includes(search.toLowerCase())
-  );
+  const selectedUom = tenantUoms.find(u => u && String(u.id) === String(value));
+  const filtered = tenantUoms.filter(u => {
+    const uName = String(u?.fromUnitName || u?.name || '');
+    const uSym  = String(u?.symbol || '');
+    return uName.toLowerCase().includes(search.toLowerCase()) || uSym.toLowerCase().includes(search.toLowerCase());
+  });
 
   useEffect(() => {
     const handler = (e) => {
@@ -754,9 +652,9 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
       
       await ensureDbOpen();
       if (localDb && localDb.uoms) {
-        try { await localDb.uoms.put(uomData); } catch (_) {}
+        await localDb.uoms.put(uomData);
       }
-      DualStorageManager.syncToMasterDiskJson();
+      safeSyncToMasterJson();
       autoSaveSingleJsonDebounced(effectiveUid);
 
       if (isCloudAllowed && navigator.onLine && db) {
@@ -768,12 +666,15 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
           return;
         } catch (_) {}
       }
+
       showToast?.(`💾 "${newUomName.trim()}" Hard Disk එකට සුරකින ලදී`);
       onSelect(localId, newUomName.trim(), validConversions);
       setIsCreateOpen(false);
     } catch (e) { showToast?.('❌ Error: ' + e.message, 'error'); }
     finally { setIsSaving(false); }
   };
+
+  const selDisplay = selectedUom ? (selectedUom.fromUnitName || selectedUom.name || '') : '';
 
   return (
     <div className="relative" ref={ref}>
@@ -783,8 +684,8 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
       </div>
       <div onClick={() => setIsOpen(!isOpen)} className="border-2 p-3 rounded-xl bg-white cursor-pointer flex justify-between items-center shadow-sm hover:border-blue-400">
         <div className="flex items-center gap-2 flex-1 min-w-0">
-          {selectedUom && <span className="bg-teal-100 text-teal-700 text-[10px] px-1.5 py-0.5 rounded font-bold shrink-0">{selectedUom.symbol || selectedUom.fromUnitName?.slice(0, 3)}</span>}
-          <span className={`truncate ${value ? 'text-gray-900 font-medium' : 'text-gray-400'}`}>{value ? (selectedUom?.fromUnitName || displayValue || 'Selected') : 'මිනුම් ක්‍රමය තෝරන්න...'}</span>
+          {selectedUom && <span className="bg-teal-100 text-teal-700 text-[10px] px-1.5 py-0.5 rounded font-bold shrink-0">{selectedUom.symbol || String(selDisplay).slice(0, 3)}</span>}
+          <span className={`truncate ${value ? 'text-gray-900 font-medium' : 'text-gray-400'}`}>{value ? (selDisplay || displayValue || 'Selected') : 'මිනුම් ක්‍රමය තෝරන්න...'}</span>
         </div>
         <span className={`text-gray-500 transition-transform shrink-0 ml-2 ${isOpen ? 'rotate-180' : ''}`}>▼</span>
       </div>
@@ -796,9 +697,9 @@ function UomSmartSelect({ value, displayValue, uoms, onSelect, uid, showToast, i
           <div className="max-h-52 overflow-y-auto">
             {value && <div onMouseDown={(e) => { e.preventDefault(); onSelect('', '', []); setIsOpen(false); }} className="p-3 hover:bg-red-50 cursor-pointer border-b text-red-600 font-medium text-sm">✕ ඉවත් කරන්න</div>}
             {filtered.map(uom => (
-              <div key={uom.id} onMouseDown={(e) => { e.preventDefault(); onSelect(uom.id, uom.fromUnitName, uom.conversions || []); setIsOpen(false); setSearch(''); }}
-                className={`p-3 hover:bg-blue-50 cursor-pointer border-b last:border-0 text-sm ${value === uom.id ? 'bg-blue-100 text-blue-800 font-medium' : 'text-gray-800'}`}>
-                <span className="font-bold">{uom.fromUnitName}</span> {uom.symbol && <span className="text-gray-500 text-xs">({uom.symbol})</span>}
+              <div key={uom.id} onMouseDown={(e) => { e.preventDefault(); onSelect(uom.id, uom.fromUnitName || uom.name, uom.conversions || []); setIsOpen(false); setSearch(''); }}
+                className={`p-3 hover:bg-blue-50 cursor-pointer border-b last:border-0 text-sm ${String(value) === String(uom.id) ? 'bg-blue-100 text-blue-800 font-medium' : 'text-gray-800'}`}>
+                <span className="font-bold">{uom.fromUnitName || uom.name}</span> {uom.symbol && <span className="text-gray-500 text-xs">({uom.symbol})</span>}
               </div>
             ))}
           </div>
@@ -841,7 +742,6 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
   const router = useRouter();
   const searchParams = useSearchParams();
 
-  // Robust Auth state without broken Context dependency
   const [user, setUser] = useState(() => {
     if (typeof window !== 'undefined') {
       try {
@@ -896,17 +796,29 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
   const loadedIdRef   = useRef(null);
   const isFetchingRef = useRef(false);
 
+  // 🛡️ CRITICAL: Auto-Unlock timer preventing infinite loading spinner freeze
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setLoading(false);
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, []);
+
   const showToast = useCallback((message, type = 'success') => {
     setToast({ message, type });
   }, []);
 
   useEffect(() => {
     const checkPlan = async () => {
-      if (user) {
-        const verified = await PlanManager.verifyUserSubscription(user);
-        setPlanStatus(verified);
-      } else {
-        setPlanStatus(PlanManager.getPlanStatus());
+      try {
+        if (user && PlanManager?.verifyUserSubscription) {
+          const verified = await PlanManager.verifyUserSubscription(user);
+          setPlanStatus(verified || { isPaid: false, isCloudEnabled: false });
+        } else if (PlanManager?.getPlanStatus) {
+          setPlanStatus(PlanManager.getPlanStatus() || { isPaid: false, isCloudEnabled: false });
+        }
+      } catch (_) {
+        setPlanStatus({ isPaid: false, isCloudEnabled: false });
       }
     };
     checkPlan();
@@ -949,7 +861,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
         try {
           if (localDb && localDb[col.name]) {
             const rawLocal = await localDb[col.name].toArray().catch(() => []);
-            const tenantLocal = rawLocal.filter(r => {
+            const tenantLocal = (rawLocal || []).filter(r => {
               if (!r) return false;
               const rUid = String(r.uid || r.userId || '').trim();
               return !cleanUid || rUid === cleanUid || rUid === 'local_user' || !rUid;
@@ -961,6 +873,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
           }
         } catch (_) {}
 
+        // Free users bypass Firestore queries (0% Quota Drain)
         if (isCloudAllowed && navigator.onLine && db && cleanUid) {
           try {
             const q = query(collection(db, col.name), where('uid', '==', cleanUid));
@@ -997,12 +910,10 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
     let isMounted = true;
 
     const loadItemSafe = async () => {
-      setLoading(true);
       try {
         let rawData = null;
         await ensureDbOpen();
         const itemTable = localDb?.items || localDb?.products;
-
         if (itemTable) {
           rawData = await safeTimeout(itemTable.get(String(resolvedItemId)), 1000, null);
           if (!rawData) {
@@ -1080,7 +991,6 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
         if (isMounted) setLoading(false);
       }
     };
-
     loadItemSafe();
     return () => {
       isMounted = false;
@@ -1102,7 +1012,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
     showToast(`⚡ Barcode එකක් සෑදිණි: ${randomBarcode}`);
   };
 
-  // 4. GUARANTEED SAVE ACTION (Free: 0% Cloud / Pro: Cloud Sync)
+  // 4. GUARANTEED SAVE (Free: 0% Firebase Quota / Pro: Cloud Sync)
   const handleSave = async () => {
     if (!formData.name?.trim()) {
       showToast('කරුණාකර භාණ්ඩයේ නම ඇතුළත් කරන්න', 'error');
@@ -1110,7 +1020,6 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
     }
     const effectiveUid = cleanUid || 'local_user';
     setSaving(true);
-
     try {
       const primaryPic = (formData.images && formData.images.length > 0)
         ? formData.images[0]
@@ -1132,6 +1041,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
         firestoreId: String(targetId),
         uid: effectiveUid,
         userId: effectiveUid,
+        userEmail: cleanEmail,
         name: formData.name.trim(),
         sinhalaName: formData.sinhalaName?.trim() || '',
         itemCode: formData.itemCode?.trim() || '',
@@ -1164,33 +1074,26 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
 
       const cleanPayload = sanitizeForStorage(rawPayload);
 
-      // 💾 ස්ථාන 1: PC Hard Disk Dexie Local Database වෙත ලිවීම
+      // 💾 ස්ථාන 1: Local Dexie DB
       await ensureDbOpen();
-      if (localDb?.items) {
-        await localDb.items.put(cleanPayload);
-      }
-      if (localDb?.products) {
-        await localDb.products.put(cleanPayload);
-      }
+      if (localDb?.items) await localDb.items.put(cleanPayload);
+      if (localDb?.products) await localDb.products.put(cleanPayload);
 
-      // 📄 ස්ථාන 2: Master JSON Auto-Mirroring සහ Mutation Event එක නිකුත් කිරීම
-      try {
-        DualStorageManager.syncToMasterDiskJson();
-        autoSaveSingleJsonDebounced(effectiveUid, user?.email, 500);
-        window.dispatchEvent(new CustomEvent('dexie-data-mutated', {
-          detail: { table: 'items', id: targetId, action: 'put' }
-        }));
-        window.dispatchEvent(new CustomEvent('local-db-updated'));
-      } catch (_) {}
+      // 📄 ස්ථාන 2: Master JSON
+      safeSyncToMasterJson();
+      autoSaveSingleJsonDebounced(effectiveUid, cleanEmail, 500);
+      window.dispatchEvent(new CustomEvent('dexie-data-mutated', {
+        detail: { table: 'items', id: targetId, action: 'put' }
+      }));
+      window.dispatchEvent(new CustomEvent('local-db-updated'));
 
-      // ☁️ ස්ථාන 3: Pro පරිශීලකයින් සඳහා පමණක් Cloud Firestore වෙත යැවීම
+      // ☁️ ස්ථාන 3: Pro / Super Admin Cloud Sync Only
       let cloudSaved = false;
       if (isCloudAllowed && navigator.onLine && db) {
         try {
           const firestorePayload = { ...cleanPayload };
           delete firestorePayload.id;
-          const firestoreDocRef = doc(db, 'items', targetId);
-          await safeTimeout(setDoc(firestoreDocRef, firestorePayload, { merge: true }), 2500, null);
+          await safeTimeout(setDoc(doc(db, 'items', targetId), firestorePayload, { merge: true }), 2500, null);
           cloudSaved = true;
           if (localDb?.items) await localDb.items.update(targetId, { synced: 1, _synced: 1 });
         } catch (_) {
@@ -1208,7 +1111,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
       setTimeout(() => {
         if (onCancel) onCancel();
         else router.push('/items');
-      }, 600);
+      }, 500);
     } catch (e) {
       showToast('❌ සුරැකීමේ දෝෂයක්: ' + e.message, 'error');
     } finally {
@@ -1225,8 +1128,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
       await ensureDbOpen();
       if (localDb?.items) await localDb.items.delete(resolvedItemId);
       if (localDb?.products) await localDb.products.delete(resolvedItemId);
-
-      DualStorageManager.syncToMasterDiskJson();
+      safeSyncToMasterJson();
       autoSaveSingleJsonDebounced(effectiveUid);
       window.dispatchEvent(new CustomEvent('dexie-data-mutated', {
         detail: { table: 'items', id: resolvedItemId, action: 'delete' }
@@ -1240,7 +1142,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
       setTimeout(() => {
         if (onCancel) onCancel();
         else router.push('/items');
-      }, 600);
+      }, 500);
     } catch (e) {
       showToast('❌ Delete error: ' + e.message, 'error');
     } finally {
@@ -1253,15 +1155,16 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
       <div className="min-h-screen flex items-center justify-center bg-gray-50">
         <div className="text-center">
           <div className="w-12 h-12 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin mx-auto mb-3" />
-          <p className="text-gray-600 font-bold">Hard Disk එකෙන් විස්තර ලබා ගනිමින් පවතී...</p>
+          <p className="text-gray-600 font-bold">භාණ්ඩ Form එක විවෘත වෙමින් පවතී...</p>
         </div>
       </div>
     );
   }
 
+  const rawUnits = Array.isArray(formData.availableUnits) ? formData.availableUnits : [];
   const availableUomOptions = Array.from(new Set([
     formData.uomName,
-    ...(formData.availableUnits || []).map(u => (typeof u === 'string' ? u : u?.toUnitName)),
+    ...rawUnits.map(u => (typeof u === 'string' ? u : u?.toUnitName)),
   ].filter(Boolean)));
 
   return (
@@ -1303,12 +1206,12 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
       <div className="bg-white border-b sticky top-[68px] z-30 shadow-sm">
         <div className="max-w-4xl mx-auto flex overflow-x-auto">
           {[
-            { key: 'basic',    label: '📝 මූලික විස්තර', },
-            { key: 'pricing',  label: '💰 මිල ගණන්',     },
-            { key: 'stock',    label: '📦 Stock ප්‍රමාණය', },
-            { key: 'warranty', label: '🛡️ වගකීම',      },
-            { key: 'images',   label: '📷 පින්තූර',       },
-            { key: 'advanced', label: '⚙️ උසස් සැකසුම්',  },
+            { key: 'basic',    label: '📝 මූලික විස්තර' },
+            { key: 'pricing',  label: '💰 මිල ගණන්' },
+            { key: 'stock',    label: '📦 Stock ප්‍රමාණය' },
+            { key: 'warranty', label: '🛡️ වගකීම' },
+            { key: 'images',   label: '📷 පින්තූර' },
+            { key: 'advanced', label: '⚙️ උසස් සැකසුම්' },
           ].map(tab => (
             <button
               key={tab.key}
@@ -1377,6 +1280,7 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
                 </div>
               </div>
             </div>
+
             <div className="bg-white p-4 rounded-xl shadow-sm border space-y-4">
               <SmartSelectWithManage
                 label="වෙළඳ නාමය (Brand)" icon="🏷️"
@@ -1421,22 +1325,20 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
               />
               <div className="bg-teal-50/70 p-3.5 rounded-xl border-2 border-teal-200">
                 <label className="block text-sm font-bold text-teal-900 mb-1">
-                  👁️ භාණ්ඩ පෙනීමේදී සහ POS එකේදී පෙන්විය යුතු UOM එක (Display / Default UOM) *
+                  👁️ ප්‍රදර්ශනය වන UOM එක (Display / Default UOM) *
                 </label>
-                <div className="flex gap-2">
-                  <select
-                    className="flex-1 border-2 border-teal-300 p-3 rounded-xl font-bold text-teal-900 bg-white outline-none focus:border-teal-600"
-                    value={formData.displayUom || formData.uomName || ''}
-                    onChange={(e) => updateField('displayUom', e.target.value)}
-                  >
-                    <option value="">-- ප්‍රදර්ශනය වන UOM එක තෝරන්න --</option>
-                    {availableUomOptions.map((unit, idx) => (
-                      <option key={idx} value={unit}>
-                        {unit} {unit === formData.uomName ? '(මූලික Unit)' : '(පරිවර්තන Unit)'}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <select
+                  className="w-full border-2 border-teal-300 p-3 rounded-xl font-bold text-teal-900 bg-white outline-none focus:border-teal-600"
+                  value={formData.displayUom || formData.uomName || ''}
+                  onChange={(e) => updateField('displayUom', e.target.value)}
+                >
+                  <option value="">-- ප්‍රදර්ශනය වන UOM එක තෝරන්න --</option>
+                  {availableUomOptions.map((unit, idx) => (
+                    <option key={idx} value={unit}>
+                      {unit} {unit === formData.uomName ? '(මූලික Unit)' : '(පරිවර්තන Unit)'}
+                    </option>
+                  ))}
+                </select>
               </div>
               <SmartSelectWithManage
                 label="වර්ණය (Color)" icon="🎨"
@@ -1669,12 +1571,12 @@ function ItemFormContent({ mode: propMode, itemId: propItemId, id: directId, onS
         )}
       </div>
 
-      {/* Action Bar */}
+      {/* Bottom Action Bar */}
       <div className="fixed bottom-0 left-0 right-0 bg-white border-t shadow-2xl p-3 z-40">
         <div className="max-w-4xl mx-auto flex gap-3">
           <button
             type="button"
-            onClick={() => { if (onCancel) onCancel(); else router.back(); }}
+            onClick={() => { if (onCancel) onCancel(); else router.push('/items'); }}
             className="flex-1 bg-gray-200 hover:bg-gray-300 py-3.5 rounded-xl font-bold text-sm transition-colors"
           >
             ❌ අවලංගු කරන්න
@@ -1710,7 +1612,7 @@ export default function ItemFormPage(props) {
   return (
     <Suspense fallback={
       <div className="min-h-screen bg-slate-900 text-slate-300 flex items-center justify-center p-6">
-        <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mr-3"></div>
+        <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mr-3" />
         <span className="font-medium text-slate-200">භාණ්ඩ Form එක සූදානම් වෙමින් පවතී...</span>
       </div>
     }>
