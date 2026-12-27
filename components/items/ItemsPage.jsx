@@ -1,3 +1,4 @@
+// components/items/ItemsPage.jsx
 'use client';
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
@@ -7,8 +8,10 @@ import {
   Package, Plus, Search, Edit3, RefreshCw, 
   CloudOff, Filter, Barcode
 } from 'lucide-react';
-import { localDb } from '@/lib/dexieDb';
-import { auth, db } from '@/firebaseConfig';
+
+// Safe Database & Auth Imports
+import { localDb } from '@/lib/localDb';
+import { auth, db } from '@/lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { collection, getDocs, query, where } from 'firebase/firestore';
 import SafeItemImage from '@/components/common/SafeItemImage';
@@ -23,7 +26,7 @@ export default function ItemsPage() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [quotaLimited, setQuotaLimited] = useState(false);
 
-  // Tenant Authentication
+  // Tenant Authentication (Supports Auth State & Local Storage Cache)
   const [user, setUser] = useState(() => {
     if (typeof window !== 'undefined') {
       try {
@@ -51,9 +54,9 @@ export default function ItemsPage() {
 
   const cleanUid = String(user?.uid || user?.id || user?.activeUid || '').trim();
   const cleanEmail = String(user?.email || '').trim().toLowerCase();
-  const isSuperAdminUser = cleanEmail === SUPER_ADMIN_EMAIL.toLowerCase() || isSuperAdmin(cleanEmail);
+  const isSuperAdminUser = cleanEmail === (SUPER_ADMIN_EMAIL || 'wcpriyankara@gmail.com').toLowerCase() || (typeof isSuperAdmin === 'function' && isSuperAdmin(cleanEmail));
 
-  // 1. Instant Hard Disk Read (0ms)
+  // 1. Instant Hard Disk Read (0ms - Free Plan 0% Quota Protection)
   const loadLocalItems = useCallback(async () => {
     try {
       if (localDb) {
@@ -86,7 +89,7 @@ export default function ItemsPage() {
     if (typeof window === 'undefined' || !navigator.onLine || !db || !cleanUid) return;
 
     // Free users should never call Firestore (0% Quota Drain)
-    const plan = PlanManager.getPlanStatus();
+    const plan = typeof PlanManager?.getPlanStatus === 'function' ? PlanManager.getPlanStatus() : null;
     const isCloudAllowed = Boolean(plan?.isCloudEnabled || isSuperAdminUser);
     if (!isCloudAllowed) {
       setQuotaLimited(false);
@@ -125,9 +128,10 @@ export default function ItemsPage() {
       if (cloudItems.length > 0) {
         setItems(cloudItems);
         setQuotaLimited(false);
-        if (localDb && localDb.items) {
+        const itemTable = localDb?.items || localDb?.products;
+        if (itemTable) {
           try {
-            await localDb.items.bulkPut(cloudItems);
+            await itemTable.bulkPut(cloudItems);
           } catch (dexErr) {
             console.warn('[Dexie] Bulk put notice:', dexErr);
           }
@@ -153,7 +157,6 @@ export default function ItemsPage() {
     }
     init();
 
-    // Auto Refresh when items are added/modified
     const handleDataChanged = () => {
       loadLocalItems();
     };
@@ -244,8 +247,9 @@ export default function ItemsPage() {
               <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin text-blue-600' : ''}`} />
             </button>
 
+            {/* ✅ Route Fixed to /items/add */}
             <Link
-              href="/items/new"
+              href="/items/add"
               className="inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2.5 rounded-xl text-sm font-medium shadow-sm transition active:scale-95"
             >
               <Plus className="w-4 h-4" />
