@@ -1,7 +1,7 @@
 ﻿'use client';
-
 // components/InvoiceList.jsx
-// ✅ FIXED: Bulletproof Date & Time parsing (Handles Firebase serverTimestamp sentinel, ISO strings, & offline Dexie records)
+// ✅ FIXED: Bulletproof Date & Time parsing (Handles DD/MM/YYYY, YYYY-MM-DD, Firebase timestamps & Dexie records)
+// ✅ FIXED: Strict Today & Range filtering - Prevents old bills from leaking into Today's tab & totals
 // ✅ FIXED: Sri Lankan Standard Format (YYYY-MM-DD and 12-hour AM/PM format)
 // ✅ Dexie-First Offline Architecture: Offline bills created in POS display instantly
 // ✅ Smart Cloud + Dexie Merge: Never hides un-synced local invoices
@@ -17,8 +17,6 @@ import {
   collection, query, where, getDocs, getDoc,
   deleteDoc, doc, addDoc, serverTimestamp, updateDoc
 } from 'firebase/firestore';
-
-// ★ InvoiceOutputManager import
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 
 const INVOICE_COLLECTIONS = ['invoices', 'drafts', 'invoiceDrafts'];
@@ -87,62 +85,60 @@ const TRANSLATIONS = {
   },
 };
 
-// ── 🎯 Bulletproof Date Resolver ──
-const resolveDateObj = (raw) => {
-  const candidates = [
-    raw?.createdAt,
-    raw?.timestamp,
-    raw?.createdDate,
-    raw?.date,
-    raw?.updatedAt
-  ];
+// ── 🎯 Robust String Date Parser (Handles DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD, ISO) ──
+const parseDateString = (str) => {
+  if (!str || typeof str !== 'string') return null;
+  const s = str.trim();
+  if (!s || s === '-' || s === 'Invalid Date' || s.includes('serverTimestamp')) return null;
 
-  for (const val of candidates) {
-    if (!val) continue;
-
-    // 1. Firebase Timestamp instance (.toDate function)
-    if (typeof val?.toDate === 'function') {
-      const d = val.toDate();
-      if (!isNaN(d.getTime())) return d;
-    }
-
-    // 2. Firestore Timestamp-like object ({ seconds, _seconds })
-    if (typeof val?.seconds === 'number') {
-      const d = new Date(val.seconds * 1000);
-      if (!isNaN(d.getTime())) return d;
-    }
-    if (typeof val?._seconds === 'number') {
-      const d = new Date(val._seconds * 1000);
-      if (!isNaN(d.getTime())) return d;
-    }
-
-    // 3. Milliseconds / Seconds Number
-    if (typeof val === 'number') {
-      const ms = val < 10000000000 ? val * 1000 : val;
-      const d = new Date(ms);
-      if (!isNaN(d.getTime())) return d;
-    }
-
-    // 4. Date object
-    if (val instanceof Date) {
-      if (!isNaN(val.getTime())) return val;
-    }
-
-    // 5. String parsing (ISO, standard dates)
-    if (typeof val === 'string' && val.trim() !== '' && val !== 'Invalid Date' && val !== '-') {
-      if (!val.includes('serverTimestamp')) {
-        const parsed = new Date(val);
-        if (!isNaN(parsed.getTime())) return parsed;
-      }
-    }
+  // 1. DD/MM/YYYY or DD-MM-YYYY
+  const dmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+  if (dmy) {
+    const day = parseInt(dmy[1], 10);
+    const month = parseInt(dmy[2], 10) - 1;
+    const year = parseInt(dmy[3], 10);
+    const d = new Date(year, month, day);
+    if (!isNaN(d.getTime())) return d;
   }
 
-  return new Date();
+  // 2. YYYY-MM-DD or YYYY/MM/DD
+  const ymd = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/);
+  if (ymd) {
+    const year = parseInt(ymd[1], 10);
+    const month = parseInt(ymd[2], 10) - 1;
+    const day = parseInt(ymd[3], 10);
+    const d = new Date(year, month, day);
+    if (!isNaN(d.getTime())) return d;
+  }
+
+  // 3. ISO or standard string
+  const parsed = new Date(s);
+  if (!isNaN(parsed.getTime())) return parsed;
+
+  return null;
+};
+
+// Apply Time String (HH:MM AM/PM) to an existing Date object
+const applyTimeStringToDate = (d, timeStr) => {
+  if (!d || !timeStr || typeof timeStr !== 'string') return d;
+  const match = timeStr.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?/i);
+  if (match) {
+    let hours = parseInt(match[1], 10);
+    const minutes = parseInt(match[2], 10);
+    const seconds = match[3] ? parseInt(match[3], 10) : 0;
+    const ampm = match[4]?.toLowerCase();
+    if (ampm === 'pm' && hours < 12) hours += 12;
+    if (ampm === 'am' && hours === 12) hours = 0;
+    const res = new Date(d.getTime());
+    res.setHours(hours, minutes, seconds, 0);
+    return res;
+  }
+  return d;
 };
 
 // Format Date: YYYY-MM-DD
 const formatDateStr = (dateObj) => {
-  if (!dateObj || isNaN(dateObj.getTime())) return '-';
+  if (!dateObj || isNaN(dateObj.getTime()) || dateObj.getTime() <= 0) return '-';
   const year = dateObj.getFullYear();
   const month = String(dateObj.getMonth() + 1).padStart(2, '0');
   const day = String(dateObj.getDate()).padStart(2, '0');
@@ -151,7 +147,7 @@ const formatDateStr = (dateObj) => {
 
 // Format Time: 12-Hour AM/PM (e.g. 02:45 PM)
 const formatTimeStr = (dateObj) => {
-  if (!dateObj || isNaN(dateObj.getTime())) return '';
+  if (!dateObj || isNaN(dateObj.getTime()) || dateObj.getTime() <= 0) return '';
   try {
     return dateObj.toLocaleTimeString('en-US', {
       hour: '2-digit',
@@ -167,6 +163,72 @@ const formatTimeStr = (dateObj) => {
   }
 };
 
+// ── 🎯 Bulletproof Date Resolver (Never leaks old bills as Today) ──
+const resolveDateObj = (raw) => {
+  // 1. Explicit Invoice Date has absolute highest priority!
+  const explicitDateStr = raw?.date || raw?.invoiceDate || raw?.billDate || raw?.createdDate;
+  let parsedFromDateStr = null;
+  if (typeof explicitDateStr === 'string' && explicitDateStr.trim()) {
+    parsedFromDateStr = parseDateString(explicitDateStr);
+  }
+
+  // 2. Check createdAt / timestamp candidates
+  let parsedFromTimestamp = null;
+  const tsCandidates = [raw?.createdAt, raw?.timestamp, raw?.dateTime];
+  for (const val of tsCandidates) {
+    if (!val) continue;
+    if (typeof val?.toDate === 'function') {
+      const d = val.toDate();
+      if (!isNaN(d.getTime())) { parsedFromTimestamp = d; break; }
+    }
+    if (typeof val?.seconds === 'number') {
+      const d = new Date(val.seconds * 1000);
+      if (!isNaN(d.getTime())) { parsedFromTimestamp = d; break; }
+    }
+    if (typeof val?._seconds === 'number') {
+      const d = new Date(val._seconds * 1000);
+      if (!isNaN(d.getTime())) { parsedFromTimestamp = d; break; }
+    }
+    if (typeof val === 'number') {
+      const ms = val < 10000000000 ? val * 1000 : val;
+      const d = new Date(ms);
+      if (!isNaN(d.getTime())) { parsedFromTimestamp = d; break; }
+    }
+    if (val instanceof Date && !isNaN(val.getTime())) {
+      parsedFromTimestamp = val;
+      break;
+    }
+    if (typeof val === 'string' && val.trim() && !val.includes('serverTimestamp')) {
+      const d = parseDateString(val);
+      if (d) { parsedFromTimestamp = d; break; }
+    }
+  }
+
+  // 3. Reconcile explicit date vs timestamp:
+  if (parsedFromDateStr) {
+    // If timestamp is on the exact same day, keep timestamp (preserves exact hours & minutes)
+    if (parsedFromTimestamp && formatDateStr(parsedFromTimestamp) === formatDateStr(parsedFromDateStr)) {
+      return parsedFromTimestamp;
+    }
+    // If timestamp is on a different day (e.g. edited or restored today), the bill's real date WINS!
+    return applyTimeStringToDate(parsedFromDateStr, raw?.time);
+  }
+
+  // 4. If no explicit date string was present, use timestamp
+  if (parsedFromTimestamp) {
+    return parsedFromTimestamp;
+  }
+
+  // 5. Fallback: updatedAt (Only if createdAt & date were completely absent)
+  if (raw?.updatedAt) {
+    const d = parseDateString(raw.updatedAt);
+    if (d) return d;
+  }
+
+  // 6. Return null if completely unresolvable (prevents falsifying as today)
+  return null;
+};
+
 const getTsMs = (ts) => {
   if (!ts) return 0;
   try {
@@ -177,8 +239,8 @@ const getTsMs = (ts) => {
     if (typeof ts._seconds === 'number') return ts._seconds * 1000;
     if (ts instanceof Date) return ts.getTime();
     if (typeof ts === 'string') {
-      const ms = new Date(ts).getTime();
-      return isNaN(ms) ? 0 : ms;
+      const d = parseDateString(ts);
+      return d ? d.getTime() : 0;
     }
   } catch {
     return 0;
@@ -260,7 +322,7 @@ const saveInvoiceCache = (uid, list) => {
     const slim = list.slice(0, 300).map((inv) => ({
       ...inv,
       _raw: undefined,
-      createdAt: getTsMs(inv.createdAt), // Store as numeric timestamp for perfect JSON cache
+      createdAt: getTsMs(inv.createdAt),
       date: inv.date,
       time: inv.time,
       items: (inv.items || []).map((it) => ({
@@ -304,7 +366,7 @@ const clearInvoiceCache = (uid) => {
   } catch {}
 };
 
-// ── Normalize Invoice with Exact Date/Time ──
+// ── Normalize Invoice with Strict Accurate Date & Time ──
 const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
   const safeId = id || raw?.id || raw?.invoiceCode || `inv_${Date.now()}`;
   const safePath = path || raw?._path || `${col}/${safeId}`;
@@ -315,17 +377,18 @@ const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
 
   // 🎯 Resolve Real Date & Time
   const dateObj = resolveDateObj(raw);
-  const computedDate = formatDateStr(dateObj);
-  const computedTime = formatTimeStr(dateObj);
+  const computedDate = dateObj ? formatDateStr(dateObj) : '-';
+  const computedTime = dateObj ? formatTimeStr(dateObj) : '';
 
   let finalDate = computedDate;
   if (typeof raw?.date === 'string' && raw.date.trim() && !raw.date.includes('T') && raw.date !== '-' && raw.date !== 'Invalid Date') {
-    finalDate = raw.date;
+    const p = parseDateString(raw.date);
+    finalDate = p ? formatDateStr(p) : raw.date.trim();
   }
 
   let finalTime = computedTime;
   if (typeof raw?.time === 'string' && raw.time.trim() && raw.time !== '-' && raw.time !== 'Invalid Date') {
-    finalTime = raw.time;
+    finalTime = raw.time.trim();
   }
 
   return {
@@ -353,7 +416,7 @@ const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
     type: isDraft ? 'draft' : 'invoice',
     paymentMethod: raw?.paymentMethod || 'cash',
     mode: raw?.mode || 'invoice',
-    createdAt: dateObj,
+    createdAt: dateObj || new Date(0),
     date: finalDate,
     time: finalTime,
     age: getAgeDays(dateObj),
@@ -411,11 +474,9 @@ const itemProfit = (item) => {
   const sell = sellOf(item);
   const disc = toNum(item.discAmount || item.discount || 0);
   const rev = toNum(item.lineTotal) || sell * qty - disc * qty;
-
   let lc = 0;
   let hasCost = false;
   let costPerUnit = 0;
-
   if (toNum(item.allocatedCostTotal) > 0) {
     lc = toNum(item.allocatedCostTotal);
     costPerUnit = R2(lc / qty);
@@ -428,10 +489,8 @@ const itemProfit = (item) => {
       hasCost = true;
     }
   }
-
   const lp = hasCost ? R2(rev - lc) : null;
   const mg = rev > 0 && hasCost ? (lp / rev) * 100 : null;
-
   return { qty, sell, cost: costPerUnit, disc, rev, lc, lp, mg, hasCost };
 };
 
@@ -615,7 +674,6 @@ function PaymentModal({ invoice, customer, user, t, onClose, onSuccess }) {
     } catch (dexieErr) {
       console.warn('[PaymentModal] Dexie update warning:', dexieErr.message);
     }
-
     setSaving(false);
     onSuccess();
   };
@@ -734,8 +792,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
   const [dbg, setDbg] = useState([]);
   const [visibleCount, setVisibleCount] = useState(30);
   const [selectedCustomerData, setSelectedCustomerData] = useState(null);
-
-  // ★ InvoiceOutputManager state
   const [outputInvoice, setOutputInvoice] = useState(null);
 
   const customerCacheRef = useRef({});
@@ -748,7 +804,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
   const fetchCustomerById = useCallback(async (customerId) => {
     if (!customerId || customerId === 'CASH_CUSTOMER') return null;
     if (customerCacheRef.current[customerId]) return customerCacheRef.current[customerId];
-
     try {
       const localDbModule = await import('@/lib/localDb');
       const localDb = localDbModule.default || localDbModule;
@@ -760,7 +815,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         }
       }
     } catch {}
-
     try {
       const snap = await getDoc(doc(db, 'customers', customerId));
       if (!snap.exists()) return null;
@@ -798,7 +852,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         return;
       }
       const uid = user.uid;
-
       if (showSpinner) {
         setLoading(true);
         setLoadMsg(t.loadingAll);
@@ -814,7 +867,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           const norm = normalizeInvoice(raw, raw.id, 'invoices', `invoices/${raw.id}`);
           invoiceMap.set(norm.id, norm);
         });
-
         const initialList = Array.from(invoiceMap.values()).sort(
           (a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt)
         );
@@ -838,14 +890,12 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       try {
         const log = [];
         const primaryPlans = INVOICE_COLLECTIONS.map((col) => ({ col, field: 'uid' }));
-
         const primaryResults = await Promise.allSettled(
           primaryPlans.map(async (p) => {
             const q = query(collection(db, p.col), where(p.field, '==', uid));
             return await getDocs(q);
           })
         );
-
         primaryResults.forEach((res, i) => {
           const { col, field } = primaryPlans[i];
           if (res.status === 'fulfilled' && !res.value.empty) {
@@ -882,7 +932,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         const mergedList = Array.from(invoiceMap.values()).sort(
           (a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt)
         );
-
         setDbg(log);
         setInvoices(mergedList);
         setLastFetch(Date.now());
@@ -901,7 +950,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
   useEffect(() => {
     if (authLoading || !user?.uid) return;
     fetchInvoices(false, false);
-
     const handleOnline = () => fetchInvoices(true, false);
     const handleFocus = () => fetchInvoices(false, false);
     const handleLocalUpdate = () => fetchInvoices(false, false);
@@ -925,7 +973,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       } catch (e) {
         console.warn('[InvoiceList] Cloud delete skipped (offline):', e.message);
       }
-
       try {
         const localDbModule = await import('@/lib/localDb');
         const localDb = localDbModule.default || localDbModule;
@@ -933,7 +980,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           await localDb.invoices.delete(inv.id);
         }
       } catch {}
-
       showToast(t.deleted);
       clearInvoiceCache(user?.uid);
       setInvoices((p) => p.filter((i) => i.id !== inv.id && i._path !== inv._path));
@@ -953,7 +999,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
 
   const openOutput = useCallback(async (inv, e) => {
     e?.stopPropagation();
-
     const outputInv = {
       ...inv,
       date: inv.date,
@@ -1002,9 +1047,14 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     [fetchCustomerById, showToast, t.noPortalKey, t.linkCopied]
   );
 
+  // 🎯 STRICT DATE FILTERING (No old bills in today!)
   const filtered = useMemo(() => {
     const term = search.toLowerCase().trim();
+    const now = new Date();
+    const todayStr = formatDateStr(now);
+
     return invoices.filter((inv) => {
+      // 1. Search term filter
       if (term) {
         const txt = [inv.customerName, inv.invoiceNo, inv.invoiceCode, inv.id, inv.customerPhone]
           .filter(Boolean)
@@ -1012,6 +1062,8 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           .toLowerCase();
         if (!txt.includes(term)) return false;
       }
+
+      // 2. Status filter
       if (statusF === 'completed') {
         if (inv.status === 'draft') return false;
       } else if (statusF === 'draft') {
@@ -1022,10 +1074,38 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         if (inv.payAmount >= inv.netAmount - 0.01) return false;
       }
 
+      // 3. Strict Date Range Filter
       if (dateF !== 'allTime') {
-        const invMs = getTsMs(inv.createdAt);
-        if (invMs > 0 && invMs < getDateStart(dateF)) return false;
+        // A. TODAY FILTER: Exact date string equality check
+        if (dateF === 'today') {
+          if (inv.date && inv.date !== '-') {
+            if (inv.date !== todayStr) return false;
+          } else {
+            const invMs = getTsMs(inv.createdAt);
+            if (!invMs) return false;
+            const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+            const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+            if (invMs < startOfToday || invMs > endOfToday) return false;
+          }
+        } 
+        // B. THIS WEEK FILTER
+        else if (dateF === 'thisWeek') {
+          const invMs = getTsMs(inv.createdAt);
+          if (!invMs) return false;
+          const startOfWeek = getDateStart('thisWeek');
+          const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+          if (invMs < startOfWeek || invMs > endOfToday) return false;
+        } 
+        // C. THIS MONTH FILTER
+        else if (dateF === 'thisMonth') {
+          const invMs = getTsMs(inv.createdAt);
+          if (!invMs) return false;
+          const startOfMonth = getDateStart('thisMonth');
+          const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+          if (invMs < startOfMonth || invMs > endOfToday) return false;
+        }
       }
+
       return true;
     });
   }, [invoices, search, statusF, dateF]);
@@ -1034,7 +1114,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
 
   const stats = useMemo(() => {
     const completedInvoices = filtered.filter((inv) => inv.status !== 'draft');
-
     let totalSales = 0;
     let totalPaid = 0;
     let totalBalance = 0;
@@ -1045,7 +1124,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       totalSales += inv.netAmount;
       totalPaid += inv.payAmount;
       totalBalance += inv.balance > 0.01 ? inv.balance : 0;
-
       const p = invoiceProfit(inv.items || []);
       if (p.ok) {
         totalProfit += p.tp;
@@ -1099,7 +1177,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         {outputInvoice && (
           <InvoiceOutputManager invoice={outputInvoice} initialMode="whatsapp" onClose={() => setOutputInvoice(null)} />
         )}
-
         {payModal && (
           <PaymentModal
             invoice={payModal.invoice}
@@ -1115,7 +1192,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             }}
           />
         )}
-
         {toast && (
           <div
             style={{
@@ -1374,7 +1450,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       {outputInvoice && (
         <InvoiceOutputManager invoice={outputInvoice} initialMode="whatsapp" onClose={() => setOutputInvoice(null)} />
       )}
-
       {payModal && (
         <PaymentModal
           invoice={payModal.invoice}
@@ -1390,7 +1465,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           }}
         />
       )}
-
       {toast && (
         <div
           style={{
@@ -1546,6 +1620,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         placeholder={t.search}
         style={{ width: '100%', padding: 13, borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 15, boxSizing: 'border-box', marginBottom: 8, background: 'white', outline: 'none' }}
       />
+
       <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 10, textAlign: 'right' }}>
         {filtered.length} / {invoices.length}
       </div>
@@ -1616,7 +1691,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
                     <div style={{ display: 'flex', gap: 8, fontSize: 12, color: '#475569', flexWrap: 'wrap', alignItems: 'center' }}>
                       <span style={{ fontWeight: 600, color: '#1e293b' }}>📅 {inv.date}</span>
-                      <span style={{ fontWeight: 600, color: '#2563eb' }}>⏰ {inv.time}</span>
+                      {inv.time && <span style={{ fontWeight: 600, color: '#2563eb' }}>⏰ {inv.time}</span>}
                       <span>{inv.itemCount} items</span>
                       <span>{payIcon(inv.paymentMethod)}</span>
                       {sav > 0 && <span style={{ fontSize: 10, color: '#d97706', fontWeight: 'bold' }}>-{sav.toFixed(0)}</span>}
