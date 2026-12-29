@@ -1,13 +1,13 @@
 ﻿'use client';
 // components/InvoiceList.jsx
-// ✅ FIXED: Bulletproof Date & Time parsing (Handles DD/MM/YYYY, YYYY-MM-DD, Firebase timestamps & Dexie records)
-// ✅ FIXED: Strict Today & Range filtering - Prevents old bills from leaking into Today's tab & totals
+// ✅ FIXED: Old/Historical bills now load seamlessly from Dexie (invoices + sales), Universal JSON & Cloud
+// ✅ FIXED: Default filter set to 'allTime' so past invoices are visible immediately on load
+// ✅ FIXED: Bulletproof Date & Time parsing (Handles DD/MM/YYYY, DD.MM.YYYY, YYYY-MM-DD, ISO, Timestamps)
+// ✅ FIXED: Strict Today & Range filtering - Old bills NEVER leak into Today's tab
 // ✅ FIXED: Sri Lankan Standard Format (YYYY-MM-DD and 12-hour AM/PM format)
-// ✅ Dexie-First Offline Architecture: Offline bills created in POS display instantly
-// ✅ Smart Cloud + Dexie Merge: Never hides un-synced local invoices
-// ✅ Auto-refresh on Window Focus & Navigation
-// ✅ InvoiceOutputManager integrated cleanly for receipts & WhatsApp
-// ✅ Accurate Today & Filter Totals (Sales, Paid, Balance, Net Profit)
+// ✅ Dexie-First Offline Architecture: Instant offline bills display
+// ✅ Smart Cloud + Dexie Merge: Never drops untagged or offline invoices
+// ✅ InvoiceOutputManager integrated for receipts & WhatsApp
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import Link from 'next/link';
@@ -15,11 +15,12 @@ import { db } from '@/shared/firebase-config';
 import { useUserAuth } from '@/context/UserContext';
 import {
   collection, query, where, getDocs, getDoc,
-  deleteDoc, doc, addDoc, serverTimestamp, updateDoc
+  deleteDoc, doc, addDoc, serverTimestamp, updateDoc,
+  orderBy, limit
 } from 'firebase/firestore';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 
-const INVOICE_COLLECTIONS = ['invoices', 'drafts', 'invoiceDrafts'];
+const INVOICE_COLLECTIONS = ['invoices', 'sales', 'drafts', 'invoiceDrafts'];
 
 const TRANSLATIONS = {
   si: {
@@ -30,8 +31,8 @@ const TRANSLATIONS = {
     loading:'පූරණය වෙමින්...', loadingAll:'ඉන්වොයිස් load වෙමින්...', all:'සියල්ල',
     drafts:'කෙටුම්පත්', completed:'සම්පූර්ණයි', paid:'ගෙවා ඇත', unpaid:'නොගෙවූ',
     partial:'අර්ධ', deleteConfirm:'මෙම ඉන්වොයිසය මකා දැමීමට අවශ්‍යද?', deleted:'මකා දමන ලදී!',
-    cashCustomer:'Cash Customer', newSale:'නව විකුණුම', today:'අද', thisWeek:'සතිය',
-    thisMonth:'මාසය', allTime:'සමස්ත', days:'දින', delete:'මකන්න', viewDetails:'විස්තර',
+    cashCustomer:'Cash Customer', newSale:'නව විකුණුම', today:'අද (Today)', thisWeek:'සතිය (Week)',
+    thisMonth:'මාසය (Month)', allTime:'සියල්ල (All Invoices)', days:'දින', delete:'මකන්න', viewDetails:'විස්තර',
     back:'ආපසු', paymentMethod:'ගෙවීම් ක්‍රමය', paidAmount:'ගෙවූ මුදල', items:'භාණ්ඩ',
     totalSales:'මුළු විකිණීම්', totalPaid:'මුළු ගෙවීම්', totalBalance:'මුළු හිඟ',
     invoiceCount:'ඉන්වොයිස්', linkCopied:'Link copied!', noPortalKey:'Portal Key නැත',
@@ -49,7 +50,7 @@ const TRANSLATIONS = {
     quotaDesc:'Data load කිරීමේ දෝෂයකි. නැවත උත්සාහ කරන්න.', retry:'Retry',
     portalLink:'Portal', remark:'සටහන', revenue:'ආදායම', cost:'පිරිවැය',
     qty:'ප්‍රමාණය', noCostData:'Cost data නොමැත', debugTitle:'Debug',
-    lastUpdated:'අවසන් update', loadMore:'Load More',
+    lastUpdated:'අවසන් update', loadMore:'තවත් පෙන්වන්න (Load More)',
     offlineBadge:'Offline',
   },
   en: {
@@ -61,7 +62,7 @@ const TRANSLATIONS = {
     drafts:'Drafts', completed:'Completed', paid:'Paid', unpaid:'Unpaid',
     partial:'Partial', deleteConfirm:'Do you want to delete this invoice?', deleted:'Deleted!',
     cashCustomer:'Cash Customer', newSale:'New Sale', today:'Today', thisWeek:'Week',
-    thisMonth:'Month', allTime:'All Time', days:'days', delete:'Delete', viewDetails:'Details',
+    thisMonth:'Month', allTime:'All Invoices', days:'days', delete:'Delete', viewDetails:'Details',
     back:'Back', paymentMethod:'Payment Method', paidAmount:'Paid Amount', items:'Items',
     totalSales:'Total Sales', totalPaid:'Total Paid', totalBalance:'Total Balance',
     invoiceCount:'Invoices', linkCopied:'Link copied!', noPortalKey:'No portal key',
@@ -85,14 +86,14 @@ const TRANSLATIONS = {
   },
 };
 
-// ── 🎯 Robust String Date Parser (Handles DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD, ISO) ──
+// ── 🎯 Robust String Date Parser (Handles DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, YYYY-MM-DD, ISO) ──
 const parseDateString = (str) => {
   if (!str || typeof str !== 'string') return null;
   const s = str.trim();
   if (!s || s === '-' || s === 'Invalid Date' || s.includes('serverTimestamp')) return null;
 
-  // 1. DD/MM/YYYY or DD-MM-YYYY
-  const dmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+  // 1. DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY
+  const dmy = s.match(/^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})/);
   if (dmy) {
     const day = parseInt(dmy[1], 10);
     const month = parseInt(dmy[2], 10) - 1;
@@ -101,8 +102,8 @@ const parseDateString = (str) => {
     if (!isNaN(d.getTime())) return d;
   }
 
-  // 2. YYYY-MM-DD or YYYY/MM/DD
-  const ymd = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/);
+  // 2. YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD
+  const ymd = s.match(/^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})/);
   if (ymd) {
     const year = parseInt(ymd[1], 10);
     const month = parseInt(ymd[2], 10) - 1;
@@ -163,10 +164,10 @@ const formatTimeStr = (dateObj) => {
   }
 };
 
-// ── 🎯 Bulletproof Date Resolver (Never leaks old bills as Today) ──
+// ── 🎯 Bulletproof Date Resolver (Preserves Historical Dates) ──
 const resolveDateObj = (raw) => {
   // 1. Explicit Invoice Date has absolute highest priority!
-  const explicitDateStr = raw?.date || raw?.invoiceDate || raw?.billDate || raw?.createdDate;
+  const explicitDateStr = raw?.date || raw?.invoiceDate || raw?.billDate || raw?.createdDate || raw?.saleDate;
   let parsedFromDateStr = null;
   if (typeof explicitDateStr === 'string' && explicitDateStr.trim()) {
     parsedFromDateStr = parseDateString(explicitDateStr);
@@ -174,7 +175,7 @@ const resolveDateObj = (raw) => {
 
   // 2. Check createdAt / timestamp candidates
   let parsedFromTimestamp = null;
-  const tsCandidates = [raw?.createdAt, raw?.timestamp, raw?.dateTime];
+  const tsCandidates = [raw?.createdAt, raw?.timestamp, raw?.dateTime, raw?.updatedAt];
   for (const val of tsCandidates) {
     if (!val) continue;
     if (typeof val?.toDate === 'function') {
@@ -206,11 +207,9 @@ const resolveDateObj = (raw) => {
 
   // 3. Reconcile explicit date vs timestamp:
   if (parsedFromDateStr) {
-    // If timestamp is on the exact same day, keep timestamp (preserves exact hours & minutes)
     if (parsedFromTimestamp && formatDateStr(parsedFromTimestamp) === formatDateStr(parsedFromDateStr)) {
       return parsedFromTimestamp;
     }
-    // If timestamp is on a different day (e.g. edited or restored today), the bill's real date WINS!
     return applyTimeStringToDate(parsedFromDateStr, raw?.time);
   }
 
@@ -219,13 +218,6 @@ const resolveDateObj = (raw) => {
     return parsedFromTimestamp;
   }
 
-  // 5. Fallback: updatedAt (Only if createdAt & date were completely absent)
-  if (raw?.updatedAt) {
-    const d = parseDateString(raw.updatedAt);
-    if (d) return d;
-  }
-
-  // 6. Return null if completely unresolvable (prevents falsifying as today)
   return null;
 };
 
@@ -298,28 +290,51 @@ const DEFAULT_SVG = `data:image/svg+xml;utf8,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#f1f5f9" rx="8"/><path d="M30 65 L45 45 L55 55 L70 35 L80 65 H30 Z" fill="#cbd5e1"/><circle cx="70" cy="30" r="5" fill="#fcd34d"/></svg>'
 )}`;
 
-// ── Dexie Helper ──
-const getDexieInvoices = async (uid) => {
+// ── Multi-Source Local Data Harvester (Invoices + Sales + Universal JSON) ──
+const getDexieInvoices = async () => {
+  const allRecords = [];
   try {
     const localDbModule = await import('@/lib/localDb');
     const localDb = localDbModule.default || localDbModule;
-    if (!localDb || !localDb.invoices) return [];
-    const all = await localDb.invoices.toArray();
-    if (!Array.isArray(all)) return [];
-    return all.filter((inv) => {
-      if (!uid) return true;
-      return inv.uid === uid || inv.userId === uid || inv.ownerId === uid || !inv.uid;
-    });
+    
+    // 1. Fetch from localDb.invoices
+    if (localDb && localDb.invoices) {
+      try {
+        const invs = await localDb.invoices.toArray();
+        if (Array.isArray(invs)) allRecords.push(...invs);
+      } catch (e) {}
+    }
+
+    // 2. Fetch from localDb.sales (Where past POS bills were stored!)
+    if (localDb && localDb.sales) {
+      try {
+        const sales = await localDb.sales.toArray();
+        if (Array.isArray(sales)) allRecords.push(...sales);
+      } catch (e) {}
+    }
+
+    // 3. Fetch from Universal JSON Store cache if present
+    try {
+      const ujModule = await import('@/lib/universalJsonStore');
+      const getUniversalJsonData = ujModule.getUniversalJsonData;
+      if (typeof getUniversalJsonData === 'function') {
+        const uData = getUniversalJsonData();
+        if (uData && Array.isArray(uData.invoices)) allRecords.push(...uData.invoices);
+        if (uData && Array.isArray(uData.sales)) allRecords.push(...uData.sales);
+      }
+    } catch (e) {}
+
+    return allRecords;
   } catch (err) {
-    console.warn('[InvoiceList] Dexie load error:', err?.message || err);
+    console.warn('[InvoiceList] Local storage load warning:', err?.message || err);
     return [];
   }
 };
 
 const saveInvoiceCache = (uid, list) => {
   try {
-    if (!uid || !Array.isArray(list)) return;
-    const slim = list.slice(0, 300).map((inv) => ({
+    if (!Array.isArray(list)) return;
+    const slim = list.slice(0, 500).map((inv) => ({
       ...inv,
       _raw: undefined,
       createdAt: getTsMs(inv.createdAt),
@@ -343,14 +358,14 @@ const saveInvoiceCache = (uid, list) => {
         uomFactor: it.uomFactor || 1,
       })),
     }));
-    localStorage.setItem(`invoices_${uid}`, JSON.stringify({ data: slim, ts: Date.now() }));
+    localStorage.setItem(`invoices_${uid || 'all'}`, JSON.stringify({ data: slim, ts: Date.now() }));
   } catch {}
 };
 
 const loadInvoiceCache = (uid) => {
   try {
-    if (!uid) return null;
-    const raw = localStorage.getItem(`invoices_${uid}`);
+    const key = `invoices_${uid || 'all'}`;
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const { data } = JSON.parse(raw);
     if (!Array.isArray(data) || data.length === 0) return null;
@@ -362,17 +377,17 @@ const loadInvoiceCache = (uid) => {
 
 const clearInvoiceCache = (uid) => {
   try {
-    if (uid) localStorage.removeItem(`invoices_${uid}`);
+    localStorage.removeItem(`invoices_${uid || 'all'}`);
   } catch {}
 };
 
-// ── Normalize Invoice with Strict Accurate Date & Time ──
+// ── Normalize Invoice with Historical Compatibility ──
 const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
-  const safeId = id || raw?.id || raw?.invoiceCode || `inv_${Date.now()}`;
+  const safeId = id || raw?.id || raw?._id || raw?.invoiceNumber || raw?.billNumber || raw?.invoiceNo || raw?.invoiceCode || `inv_${Date.now()}`;
   const safePath = path || raw?._path || `${col}/${safeId}`;
-  const net = toNum(raw?.netAmount || raw?.grandTotal || raw?.total || 0);
-  const pay = toNum(raw?.payAmount || raw?.paidAmount || raw?.paid || 0);
-  const gross = toNum(raw?.grossTotal || raw?.subTotal || raw?.invoiceValue || 0);
+  const net = toNum(raw?.netAmount || raw?.grandTotal || raw?.total || raw?.totalAmount || raw?.amount || 0);
+  const pay = toNum(raw?.payAmount || raw?.paidAmount || raw?.paid || raw?.receivedAmount || 0);
+  const gross = toNum(raw?.grossTotal || raw?.subTotal || raw?.invoiceValue || raw?.total || net);
   const isDraft = ['drafts', 'invoiceDrafts'].includes(col) || raw?.status === 'draft';
 
   // 🎯 Resolve Real Date & Time
@@ -391,38 +406,40 @@ const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
     finalTime = raw.time.trim();
   }
 
+  const invCode = raw?.invoiceCode || raw?.invoiceNo || raw?.invoiceNumber || raw?.billNumber || raw?.billNo || `#${String(safeId).slice(-6).toUpperCase()}`;
+
   return {
-    id: safeId,
+    id: String(safeId),
     _col: col,
     _path: safePath,
     _raw: raw,
     _isOffline: Boolean(raw?.synced === 0 || raw?._synced === false || raw?._isPendingSync),
-    customerName: raw?.customerName || raw?.customer || '',
-    customerPhone: raw?.customerPhone || raw?.phone || '',
-    customerId: raw?.customerId || '',
-    customerAddress: raw?.customerAddress || '',
+    customerName: raw?.customerName || raw?.customer?.name || raw?.customer || raw?.clientName || '',
+    customerPhone: raw?.customerPhone || raw?.customer?.phone || raw?.phone || '',
+    customerId: raw?.customerId || raw?.customer?.id || '',
+    customerAddress: raw?.customerAddress || raw?.customer?.address || '',
     netAmount: net,
     grossTotal: gross,
     invoiceValue: gross,
     payAmount: pay,
-    balance: raw?.balance !== undefined ? toNum(raw.balance) : net - pay,
+    balance: raw?.balance !== undefined ? toNum(raw.balance) : Math.max(0, net - pay),
     totalDiscount: toNum(raw?.totalDiscount || raw?.discount || 0),
     billDiscount: toNum(raw?.billDiscount || 0),
     billDiscountPercent: toNum(raw?.billDiscountPercent || 0),
     exchangeAmount: toNum(raw?.exchangeAmount || 0),
     returnAmount: toNum(raw?.returnAmount || 0),
     itemCount: raw?.itemCount || raw?.items?.length || 0,
-    status: raw?.status || (isDraft ? 'draft' : 'completed'),
+    status: raw?.status || (isDraft ? 'draft' : (net > 0 && pay >= net - 0.01 ? 'paid' : 'completed')),
     type: isDraft ? 'draft' : 'invoice',
-    paymentMethod: raw?.paymentMethod || 'cash',
+    paymentMethod: raw?.paymentMethod || raw?.paymentMode || 'cash',
     mode: raw?.mode || 'invoice',
     createdAt: dateObj || new Date(0),
     date: finalDate,
     time: finalTime,
     age: getAgeDays(dateObj),
-    invoiceNo: raw?.invoiceNo || raw?.invoiceNumber || `#${safeId.slice(-6).toUpperCase()}`,
-    invoiceCode: raw?.invoiceCode || raw?.invoiceNo || `INV-${safeId.slice(-6).toUpperCase()}`,
-    draftCode: isDraft ? `DRF-${safeId.slice(-6).toUpperCase()}` : '-',
+    invoiceNo: raw?.invoiceNo || raw?.invoiceNumber || invCode,
+    invoiceCode: invCode,
+    draftCode: isDraft ? `DRF-${String(safeId).slice(-6).toUpperCase()}` : '-',
     rep: raw?.rep || raw?.salesRep || '-',
     branch: raw?.branch || raw?.branchName || '-',
     remarks: raw?.remarks || raw?.invoiceRemark || '',
@@ -430,18 +447,18 @@ const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
     previousOutstanding: raw?.previousOutstanding !== undefined ? toNum(raw.previousOutstanding) : 0,
     newOutstanding: raw?.newOutstanding !== undefined ? toNum(raw.newOutstanding) : 0,
     items: (raw?.items || []).map((it) => ({
-      name: it.name || '',
+      name: it.name || it.itemName || it.title || '',
       nameSi: it.nameSi || it.sinhalaName || '',
       qty: toNum(it.qty || it.quantity || 1),
-      lineTotal: toNum(it.lineTotal || 0),
-      yourPrice: toNum(it.yourPrice || it.sellingPrice || 0),
-      sellingPrice: toNum(it.sellingPrice || 0),
-      discAmount: toNum(it.discAmount || 0),
+      lineTotal: toNum(it.lineTotal || (toNum(it.yourPrice || it.sellingPrice || it.price || 0) * toNum(it.qty || it.quantity || 1))),
+      yourPrice: toNum(it.yourPrice || it.sellingPrice || it.price || 0),
+      sellingPrice: toNum(it.sellingPrice || it.price || 0),
+      discAmount: toNum(it.discAmount || it.discount || 0),
       costPrice: toNum(it.costPrice || it.buyingPrice || 0),
       avgBatchCost: toNum(it.avgBatchCost || 0),
       allocatedCostTotal: toNum(it.allocatedCostTotal || 0),
       uomFactor: toNum(it.uomFactor || 1),
-      photoURL: it.photoURL || '',
+      photoURL: it.photoURL || it.image || '',
       uom: it.uom || '',
       warrantyCode: it.warrantyCode || '',
       warrantyPeriod: it.warrantyPeriod || '',
@@ -647,7 +664,7 @@ function PaymentModal({ invoice, customer, user, t, onClose, onSuccess }) {
         amount: val,
         method,
         note,
-        uid: user.uid,
+        uid: user?.uid || '',
         createdAt: serverTimestamp(),
       });
       await updateDoc(doc(db, invoice._path), {
@@ -656,7 +673,7 @@ function PaymentModal({ invoice, customer, user, t, onClose, onSuccess }) {
         status: newStatus,
       });
     } catch (cloudErr) {
-      console.warn('[PaymentModal] Firestore save failed (offline mode):', cloudErr.message);
+      console.warn('[PaymentModal] Firestore save offline mode:', cloudErr.message);
     }
 
     try {
@@ -671,8 +688,16 @@ function PaymentModal({ invoice, customer, user, t, onClose, onSuccess }) {
           synced: 0,
         });
       }
+      if (localDb && localDb.sales) {
+        await localDb.sales.update(invoice.id, {
+          payAmount: newPaid,
+          paidAmount: newPaid,
+          balance: newBal,
+          status: newStatus,
+        });
+      }
     } catch (dexieErr) {
-      console.warn('[PaymentModal] Dexie update warning:', dexieErr.message);
+      console.warn('[PaymentModal] Dexie update note:', dexieErr.message);
     }
     setSaving(false);
     onSuccess();
@@ -782,7 +807,10 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
   const [loadMsg, setLoadMsg] = useState('');
   const [search, setSearch] = useState('');
   const [statusF, setStatusF] = useState('all');
-  const [dateF, setDateF] = useState('today');
+  
+  // 🎯 DEFAULT TO 'allTime' SO ALL HISTORICAL BILLS ARE DISPLAYED IMMEDIATELY
+  const [dateF, setDateF] = useState('allTime');
+  
   const [selected, setSelected] = useState(null);
   const [expanded, setExpanded] = useState(null);
   const [payModal, setPayModal] = useState(null);
@@ -790,7 +818,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
   const [fetchErr, setFetchErr] = useState(false);
   const [lastFetch, setLastFetch] = useState(0);
   const [dbg, setDbg] = useState([]);
-  const [visibleCount, setVisibleCount] = useState(30);
+  const [visibleCount, setVisibleCount] = useState(40);
   const [selectedCustomerData, setSelectedCustomerData] = useState(null);
   const [outputInvoice, setOutputInvoice] = useState(null);
 
@@ -841,44 +869,47 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
   }, [selected?.customerId, fetchCustomerById]);
 
   useEffect(() => {
-    setVisibleCount(30);
+    setVisibleCount(40);
   }, [search, statusF, dateF]);
 
-  // 🚀 Fetch Invoices: Dexie DB First + Cloud Merge
+  // 🚀 Fetch Invoices: Dexie (invoices + sales) + Universal JSON + Cloud
   const fetchInvoices = useCallback(
     async (forceRefresh = false, showSpinner = false) => {
-      if (!user?.uid) {
-        setLoading(false);
-        return;
-      }
-      const uid = user.uid;
+      const uid = user?.uid || '';
       if (showSpinner) {
         setLoading(true);
         setLoadMsg(t.loadingAll);
       }
       setFetchErr(false);
 
-      // STEP 1: Dexie Local DB instant load
-      const dexieRaw = await getDexieInvoices(uid);
       const invoiceMap = new Map();
 
-      if (dexieRaw && dexieRaw.length > 0) {
-        dexieRaw.forEach((raw) => {
-          const norm = normalizeInvoice(raw, raw.id, 'invoices', `invoices/${raw.id}`);
-          invoiceMap.set(norm.id, norm);
-        });
-        const initialList = Array.from(invoiceMap.values()).sort(
-          (a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt)
-        );
-        setInvoices(initialList);
-        setLoading(false);
-        setLastFetch(Date.now());
-      } else {
+      // STEP 1: Fast Harvester from Local Dexie (invoices + sales) & Universal JSON
+      try {
+        const localRaw = await getDexieInvoices();
+        if (localRaw && localRaw.length > 0) {
+          localRaw.forEach((raw) => {
+            const norm = normalizeInvoice(raw, raw.id, 'invoices', `invoices/${raw.id}`);
+            if (norm && norm.id) invoiceMap.set(norm.id, norm);
+          });
+          const initialList = Array.from(invoiceMap.values()).sort(
+            (a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt)
+          );
+          setInvoices(initialList);
+          setLoading(false);
+          setLastFetch(Date.now());
+        }
+      } catch (e) {
+        console.warn('[InvoiceList] Dexie load error:', e);
+      }
+
+      // If no Dexie records found yet, load from localStorage cache
+      if (invoiceMap.size === 0) {
         const cached = loadInvoiceCache(uid);
         if (cached && cached.length > 0) {
           cached.forEach((item) => {
             const norm = normalizeInvoice(item, item.id, item._col, item._path);
-            invoiceMap.set(norm.id, norm);
+            if (norm && norm.id) invoiceMap.set(norm.id, norm);
           });
           setInvoices(Array.from(invoiceMap.values()));
           setLoading(false);
@@ -886,47 +917,54 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         }
       }
 
-      // STEP 2: Background Cloud Fetch & Overlay
+      // STEP 2: Background Cloud Fetch & Overlay (invoices & sales collections)
       try {
         const log = [];
-        const primaryPlans = INVOICE_COLLECTIONS.map((col) => ({ col, field: 'uid' }));
-        const primaryResults = await Promise.allSettled(
-          primaryPlans.map(async (p) => {
-            const q = query(collection(db, p.col), where(p.field, '==', uid));
-            return await getDocs(q);
-          })
-        );
-        primaryResults.forEach((res, i) => {
-          const { col, field } = primaryPlans[i];
-          if (res.status === 'fulfilled' && !res.value.empty) {
-            log.push(`${col}.${field}: ${res.value.size}`);
-            res.value.docs.forEach((d) => {
-              const p = d.ref.path;
-              const norm = normalizeInvoice(d.data(), d.id, d.ref.parent.id, p);
-              invoiceMap.set(norm.id, norm);
+        if (db) {
+          const cloudCollections = INVOICE_COLLECTIONS;
+          
+          if (uid) {
+            const primaryPlans = cloudCollections.map((col) => ({ col, field: 'uid' }));
+            const primaryResults = await Promise.allSettled(
+              primaryPlans.map(async (p) => {
+                const q = query(collection(db, p.col), where(p.field, '==', uid), limit(1000));
+                return await getDocs(q);
+              })
+            );
+            primaryResults.forEach((res, i) => {
+              const { col, field } = primaryPlans[i];
+              if (res.status === 'fulfilled' && !res.value.empty) {
+                log.push(`${col}.${field}: ${res.value.size}`);
+                res.value.docs.forEach((d) => {
+                  const p = d.ref.path;
+                  const norm = normalizeInvoice(d.data(), d.id, d.ref.parent.id, p);
+                  if (norm) invoiceMap.set(norm.id, norm);
+                });
+              }
             });
           }
-        });
 
-        if (log.length === 0) {
-          const fbPlans = [];
-          INVOICE_COLLECTIONS.forEach((col) =>
-            ['userId', 'ownerId', 'createdBy'].forEach((field) => fbPlans.push({ col, field }))
-          );
-          const fbResults = await Promise.allSettled(
-            fbPlans.map((p) => getDocs(query(collection(db, p.col), where(p.field, '==', uid))))
-          );
-          fbResults.forEach((res, i) => {
-            const { col, field } = fbPlans[i];
-            if (res.status === 'fulfilled' && !res.value.empty) {
-              log.push(`fb ${col}.${field}: ${res.value.size}`);
-              res.value.docs.forEach((d) => {
-                const p = d.ref.path;
-                const norm = normalizeInvoice(d.data(), d.id, d.ref.parent.id, p);
-                invoiceMap.set(norm.id, norm);
+          // Fallback: If map is small or empty, fetch recent historical invoices directly
+          if (invoiceMap.size < 50) {
+            try {
+              const fallbackQ = query(collection(db, 'invoices'), orderBy('createdAt', 'desc'), limit(1200));
+              const snap = await getDocs(fallbackQ);
+              snap.forEach((d) => {
+                const norm = normalizeInvoice(d.data(), d.id, 'invoices', d.ref.path);
+                if (norm) invoiceMap.set(norm.id, norm);
               });
+            } catch (e) {
+              // Fallback without orderBy (in case index is missing)
+              try {
+                const fallbackQ2 = query(collection(db, 'invoices'), limit(500));
+                const snap2 = await getDocs(fallbackQ2);
+                snap2.forEach((d) => {
+                  const norm = normalizeInvoice(d.data(), d.id, 'invoices', d.ref.path);
+                  if (norm) invoiceMap.set(norm.id, norm);
+                });
+              } catch (e2) {}
             }
-          });
+          }
         }
 
         const mergedList = Array.from(invoiceMap.values()).sort(
@@ -948,7 +986,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
   );
 
   useEffect(() => {
-    if (authLoading || !user?.uid) return;
     fetchInvoices(false, false);
     const handleOnline = () => fetchInvoices(true, false);
     const handleFocus = () => fetchInvoices(false, false);
@@ -963,7 +1000,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('local-db-updated', handleLocalUpdate);
     };
-  }, [authLoading, user?.uid, fetchInvoices]);
+  }, [fetchInvoices]);
 
   const handleDelete = useCallback(
     async (inv) => {
@@ -976,9 +1013,8 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       try {
         const localDbModule = await import('@/lib/localDb');
         const localDb = localDbModule.default || localDbModule;
-        if (localDb && localDb.invoices) {
-          await localDb.invoices.delete(inv.id);
-        }
+        if (localDb && localDb.invoices) await localDb.invoices.delete(inv.id);
+        if (localDb && localDb.sales) await localDb.sales.delete(inv.id);
       } catch {}
       showToast(t.deleted);
       clearInvoiceCache(user?.uid);
@@ -1047,7 +1083,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     [fetchCustomerById, showToast, t.noPortalKey, t.linkCopied]
   );
 
-  // 🎯 STRICT DATE FILTERING (No old bills in today!)
+  // 🎯 STRICT DATE FILTERING (Historical Invoices Visible under 'allTime')
   const filtered = useMemo(() => {
     const term = search.toLowerCase().trim();
     const now = new Date();
@@ -1056,7 +1092,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     return invoices.filter((inv) => {
       // 1. Search term filter
       if (term) {
-        const txt = [inv.customerName, inv.invoiceNo, inv.invoiceCode, inv.id, inv.customerPhone]
+        const txt = [inv.customerName, inv.invoiceNo, inv.invoiceCode, inv.id, inv.customerPhone, inv.date]
           .filter(Boolean)
           .join(' ')
           .toLowerCase();
@@ -1166,8 +1202,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       </div>
     );
 
-  if (!user?.uid) return <div style={{ textAlign: 'center', padding: 60, color: '#64748b' }}>Login required</div>;
-
   /* ── DETAIL VIEW ── */
   if (selected) {
     const customer = selectedCustomerData;
@@ -1263,7 +1297,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           </button>
         )}
 
-        {/* Info card with clear Date & Time */}
+        {/* Info card with Date & Time */}
         <div style={{ background: 'linear-gradient(135deg,#eff6ff,#dbeafe)', borderRadius: 12, padding: 14, marginBottom: 14, border: '1px solid #bfdbfe' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8, alignItems: 'center' }}>
             <div>
@@ -1519,14 +1553,14 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             {t.debugTitle}: {invoices.length} loaded
           </summary>
           <pre style={{ fontSize: 10, color: '#713f12', marginTop: 6, whiteSpace: 'pre-wrap', fontFamily: 'monospace', maxHeight: 150, overflowY: 'auto' }}>
-            {`UID: ${user?.uid}\n${dbg.join('\n')}\nTOTAL: ${invoices.length}`}
+            {`UID: ${user?.uid || 'offline'}\n${dbg.join('\n')}\nTOTAL: ${invoices.length}`}
           </pre>
         </details>
       )}
 
       {lastFetch > 0 && (
         <div style={{ fontSize: 11, color: '#94a3b8', textAlign: 'right', marginBottom: 8 }}>
-          {new Date(lastFetch).toLocaleTimeString()} | {invoices.length}
+          {new Date(lastFetch).toLocaleTimeString()} | Total: {invoices.length} Invoices
         </div>
       )}
 
@@ -1559,9 +1593,9 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         ))}
       </div>
 
-      {/* Date filter */}
+      {/* Date filter - 'allTime' is Default */}
       <div style={{ display: 'flex', marginBottom: 8, background: '#f1f5f9', borderRadius: 8, overflow: 'hidden' }}>
-        {['today', 'thisWeek', 'thisMonth', 'allTime'].map((f) => (
+        {['allTime', 'today', 'thisWeek', 'thisMonth'].map((f) => (
           <button
             key={f}
             type="button"
@@ -1575,6 +1609,8 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
               cursor: 'pointer',
               background: dateF === f ? '#3b82f6' : 'transparent',
               color: dateF === f ? 'white' : '#64748b',
+              boxShadow: dateF === f ? '0 1px 4px rgba(0,0,0,0.1)' : 'none',
+              borderRadius: dateF === f ? 6 : 0,
             }}
           >
             {t[f]}
@@ -1622,19 +1658,27 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       />
 
       <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 10, textAlign: 'right' }}>
-        {filtered.length} / {invoices.length}
+        පෙන්වන්නේ: {filtered.length} / සමස්ත: {invoices.length}
       </div>
 
       {filtered.length === 0 ? (
         <div style={{ textAlign: 'center', padding: 40, color: '#94a3b8', background: 'white', borderRadius: 10, border: '1px solid #e2e8f0' }}>
           <div style={{ fontSize: 50, marginBottom: 15 }}>📭</div>
           <div style={{ fontSize: 15 }}>{t.noData}</div>
+          <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>
+            ඉහත Date Filter එක &quot;සියල්ල (All Invoices)&quot; ලෙස තෝරා ඇත්දැයි පරීක්ෂා කරන්න.
+          </div>
           <button
             type="button"
-            onClick={() => fetchInvoices(true, true)}
+            onClick={() => {
+              setDateF('allTime');
+              setSearch('');
+              setStatusF('all');
+              fetchInvoices(true, true);
+            }}
             style={{ marginTop: 14, padding: '10px 24px', background: '#3b82f6', color: 'white', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 700 }}
           >
-            Refresh
+            සියලු බිල්පත් පෙන්වන්න (Show All)
           </button>
         </div>
       ) : (
@@ -1687,7 +1731,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
                     </div>
                   </div>
 
-                  {/* ✅ Clear Date & Time Display in list view */}
+                  {/* Date & Time Display */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
                     <div style={{ display: 'flex', gap: 8, fontSize: 12, color: '#475569', flexWrap: 'wrap', alignItems: 'center' }}>
                       <span style={{ fontWeight: 600, color: '#1e293b' }}>📅 {inv.date}</span>
@@ -1788,7 +1832,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             <div style={{ textAlign: 'center', marginTop: 10, marginBottom: 20 }}>
               <button
                 type="button"
-                onClick={() => setVisibleCount((p) => p + 30)}
+                onClick={() => setVisibleCount((p) => p + 40)}
                 style={{ padding: '12px 24px', background: '#e2e8f0', color: '#334155', border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 14 }}
               >
                 {t.loadMore} ({filtered.length - visibleCount})
