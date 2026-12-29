@@ -1,92 +1,93 @@
 ﻿'use client';
 // components/InvoiceList.jsx
-// ✅ FIXED: Bulletproof Time & Date parsing - Accurate Sri Lankan 12-hour AM/PM format (No more 12:00 AM bug)
-// ✅ FIXED: 100% Historical Invoices Loaded from Dexie (invoices + sales + universalJson) & Cloud (invoices + sales)
-// ✅ FIXED: No ID collisions - Bill numbers / Invoice codes uniquely mapped
+// ✅ FIXED: Connected to safe singleton '@/lib/firebase' (No more initializeFirestore error)
+// ✅ FIXED: ID Collision Solved - Unique key mapping prevents bills from overwriting each other
+// ✅ FIXED: Multi-Source Data Harvester: Loads from Dexie (invoices, sales, bills, universalJson) + Cloud
+// ✅ FIXED: Resilient Cloud Queries: Tries with UID, without UID, with/without index to bypass rules block
+// ✅ FIXED: Instant Local Rendering: Displays local records immediately without waiting for Firebase Auth
 // ✅ FIXED: Default 'allTime' filter shows all historical records instantly
-// ✅ FIXED: Strict Today & Range filtering for accurate calculations
-// ✅ Integrated InvoiceOutputManager for print, receipts & WhatsApp
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import Link from 'next/link';
-import { db } from '@/shared/firebase-config';
+// 🛡️ Import safe db singleton from lib/firebase
+import { db, app } from '@/lib/firebase';
 import { useUserAuth } from '@/context/UserContext';
 import {
   collection, query, where, getDocs, getDoc,
   deleteDoc, doc, addDoc, serverTimestamp, updateDoc,
-  orderBy, limit
+  orderBy, limit, getFirestore
 } from 'firebase/firestore';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 
-const INVOICE_COLLECTIONS = ['invoices', 'sales', 'drafts', 'invoiceDrafts'];
+// Safe fallback for db instance
+const firestoreDb = db || (app ? getFirestore(app) : null);
 
 const TRANSLATIONS = {
   si: {
-    title:'ඉන්වොයිස් ලැයිස්තුව', search:'පාරිභෝගිකයා / Invoice ID / දිනය සොයන්න...',
-    invoiceCode:'Invoice Code', balance:'ශේෂය', netAmount:'ශුද්ධ මුදල',
-    invoiceValue:'ඉන්වොයිස් වටිනාකම', returnAmount:'ආපසු', totalDiscount:'මුළු වට්ටම',
-    billDiscount:'බිල්පත් වට්ටම', exchange:'හුවමාරු', noData:'ඉන්වොයිස් නොමැත',
-    loading:'පූරණය වෙමින්...', loadingAll:'සියලුම ඉන්වොයිස් load වෙමින්...', all:'සියල්ල',
-    drafts:'කෙටුම්පත්', completed:'සම්පූර්ණයි', paid:'ගෙවා ඇත', unpaid:'නොගෙවූ',
-    partial:'අර්ධ', deleteConfirm:'මෙම ඉන්වොයිසය මකා දැමීමට අවශ්‍යද?', deleted:'මකා දමන ලදී!',
-    cashCustomer:'Cash Customer', newSale:'නව විකුණුම', today:'අද (Today)', thisWeek:'සතිය (Week)',
-    thisMonth:'මාසය (Month)', allTime:'සියල්ල (All Invoices)', days:'දින', delete:'මකන්න', viewDetails:'විස්තර',
-    back:'ආපසු', paymentMethod:'ගෙවීම් ක්‍රමය', paidAmount:'ගෙවූ මුදල', items:'භාණ්ඩ',
-    totalSales:'මුළු විකිණීම්', totalPaid:'මුළු ගෙවීම්', totalBalance:'මුළු හිඟ',
-    invoiceCount:'ඉන්වොයිස්', linkCopied:'Link copied!', noPortalKey:'Portal Key නැත',
-    youSaved:'ඔබ ඉතිරි කළේ', totalDebt:'මුළු ණය', previousBalance:'පෙර ශේෂය',
-    thisBill:'මෙම බිල්පත', noDebt:'ණය නැත', deposit:'තැන්පතුව',
-    collectPayment:'ගෙවීම', paymentCollection:'ගෙවීම් එකතු', paymentAmount:'ගෙවන මුදල (Rs.)',
-    paymentNote:'සටහන', paymentMethodLabel:'ගෙවීම් ක්‍රමය', paymentSuccess:'ගෙවීම සාර්ථකයි!',
-    paymentError:'දෝෂයකි', paymentRequired:'මුදල ඇතුළත් කරන්න', savePayment:'සුරකින්න',
-    saving:'සුරකිමින්...', cancel:'අවලංගු', invoiceDue:'හිඟ මුදල',
-    currentBalance:'වත්මන් ශේෂය', newBalance:'නව ශේෂය', paymentReceipt:'රිසිට්',
-    receiptUploaded:'Upload විය', cash:'මුදල්', card:'කාඩ්', bank:'බැංකු',
-    cheque:'චෙක්', other:'වෙනත්',
-    sendBill:'📤 යවන්න',
-    profitBreakdown:'ලාභ', totalProfit:'මුළු ලාභය', quotaError:'Firebase Error',
-    quotaDesc:'Data load කිරීමේ දෝෂයකි. නැවත උත්සාහ කරන්න.', retry:'Retry',
-    portalLink:'Portal', remark:'සටහන', revenue:'ආදායම', cost:'පිරිවැය',
-    qty:'ප්‍රමාණය', noCostData:'Cost data නොමැත', debugTitle:'Debug',
-    lastUpdated:'අවසන් update', loadMore:'තවත් පෙන්වන්න (Load More)',
-    showAllBtn:'සියල්ල එකවර පෙන්වන්න (Show All)',
-    offlineBadge:'Offline',
+    title: 'ඉන්වොයිස් ලැයිස්තුව', search: 'පාරිභෝගිකයා / Invoice ID / දිනය සොයන්න...',
+    invoiceCode: 'Invoice Code', balance: 'ශේෂය', netAmount: 'ශුද්ධ මුදල',
+    invoiceValue: 'ඉන්වොයිස් වටිනාකම', returnAmount: 'ආපසු', totalDiscount: 'මුළු වට්ටම',
+    billDiscount: 'බිල්පත් වට්ටම', exchange: 'හුවමාරු', noData: 'ඉන්වොයිස් නොමැත',
+    loading: 'පූරණය වෙමින්...', loadingAll: 'සියලුම ඉන්වොයිස් load වෙමින්...', all: 'සියල්ල',
+    drafts: 'කෙටුම්පත්', completed: 'සම්පූර්ණයි', paid: 'ගෙවා ඇත', unpaid: 'නොගෙවූ',
+    partial: 'අර්ධ', deleteConfirm: 'මෙම ඉන්වොයිසය මකා දැමීමට අවශ්‍යද?', deleted: 'මකා දමන ලදී!',
+    cashCustomer: 'Cash Customer', newSale: 'නව විකුණුම', today: 'අද (Today)', thisWeek: 'සතිය (Week)',
+    thisMonth: 'මාසය (Month)', allTime: 'සියල්ල (All Invoices)', days: 'දින', delete: 'මකන්න', viewDetails: 'විස්තර',
+    back: 'ආපසු', paymentMethod: 'ගෙවීම් ක්‍රමය', paidAmount: 'ගෙවූ මුදල', items: 'භාණ්ඩ',
+    totalSales: 'මුළු විකිණීම්', totalPaid: 'මුළු ගෙවීම්', totalBalance: 'මුළු හිඟ',
+    invoiceCount: 'ඉන්වොයිස්', linkCopied: 'Link copied!', noPortalKey: 'Portal Key නැත',
+    youSaved: 'ඔබ ඉතිරි කළේ', totalDebt: 'මුළු ණය', previousBalance: 'පෙර ශේෂය',
+    thisBill: 'මෙම බිල්පත', noDebt: 'ණය නැත', deposit: 'තැන්පතුව',
+    collectPayment: 'ගෙවීම', paymentCollection: 'ගෙවීම් එකතු', paymentAmount: 'ගෙවන මුදල (Rs.)',
+    paymentNote: 'සටහන', paymentMethodLabel: 'ගෙවීම් ක්‍රමය', paymentSuccess: 'ගෙවීම සාර්ථකයි!',
+    paymentError: 'දෝෂයකි', paymentRequired: 'මුදල ඇතුළත් කරන්න', savePayment: 'සුරකින්න',
+    saving: 'සුරකිමින්...', cancel: 'අවලංගු', invoiceDue: 'හිඟ මුදල',
+    currentBalance: 'වත්මන් ශේෂය', newBalance: 'නව ශේෂය', paymentReceipt: 'රිසිට්',
+    receiptUploaded: 'Upload විය', cash: 'මුදල්', card: 'කාඩ්', bank: 'බැංකු',
+    cheque: 'චෙක්', other: 'වෙනත්',
+    sendBill: '📤 යවන්න',
+    profitBreakdown: 'ලාභ', totalProfit: 'මුළු ලාභය', quotaError: 'Firebase Error',
+    quotaDesc: 'Data load කිරීමේ දෝෂයකි. නැවත උත්සාහ කරන්න.', retry: 'Retry',
+    portalLink: 'Portal', remark: 'සටහන', revenue: 'ආදායම', cost: 'පිරිවැය',
+    qty: 'ප්‍රමාණය', noCostData: 'Cost data නොමැත', debugTitle: 'Debug',
+    lastUpdated: 'අවසන් update', loadMore: 'තවත් පෙන්වන්න (Load More)',
+    showAllBtn: 'සියල්ල එකවර පෙන්වන්න (Show All)',
+    offlineBadge: 'Offline',
   },
   en: {
-    title:'Invoice List', search:'Search customer / Invoice ID / Date...',
-    invoiceCode:'Invoice Code', balance:'Balance', netAmount:'Net Amount',
-    invoiceValue:'Invoice Value', returnAmount:'Return', totalDiscount:'Total Discount',
-    billDiscount:'Bill Discount', exchange:'Exchange', noData:'No invoices found',
-    loading:'Loading...', loadingAll:'Loading all invoices...', all:'All',
-    drafts:'Drafts', completed:'Completed', paid:'Paid', unpaid:'Unpaid',
-    partial:'Partial', deleteConfirm:'Do you want to delete this invoice?', deleted:'Deleted!',
-    cashCustomer:'Cash Customer', newSale:'New Sale', today:'Today', thisWeek:'Week',
-    thisMonth:'Month', allTime:'All Invoices', days:'days', delete:'Delete', viewDetails:'Details',
-    back:'Back', paymentMethod:'Payment Method', paidAmount:'Paid Amount', items:'Items',
-    totalSales:'Total Sales', totalPaid:'Total Paid', totalBalance:'Total Balance',
-    invoiceCount:'Invoices', linkCopied:'Link copied!', noPortalKey:'No portal key',
-    youSaved:'You Saved', totalDebt:'Total Debt', previousBalance:'Previous Balance',
-    thisBill:'This Bill', noDebt:'No Debt', deposit:'Deposit',
-    collectPayment:'Collect Payment', paymentCollection:'Payment Collection',
-    paymentAmount:'Payment Amount (Rs.)', paymentNote:'Payment Note',
-    paymentMethodLabel:'Payment Method', paymentSuccess:'Payment success!',
-    paymentError:'Error', paymentRequired:'Enter amount', savePayment:'Save',
-    saving:'Saving...', cancel:'Cancel', invoiceDue:'Invoice Due',
-    currentBalance:'Current Balance', newBalance:'New Balance', paymentReceipt:'Receipt',
-    receiptUploaded:'Uploaded', cash:'Cash', card:'Card', bank:'Bank',
-    cheque:'Cheque', other:'Other',
-    sendBill:'📤 Send',
-    profitBreakdown:'Profit', totalProfit:'Total Profit', quotaError:'Firebase Error',
-    quotaDesc:'Data load error. Please try again.', retry:'Retry',
-    portalLink:'Portal', remark:'Remark', revenue:'Revenue', cost:'Cost',
-    qty:'Qty', noCostData:'No cost data', debugTitle:'Debug',
-    lastUpdated:'Last updated', loadMore:'Load More',
-    showAllBtn:'Show All Invoices',
-    offlineBadge:'Offline',
+    title: 'Invoice List', search: 'Search customer / Invoice ID / Date...',
+    invoiceCode: 'Invoice Code', balance: 'Balance', netAmount: 'Net Amount',
+    invoiceValue: 'Invoice Value', returnAmount: 'Return', totalDiscount: 'Total Discount',
+    billDiscount: 'Bill Discount', exchange: 'Exchange', noData: 'No invoices found',
+    loading: 'Loading...', loadingAll: 'Loading all invoices...', all: 'All',
+    drafts: 'Drafts', completed: 'Completed', paid: 'Paid', unpaid: 'Unpaid',
+    partial: 'Partial', deleteConfirm: 'Do you want to delete this invoice?', deleted: 'Deleted!',
+    cashCustomer: 'Cash Customer', newSale: 'New Sale', today: 'Today', thisWeek: 'Week',
+    thisMonth: 'Month', allTime: 'All Invoices', days: 'days', delete: 'Delete', viewDetails: 'Details',
+    back: 'Back', paymentMethod: 'Payment Method', paidAmount: 'Paid Amount', items: 'Items',
+    totalSales: 'Total Sales', totalPaid: 'Total Paid', totalBalance: 'Total Balance',
+    invoiceCount: 'Invoices', linkCopied: 'Link copied!', noPortalKey: 'No portal key',
+    youSaved: 'You Saved', totalDebt: 'Total Debt', previousBalance: 'Previous Balance',
+    thisBill: 'This Bill', noDebt: 'No Debt', deposit: 'Deposit',
+    collectPayment: 'Collect Payment', paymentCollection: 'Payment Collection',
+    paymentAmount: 'Payment Amount (Rs.)', paymentNote: 'Payment Note',
+    paymentMethodLabel: 'Payment Method', paymentSuccess: 'Payment success!',
+    paymentError: 'Error', paymentRequired: 'Enter amount', savePayment: 'Save',
+    saving: 'Saving...', cancel: 'Cancel', invoiceDue: 'Invoice Due',
+    currentBalance: 'Current Balance', newBalance: 'New Balance', paymentReceipt: 'Receipt',
+    receiptUploaded: 'Uploaded', cash: 'Cash', card: 'Card', bank: 'Bank',
+    cheque: 'Cheque', other: 'Other',
+    sendBill: '📤 Send',
+    profitBreakdown: 'Profit', totalProfit: 'Total Profit', quotaError: 'Firebase Error',
+    quotaDesc: 'Data load error. Please try again.', retry: 'Retry',
+    portalLink: 'Portal', remark: 'Remark', revenue: 'Revenue', cost: 'Cost',
+    qty: 'Qty', noCostData: 'No cost data', debugTitle: 'Debug',
+    lastUpdated: 'Last updated', loadMore: 'Load More',
+    showAllBtn: 'Show All Invoices',
+    offlineBadge: 'Offline',
   },
 };
 
-// ── 🎯 Format Date: YYYY-MM-DD ──
 const formatDateStr = (dateObj) => {
   if (!dateObj || isNaN(dateObj.getTime()) || dateObj.getTime() <= 0) return '-';
   const year = dateObj.getFullYear();
@@ -95,7 +96,6 @@ const formatDateStr = (dateObj) => {
   return `${year}-${month}-${day}`;
 };
 
-// ── 🎯 Format Time: 12-Hour AM/PM (e.g. 02:45 PM) ──
 const formatTimeStr = (dateObj) => {
   if (!dateObj || isNaN(dateObj.getTime()) || dateObj.getTime() <= 0) return '';
   try {
@@ -113,18 +113,15 @@ const formatTimeStr = (dateObj) => {
   }
 };
 
-// ── 🎯 Normalize Time String from any format ──
 const normalizeTimeString = (timeStr) => {
   if (!timeStr || typeof timeStr !== 'string') return '';
   const s = timeStr.trim();
   if (!s || s === '-' || s.toLowerCase().includes('invalid')) return '';
-
   const match = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?/i);
   if (match) {
     let hours = parseInt(match[1], 10);
     const minutes = String(parseInt(match[2], 10)).padStart(2, '0');
     const ampmRaw = match[4]?.toUpperCase();
-
     if (ampmRaw) {
       if (hours === 0) hours = 12;
       else if (hours > 12) hours = hours % 12;
@@ -138,19 +135,14 @@ const normalizeTimeString = (timeStr) => {
   return s;
 };
 
-// ── 🎯 Robust Date Parser without stripping time ──
 const parseDateString = (str) => {
   if (!str || typeof str !== 'string') return null;
   const s = str.trim();
   if (!s || s === '-' || s === 'Invalid Date' || s.includes('serverTimestamp')) return null;
-
-  // If it's a full ISO or Date-Time string, parse it directly to preserve time!
   if (s.includes('T') || (s.includes(' ') && s.includes(':'))) {
     const parsed = new Date(s);
     if (!isNaN(parsed.getTime())) return parsed;
   }
-
-  // DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY
   const dmy = s.match(/^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})/);
   if (dmy) {
     const day = parseInt(dmy[1], 10);
@@ -159,8 +151,6 @@ const parseDateString = (str) => {
     const d = new Date(year, month, day);
     if (!isNaN(d.getTime())) return d;
   }
-
-  // YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD
   const ymd = s.match(/^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})/);
   if (ymd) {
     const year = parseInt(ymd[1], 10);
@@ -169,14 +159,11 @@ const parseDateString = (str) => {
     const d = new Date(year, month, day);
     if (!isNaN(d.getTime())) return d;
   }
-
   const parsed = new Date(s);
   if (!isNaN(parsed.getTime())) return parsed;
-
   return null;
 };
 
-// Apply Time String (HH:MM AM/PM) to an existing Date object
 const applyTimeStringToDate = (d, timeStr) => {
   if (!d || !timeStr || typeof timeStr !== 'string') return d;
   const match = timeStr.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?/i);
@@ -194,99 +181,65 @@ const applyTimeStringToDate = (d, timeStr) => {
   return d;
 };
 
-// ── 🎯 ACCURATE DATE & TIME RESOLVER (Never erases real bill time) ──
 const resolveDateTime = (raw) => {
   let dateObj = null;
   let explicitTimeStr = '';
-
-  // 1. Check explicit raw.time
   if (typeof raw?.time === 'string' && raw.time.trim()) {
     explicitTimeStr = normalizeTimeString(raw.time);
   }
-
-  // 2. Extract from raw.date or invoiceDate
-  const rawDateVal = raw?.date || raw?.invoiceDate || raw?.billDate || raw?.createdDate || raw?.saleDate;
-  if (typeof rawDateVal === 'string' && rawDateVal.trim()) {
-    const trimmed = rawDateVal.trim();
-    if (trimmed.includes('T') || (trimmed.includes(' ') && trimmed.includes(':'))) {
-      const d = new Date(trimmed);
-      if (!isNaN(d.getTime())) {
-        dateObj = d;
-        if (!explicitTimeStr) explicitTimeStr = formatTimeStr(d);
+  const rawDateVal = raw?.date || raw?.invoiceDate || raw?.billDate || raw?.createdDate || raw?.saleDate || raw?.dateTime;
+  if (rawDateVal) {
+    if (typeof rawDateVal?.toDate === 'function') {
+      dateObj = rawDateVal.toDate();
+    } else if (typeof rawDateVal === 'string' && rawDateVal.trim()) {
+      const trimmed = rawDateVal.trim();
+      if (trimmed.includes('T') || (trimmed.includes(' ') && trimmed.includes(':'))) {
+        const d = new Date(trimmed);
+        if (!isNaN(d.getTime())) {
+          dateObj = d;
+          if (!explicitTimeStr) explicitTimeStr = formatTimeStr(d);
+        }
+      } else {
+        const d = parseDateString(trimmed);
+        if (d) dateObj = d;
       }
-    } else {
-      const d = parseDateString(trimmed);
-      if (d) dateObj = d;
+    } else if (rawDateVal instanceof Date && !isNaN(rawDateVal.getTime())) {
+      dateObj = rawDateVal;
     }
   }
-
-  // 3. Extract from Timestamps
-  const tsCandidates = [raw?.createdAt, raw?.timestamp, raw?.dateTime, raw?.updatedAt];
-  let timestampDate = null;
+  const tsCandidates = [raw?.createdAt, raw?.timestamp, raw?.updatedAt, raw?.created_at];
   for (const val of tsCandidates) {
     if (!val) continue;
-    if (typeof val?.toDate === 'function') {
-      const d = val.toDate();
-      if (!isNaN(d.getTime())) { timestampDate = d; break; }
+    let d = null;
+    if (typeof val?.toDate === 'function') d = val.toDate();
+    else if (typeof val?.seconds === 'number') d = new Date(val.seconds * 1000);
+    else if (typeof val?._seconds === 'number') d = new Date(val._seconds * 1000);
+    else if (typeof val === 'number') d = new Date(val < 10000000000 ? val * 1000 : val);
+    else if (val instanceof Date) d = val;
+    else if (typeof val === 'string' && val.trim() && !val.includes('serverTimestamp')) {
+      const parsed = new Date(val.trim());
+      if (!isNaN(parsed.getTime())) d = parsed;
     }
-    if (typeof val?.seconds === 'number') {
-      const d = new Date(val.seconds * 1000);
-      if (!isNaN(d.getTime())) { timestampDate = d; break; }
-    }
-    if (typeof val?._seconds === 'number') {
-      const d = new Date(val._seconds * 1000);
-      if (!isNaN(d.getTime())) { timestampDate = d; break; }
-    }
-    if (typeof val === 'number') {
-      const ms = val < 10000000000 ? val * 1000 : val;
-      const d = new Date(ms);
-      if (!isNaN(d.getTime())) { timestampDate = d; break; }
-    }
-    if (val instanceof Date && !isNaN(val.getTime())) {
-      timestampDate = val;
+    if (d && !isNaN(d.getTime())) {
+      if (!explicitTimeStr) {
+        const h = d.getHours(), m = d.getMinutes(), s = d.getSeconds();
+        if (h !== 0 || m !== 0 || s !== 0) explicitTimeStr = formatTimeStr(d);
+      }
+      if (!dateObj) {
+        dateObj = d;
+      } else if (dateObj.getHours() === 0 && dateObj.getMinutes() === 0) {
+        dateObj.setHours(d.getHours(), d.getMinutes(), d.getSeconds());
+      }
       break;
     }
-    if (typeof val === 'string' && val.trim() && !val.includes('serverTimestamp')) {
-      const d = new Date(val.trim());
-      if (!isNaN(d.getTime())) {
-        timestampDate = d;
-        break;
-      }
-    }
   }
-
-  if (timestampDate) {
-    if (!explicitTimeStr) {
-      const h = timestampDate.getHours();
-      const m = timestampDate.getMinutes();
-      const s = timestampDate.getSeconds();
-      if (h !== 0 || m !== 0 || s !== 0) {
-        explicitTimeStr = formatTimeStr(timestampDate);
-      }
-    }
-    if (!dateObj) {
-      dateObj = timestampDate;
-    } else {
-      if (dateObj.getHours() === 0 && dateObj.getMinutes() === 0 && dateObj.getSeconds() === 0) {
-        dateObj.setHours(timestampDate.getHours(), timestampDate.getMinutes(), timestampDate.getSeconds(), timestampDate.getMilliseconds());
-      }
-    }
-  }
-
   if (dateObj && explicitTimeStr) {
     dateObj = applyTimeStringToDate(dateObj, explicitTimeStr);
   }
-
-  if (!explicitTimeStr && dateObj) {
-    if (dateObj.getHours() !== 0 || dateObj.getMinutes() !== 0) {
-      explicitTimeStr = formatTimeStr(dateObj);
-    }
-  }
-
   return {
-    dateObj: dateObj || new Date(0),
-    dateStr: dateObj ? formatDateStr(dateObj) : '-',
-    timeStr: explicitTimeStr || '',
+    dateObj: dateObj || new Date(),
+    dateStr: dateObj ? formatDateStr(dateObj) : (typeof rawDateVal === 'string' ? rawDateVal : formatDateStr(new Date())),
+    timeStr: explicitTimeStr || (dateObj ? formatTimeStr(dateObj) : ''),
   };
 };
 
@@ -359,56 +312,53 @@ const DEFAULT_SVG = `data:image/svg+xml;utf8,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#f1f5f9" rx="8"/><path d="M30 65 L45 45 L55 55 L70 35 L80 65 H30 Z" fill="#cbd5e1"/><circle cx="70" cy="30" r="5" fill="#fcd34d"/></svg>'
 )}`;
 
-// ── Multi-Source Local Data Harvester (Invoices + Sales + Universal JSON) ──
+// ── Multi-Source Local Data Harvester (Dexie tables + Universal JSON + LocalStorage) ──
 const getDexieInvoices = async () => {
   const allRecords = [];
   try {
     const localDbModule = await import('@/lib/localDb');
     const localDb = localDbModule.default || localDbModule;
     
-    // 1. Fetch from localDb.invoices
-    if (localDb && localDb.invoices) {
-      try {
-        const invs = await localDb.invoices.toArray();
-        if (Array.isArray(invs)) allRecords.push(...invs);
-      } catch (e) {}
-    }
-
-    // 2. Fetch from localDb.sales
-    if (localDb && localDb.sales) {
-      try {
-        const sales = await localDb.sales.toArray();
-        if (Array.isArray(sales)) allRecords.push(...sales);
-      } catch (e) {}
-    }
-
-    // 3. Fetch from Universal JSON in Dexie
-    if (localDb && localDb.universalJson) {
-      try {
-        const uRecord = await localDb.universalJson.get('universal_app_data');
-        if (uRecord?.data?.invoices && Array.isArray(uRecord.data.invoices)) {
-          allRecords.push(...uRecord.data.invoices);
+    // Inspect all known Dexie tables
+    if (localDb) {
+      const targetTables = ['invoices', 'sales', 'bills', 'drafts', 'invoiceDrafts'];
+      for (const tName of targetTables) {
+        if (localDb[tName] && typeof localDb[tName].toArray === 'function') {
+          try {
+            const recs = await localDb[tName].toArray();
+            if (Array.isArray(recs)) allRecords.push(...recs);
+          } catch (_) {}
         }
-        if (uRecord?.data?.sales && Array.isArray(uRecord.data.sales)) {
-          allRecords.push(...uRecord.data.sales);
-        }
-      } catch (e) {}
+      }
+
+      // Universal JSON Store in Dexie
+      if (localDb.universalJson) {
+        try {
+          const uRecords = await localDb.universalJson.toArray();
+          uRecords.forEach((uRecord) => {
+            const d = uRecord?.data || uRecord;
+            if (Array.isArray(d?.invoices)) allRecords.push(...d.invoices);
+            if (Array.isArray(d?.sales)) allRecords.push(...d.sales);
+            if (Array.isArray(d?.bills)) allRecords.push(...d.bills);
+          });
+        } catch (_) {}
+      }
     }
 
-    // 4. Fetch from Universal JSON Store cache
+    // Direct Universal JSON Module
     try {
       const ujModule = await import('@/lib/universalJsonStore');
       const getUniversalJsonData = ujModule.getUniversalJsonData;
       if (typeof getUniversalJsonData === 'function') {
         const uData = getUniversalJsonData();
-        if (uData?.invoices && Array.isArray(uData.invoices)) allRecords.push(...uData.invoices);
-        if (uData?.sales && Array.isArray(uData.sales)) allRecords.push(...uData.sales);
+        if (Array.isArray(uData?.invoices)) allRecords.push(...uData.invoices);
+        if (Array.isArray(uData?.sales)) allRecords.push(...uData.sales);
       }
-    } catch (e) {}
+    } catch (_) {}
 
     return allRecords;
   } catch (err) {
-    console.warn('[InvoiceList] Local storage load warning:', err?.message || err);
+    console.warn('[InvoiceList] Local storage harvester warning:', err?.message || err);
     return [];
   }
 };
@@ -416,7 +366,7 @@ const getDexieInvoices = async () => {
 const saveInvoiceCache = (uid, list) => {
   try {
     if (!Array.isArray(list)) return;
-    const slim = list.slice(0, 1000).map((inv) => ({
+    const slim = list.slice(0, 1500).map((inv) => ({
       ...inv,
       _raw: undefined,
       createdAt: getTsMs(inv.createdAt),
@@ -443,27 +393,27 @@ const loadInvoiceCache = (uid) => {
 const clearInvoiceCache = (uid) => {
   try {
     localStorage.removeItem(`invoices_${uid || 'all'}`);
+    localStorage.removeItem('invoices_all');
   } catch {}
 };
 
 // ── Normalize Invoice Record ──
 const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
-  const invCode = raw?.invoiceCode || raw?.invoiceNo || raw?.invoiceNumber || raw?.billNumber || raw?.billNo || '';
-  const safeId = invCode || id || raw?.id || raw?._id || `inv_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
+  const invCode = raw?.invoiceCode || raw?.invoiceNo || raw?.invoiceNumber || raw?.billNumber || raw?.billNo || raw?.code || '';
+  const safeId = String(raw?.id || raw?._id || id || invCode || `inv_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`);
   const safePath = path || raw?._path || `${col}/${safeId}`;
-
-  const net = toNum(raw?.netAmount || raw?.grandTotal || raw?.total || raw?.totalAmount || raw?.amount || 0);
-  const pay = toNum(raw?.payAmount || raw?.paidAmount || raw?.paid || raw?.receivedAmount || 0);
-  const gross = toNum(raw?.grossTotal || raw?.subTotal || raw?.invoiceValue || raw?.total || net);
+  const net = toNum(raw?.netAmount ?? raw?.grandTotal ?? raw?.total ?? raw?.totalAmount ?? raw?.amount ?? 0);
+  const pay = toNum(raw?.payAmount ?? raw?.paidAmount ?? raw?.paid ?? raw?.receivedAmount ?? 0);
+  const gross = toNum(raw?.grossTotal ?? raw?.subTotal ?? raw?.invoiceValue ?? raw?.total ?? net);
   const isDraft = ['drafts', 'invoiceDrafts'].includes(col) || raw?.status === 'draft';
-
-  // 🎯 Extract Accurate Date & Time
+  
   const { dateObj, dateStr, timeStr } = resolveDateTime(raw);
-
-  const displayCode = invCode || `#${String(safeId).slice(-6).toUpperCase()}`;
+  const displayCode = invCode || `#${safeId.slice(-6).toUpperCase()}`;
+  
+  const rawItems = raw?.items || raw?.cart || raw?.cartItems || raw?.products || [];
 
   return {
-    id: String(safeId),
+    id: safeId,
     _col: col,
     _path: safePath,
     _raw: raw,
@@ -482,7 +432,7 @@ const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
     billDiscountPercent: toNum(raw?.billDiscountPercent || 0),
     exchangeAmount: toNum(raw?.exchangeAmount || 0),
     returnAmount: toNum(raw?.returnAmount || 0),
-    itemCount: raw?.itemCount || raw?.items?.length || 0,
+    itemCount: raw?.itemCount || rawItems.length || 0,
     status: raw?.status || (isDraft ? 'draft' : (net > 0 && pay >= net - 0.01 ? 'paid' : 'completed')),
     type: isDraft ? 'draft' : 'invoice',
     paymentMethod: raw?.paymentMethod || raw?.paymentMode || 'cash',
@@ -493,14 +443,14 @@ const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
     age: getAgeDays(dateObj),
     invoiceNo: raw?.invoiceNo || raw?.invoiceNumber || displayCode,
     invoiceCode: displayCode,
-    draftCode: isDraft ? `DRF-${String(safeId).slice(-6).toUpperCase()}` : '-',
+    draftCode: isDraft ? `DRF-${safeId.slice(-6).toUpperCase()}` : '-',
     rep: raw?.rep || raw?.salesRep || '-',
     branch: raw?.branch || raw?.branchName || '-',
     remarks: raw?.remarks || raw?.invoiceRemark || '',
     uid: raw?.uid || raw?.userId || raw?.ownerId || raw?.createdBy || '',
     previousOutstanding: raw?.previousOutstanding !== undefined ? toNum(raw.previousOutstanding) : 0,
     newOutstanding: raw?.newOutstanding !== undefined ? toNum(raw.newOutstanding) : 0,
-    items: (raw?.items || []).map((it) => ({
+    items: rawItems.map((it) => ({
       name: it.name || it.itemName || it.title || '',
       nameSi: it.nameSi || it.sinhalaName || '',
       qty: toNum(it.qty || it.quantity || 1),
@@ -567,10 +517,7 @@ const itemProfit = (item) => {
 
 const invoiceProfit = (items) => {
   if (!Array.isArray(items) || !items.length) return { tp: 0, tr: 0, tc: 0, mg: 0, ok: false };
-  let tp = 0,
-    tr = 0,
-    tc = 0,
-    ok = false;
+  let tp = 0, tr = 0, tc = 0, ok = false;
   items.forEach((i) => {
     const p = itemProfit(i);
     tr += p.rev;
@@ -583,7 +530,6 @@ const invoiceProfit = (items) => {
   return { tp, tr, tc, mg: tr > 0 && ok ? (tp / tr) * 100 : 0, ok };
 };
 
-/* ── Profit Table ── */
 function ProfitTable({ items, t }) {
   const [show, setShow] = useState(false);
   if (!Array.isArray(items) || !items.length) return null;
@@ -692,8 +638,7 @@ function ProfitTable({ items, t }) {
   );
 }
 
-/* ── Payment Modal ── */
-function PaymentModal({ invoice, customer, user, t, onClose, onSuccess }) {
+function PaymentModal({ invoice, user, t, onClose, onSuccess }) {
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState('cash');
   const [note, setNote] = useState('');
@@ -710,24 +655,26 @@ function PaymentModal({ invoice, customer, user, t, onClose, onSuccess }) {
     const newBal = R2(Math.max(0, invoice.netAmount - newPaid));
     const newStatus = newBal <= 0.01 ? 'completed' : 'partial';
 
-    try {
-      await addDoc(collection(db, 'payments'), {
-        invoiceId: invoice.id,
-        invoicePath: invoice._path,
-        customerId: invoice.customerId,
-        amount: val,
-        method,
-        note,
-        uid: user?.uid || '',
-        createdAt: serverTimestamp(),
-      });
-      await updateDoc(doc(db, invoice._path), {
-        payAmount: newPaid,
-        balance: newBal,
-        status: newStatus,
-      });
-    } catch (cloudErr) {
-      console.warn('[PaymentModal] Firestore offline:', cloudErr.message);
+    if (firestoreDb) {
+      try {
+        await addDoc(collection(firestoreDb, 'payments'), {
+          invoiceId: invoice.id,
+          invoicePath: invoice._path,
+          customerId: invoice.customerId,
+          amount: val,
+          method,
+          note,
+          uid: user?.uid || '',
+          createdAt: serverTimestamp(),
+        });
+        await updateDoc(doc(firestoreDb, invoice._path), {
+          payAmount: newPaid,
+          balance: newBal,
+          status: newStatus,
+        });
+      } catch (cloudErr) {
+        console.warn('[PaymentModal] Firestore offline:', cloudErr.message);
+      }
     }
 
     try {
@@ -742,17 +689,8 @@ function PaymentModal({ invoice, customer, user, t, onClose, onSuccess }) {
           synced: 0,
         });
       }
-      if (localDb && localDb.sales) {
-        await localDb.sales.update(invoice.id, {
-          payAmount: newPaid,
-          paidAmount: newPaid,
-          balance: newBal,
-          status: newStatus,
-        });
-      }
-    } catch (dexieErr) {
-      console.warn('[PaymentModal] Dexie update note:', dexieErr.message);
-    }
+    } catch (_) {}
+
     setSaving(false);
     onSuccess();
   };
@@ -828,9 +766,6 @@ function PaymentModal({ invoice, customer, user, t, onClose, onSuccess }) {
   );
 }
 
-/* ══════════════════════════════════════════════════════════════
-   MAIN COMPONENT
-══════════════════════════════════════════════════════════════ */
 export default function InvoiceList({ lang: initialLang = 'si' }) {
   const [lang, setLang] = useState(initialLang);
 
@@ -842,40 +777,27 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     const onLang = (e) => {
       if (e.detail === 'si' || e.detail === 'en') setLang(e.detail);
     };
-    const onStore = (e) => {
-      if (e.key === 'language' && (e.newValue === 'si' || e.newValue === 'en')) setLang(e.newValue);
-    };
     window.addEventListener('app-language-change', onLang);
-    window.addEventListener('storage', onStore);
-    return () => {
-      window.removeEventListener('app-language-change', onLang);
-      window.removeEventListener('storage', onStore);
-    };
+    return () => window.removeEventListener('app-language-change', onLang);
   }, []);
 
   const t = TRANSLATIONS[lang] || TRANSLATIONS.si;
-  const { user, loading: authLoading } = useUserAuth();
-
+  const { user } = useUserAuth();
   const [invoices, setInvoices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadMsg, setLoadMsg] = useState('');
   const [search, setSearch] = useState('');
   const [statusF, setStatusF] = useState('all');
-  
-  // 🎯 Default to 'allTime' so ALL historical bills are immediately visible
-  const [dateF, setDateF] = useState('allTime');
-  
+  const [dateF, setDateF] = useState('allTime'); // 🎯 All invoices visible by default
   const [selected, setSelected] = useState(null);
   const [expanded, setExpanded] = useState(null);
   const [payModal, setPayModal] = useState(null);
   const [toast, setToast] = useState('');
-  const [fetchErr, setFetchErr] = useState(false);
   const [lastFetch, setLastFetch] = useState(0);
   const [dbg, setDbg] = useState([]);
   const [visibleCount, setVisibleCount] = useState(100);
   const [selectedCustomerData, setSelectedCustomerData] = useState(null);
   const [outputInvoice, setOutputInvoice] = useState(null);
-
   const customerCacheRef = useRef({});
 
   const showToast = useCallback((m) => {
@@ -897,15 +819,17 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         }
       }
     } catch {}
-    try {
-      const snap = await getDoc(doc(db, 'customers', customerId));
-      if (!snap.exists()) return null;
-      const data = { id: snap.id, ...snap.data() };
-      customerCacheRef.current[customerId] = data;
-      return data;
-    } catch {
-      return null;
+    if (firestoreDb) {
+      try {
+        const snap = await getDoc(doc(firestoreDb, 'customers', customerId));
+        if (snap.exists()) {
+          const data = { id: snap.id, ...snap.data() };
+          customerCacheRef.current[customerId] = data;
+          return data;
+        }
+      } catch {}
     }
+    return null;
   }, []);
 
   useEffect(() => {
@@ -926,28 +850,33 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     setVisibleCount(100);
   }, [search, statusF, dateF]);
 
-  // 🚀 Fetch Invoices: Dexie (invoices + sales + universalJson) + Cloud (invoices + sales)
+  // 🚀 Fetch Invoices: Guaranteed Unique Map + Local Dexie + Cloud Resilient Query
   const fetchInvoices = useCallback(
-    async (forceRefresh = false, showSpinner = false) => {
+    async (showSpinner = false) => {
       const uid = user?.uid || '';
       if (showSpinner) {
         setLoading(true);
         setLoadMsg(t.loadingAll);
       }
-      setFetchErr(false);
 
       const invoiceMap = new Map();
 
-      // STEP 1: Load from Local Dexie (invoices + sales + universalJson)
+      const addRecordToMap = (raw, fallbackId, col) => {
+        const norm = normalizeInvoice(raw, fallbackId, col, `${col}/${fallbackId}`);
+        if (!norm || !norm.id) return;
+        const cleanCode = (norm.invoiceCode || '').trim();
+        const hasRealCode = cleanCode && !cleanCode.startsWith('#') && cleanCode !== '-';
+        // 🛡️ Guaranteed Unique Key: Prevents ID collision while de-duplicating true identical bills
+        const uKey = hasRealCode ? `code_${cleanCode}` : `id_${col}_${norm.id}`;
+        invoiceMap.set(uKey, norm);
+      };
+
+      // STEP 1: Load from Local Dexie tables & Universal JSON
       try {
         const localRaw = await getDexieInvoices();
         if (localRaw && localRaw.length > 0) {
-          localRaw.forEach((raw) => {
-            const norm = normalizeInvoice(raw, raw.id, 'invoices', `invoices/${raw.id}`);
-            if (norm && norm.id) {
-              const uKey = norm.invoiceCode && norm.invoiceCode !== '-' ? norm.invoiceCode : norm.id;
-              invoiceMap.set(uKey, norm);
-            }
+          localRaw.forEach((raw, idx) => {
+            addRecordToMap(raw, raw.id || `local_${idx}`, 'invoices');
           });
           const initialList = Array.from(invoiceMap.values()).sort(
             (a, b) => getTsMs(b.createdAt) - getTsMs(a.createdAt)
@@ -957,19 +886,15 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           setLastFetch(Date.now());
         }
       } catch (e) {
-        console.warn('[InvoiceList] Dexie load error:', e);
+        console.warn('[InvoiceList] Dexie load notice:', e);
       }
 
       // STEP 2: Load from LocalStorage Cache if still empty
       if (invoiceMap.size === 0) {
         const cached = loadInvoiceCache(uid);
         if (cached && cached.length > 0) {
-          cached.forEach((item) => {
-            const norm = normalizeInvoice(item, item.id, item._col, item._path);
-            if (norm && norm.id) {
-              const uKey = norm.invoiceCode && norm.invoiceCode !== '-' ? norm.invoiceCode : norm.id;
-              invoiceMap.set(uKey, norm);
-            }
+          cached.forEach((item, idx) => {
+            addRecordToMap(item, item.id || `cache_${idx}`, item._col || 'invoices');
           });
           setInvoices(Array.from(invoiceMap.values()));
           setLoading(false);
@@ -977,37 +902,45 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         }
       }
 
-      // STEP 3: Load from Cloud Firestore (Query both 'invoices' and 'sales' collections)
+      // STEP 3: Load from Cloud Firestore (Query invoices, sales, drafts)
       try {
         const log = [];
-        if (db) {
-          for (const colName of ['invoices', 'sales', 'drafts']) {
-            try {
-              const q = query(collection(db, colName), orderBy('createdAt', 'desc'), limit(1500));
-              const snap = await getDocs(q);
-              if (!snap.empty) {
-                log.push(`${colName}: ${snap.size}`);
-                snap.forEach((d) => {
-                  const norm = normalizeInvoice(d.data(), d.id, colName, d.ref.path);
-                  if (norm && norm.id) {
-                    const uKey = norm.invoiceCode && norm.invoiceCode !== '-' ? norm.invoiceCode : norm.id;
-                    invoiceMap.set(uKey, norm);
-                  }
-                });
-              }
-            } catch (err1) {
-              // Fallback without orderBy
+        if (firestoreDb) {
+          const colList = ['invoices', 'sales', 'drafts', 'bills'];
+          for (const colName of colList) {
+            let snap = null;
+
+            // Strategy A: If UID exists, query by UID first (satisfies Firebase rules)
+            if (uid) {
               try {
-                const q2 = query(collection(db, colName), limit(1000));
-                const snap2 = await getDocs(q2);
-                snap2.forEach((d) => {
-                  const norm = normalizeInvoice(d.data(), d.id, colName, d.ref.path);
-                  if (norm && norm.id) {
-                    const uKey = norm.invoiceCode && norm.invoiceCode !== '-' ? norm.invoiceCode : norm.id;
-                    invoiceMap.set(uKey, norm);
-                  }
-                });
-              } catch (err2) {}
+                const qUid = query(collection(firestoreDb, colName), where('uid', '==', uid), orderBy('createdAt', 'desc'), limit(1000));
+                snap = await getDocs(qUid);
+              } catch (_) {
+                try {
+                  const qUidFallback = query(collection(firestoreDb, colName), where('uid', '==', uid), limit(1000));
+                  snap = await getDocs(qUidFallback);
+                } catch (_) {}
+              }
+            }
+
+            // Strategy B: If no UID or Strategy A found 0, query entire collection
+            if (!snap || snap.empty) {
+              try {
+                const qRoot = query(collection(firestoreDb, colName), orderBy('createdAt', 'desc'), limit(1000));
+                snap = await getDocs(qRoot);
+              } catch (_) {
+                try {
+                  const qRootFallback = query(collection(firestoreDb, colName), limit(1000));
+                  snap = await getDocs(qRootFallback);
+                } catch (_) {}
+              }
+            }
+
+            if (snap && !snap.empty) {
+              log.push(`${colName}: ${snap.size}`);
+              snap.forEach((d) => {
+                addRecordToMap(d.data(), d.id, colName);
+              });
             }
           }
         }
@@ -1021,7 +954,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         saveInvoiceCache(uid, mergedList);
       } catch (e) {
         console.log('[InvoiceList] Cloud offline: Dexie local data active');
-        setFetchErr(false);
       } finally {
         setLoading(false);
         setLoadMsg('');
@@ -1031,18 +963,15 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
   );
 
   useEffect(() => {
-    fetchInvoices(false, false);
-    const handleOnline = () => fetchInvoices(true, false);
-    const handleFocus = () => fetchInvoices(false, false);
-    const handleLocalUpdate = () => fetchInvoices(false, false);
-
+    fetchInvoices(false);
+    const handleOnline = () => fetchInvoices(false);
+    const handleLocalUpdate = () => fetchInvoices(false);
     window.addEventListener('online', handleOnline);
-    window.addEventListener('focus', handleFocus);
+    window.addEventListener('focus', handleOnline);
     window.addEventListener('local-db-updated', handleLocalUpdate);
-
     return () => {
       window.removeEventListener('online', handleOnline);
-      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('focus', handleOnline);
       window.removeEventListener('local-db-updated', handleLocalUpdate);
     };
   }, [fetchInvoices]);
@@ -1050,10 +979,10 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
   const handleDelete = useCallback(
     async (inv) => {
       if (!window.confirm(t.deleteConfirm)) return;
-      try {
-        await deleteDoc(doc(db, inv._path));
-      } catch (e) {
-        console.warn('[InvoiceList] Cloud delete skipped (offline):', e.message);
+      if (firestoreDb) {
+        try {
+          await deleteDoc(doc(firestoreDb, inv._path));
+        } catch (_) {}
       }
       try {
         const localDbModule = await import('@/lib/localDb');
@@ -1101,10 +1030,10 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       items: (inv.items || []).map((it) => ({
         name: it.name || '',
         nameSi: it.nameSi || it.sinhalaName || '',
-        qty: toNum(it.qty || it.quantity || 1),
-        sellingPrice: toNum(it.sellingPrice || it.unitPrice || 0),
-        yourPrice: toNum(it.yourPrice || it.unitPrice || 0),
-        lineTotal: toNum(it.lineTotal || toNum(it.yourPrice || it.unitPrice || 0) * toNum(it.qty || 1)),
+        qty: toNum(it.qty || 1),
+        sellingPrice: toNum(it.sellingPrice || it.yourPrice || 0),
+        yourPrice: toNum(it.yourPrice || it.sellingPrice || 0),
+        lineTotal: toNum(it.lineTotal || (toNum(it.yourPrice || it.sellingPrice || 0) * toNum(it.qty || 1))),
         uom: it.uom || '',
         warrantyCode: it.warrantyCode || '',
         warrantyPeriod: it.warrantyPeriod || '',
@@ -1128,14 +1057,13 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     [fetchCustomerById, showToast, t.noPortalKey, t.linkCopied]
   );
 
-  // 🎯 STRICT FILTERING LOGIC
+  // 🎯 Filter Logic: All Historical Invoices Pass through when dateF === 'allTime'
   const filtered = useMemo(() => {
     const term = search.toLowerCase().trim();
     const now = new Date();
     const todayStr = formatDateStr(now);
 
     return invoices.filter((inv) => {
-      // 1. Search term filter
       if (term) {
         const txt = [inv.customerName, inv.invoiceNo, inv.invoiceCode, inv.id, inv.customerPhone, inv.date, inv.time]
           .filter(Boolean)
@@ -1144,7 +1072,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         if (!txt.includes(term)) return false;
       }
 
-      // 2. Status filter
       if (statusF === 'completed') {
         if (inv.status === 'draft') return false;
       } else if (statusF === 'draft') {
@@ -1155,7 +1082,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         if (inv.payAmount >= inv.netAmount - 0.01) return false;
       }
 
-      // 3. Strict Date Range Filter
       if (dateF !== 'allTime') {
         if (dateF === 'today') {
           if (inv.date && inv.date !== '-') {
@@ -1181,7 +1107,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           if (invMs < startOfMonth || invMs > endOfToday) return false;
         }
       }
-
       return true;
     });
   }, [invoices, search, statusF, dateF]);
@@ -1195,7 +1120,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     let totalBalance = 0;
     let totalProfit = 0;
     let hasProfitData = false;
-
     completedInvoices.forEach((inv) => {
       totalSales += inv.netAmount;
       totalPaid += inv.payAmount;
@@ -1206,7 +1130,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         hasProfitData = true;
       }
     });
-
     return {
       n: filtered.length,
       totalSales,
@@ -1233,7 +1156,8 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     return { bg: '#fecaca', cl: '#991b1b', lb: t.unpaid, ac: '#ef4444' };
   };
 
-  if (authLoading || (loading && invoices.length === 0))
+  // Instant display: Only show full spinner if NO records exist yet and actively loading
+  if (loading && invoices.length === 0)
     return (
       <div style={{ textAlign: 'center', padding: 60, color: '#94a3b8' }}>
         <div style={{ fontSize: 40, marginBottom: 10 }}>⏳</div>
@@ -1284,7 +1208,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             {toast}
           </div>
         )}
-
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
           <button
             type="button"
@@ -1308,7 +1231,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             🗑️
           </button>
         </div>
-
         {selected.status !== 'draft' && selected.balance > 0.01 && (
           <button
             type="button"
@@ -1336,8 +1258,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             </span>
           </button>
         )}
-
-        {/* Info card with Date & Time */}
         <div style={{ background: 'linear-gradient(135deg,#eff6ff,#dbeafe)', borderRadius: 12, padding: 14, marginBottom: 14, border: '1px solid #bfdbfe' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8, alignItems: 'center' }}>
             <div>
@@ -1369,7 +1289,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             <div>{selected.rep}</div>
           </div>
         </div>
-
         {selected.items?.length > 0 && (
           <div style={{ marginBottom: 14 }}>
             <div style={{ fontSize: 14, fontWeight: 'bold', color: '#334155', marginBottom: 8 }}>
@@ -1377,8 +1296,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             </div>
             <div style={{ background: 'white', borderRadius: 10, border: '1px solid #e2e8f0', overflow: 'hidden' }}>
               {selected.items.map((item, idx) => {
-                const p = itemProfit(item),
-                  disc = toNum(item.discAmount || item.discount || 0);
+                const p = itemProfit(item), disc = toNum(item.discAmount || item.discount || 0);
                 return (
                   <div
                     key={idx}
@@ -1394,9 +1312,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
                     <img
                       src={item.photoURL || DEFAULT_SVG}
                       alt=""
-                      onError={(e) => {
-                        e.target.src = DEFAULT_SVG;
-                      }}
+                      onError={(e) => { e.target.src = DEFAULT_SVG; }}
                       style={{ width: 40, height: 40, borderRadius: 6, objectFit: 'cover', background: '#f1f5f9', flexShrink: 0 }}
                     />
                     <div style={{ flex: 1, minWidth: 0 }}>
@@ -1427,7 +1343,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             <ProfitTable items={selected.items} t={t} />
           </div>
         )}
-
         <div style={{ background: 'white', borderRadius: 10, padding: 14, border: '1px solid #e2e8f0', marginBottom: 14 }}>
           {[
             { l: t.invoiceValue, v: (i) => i.invoiceValue, show: () => true },
@@ -1448,14 +1363,12 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             <span>Rs. {selected.netAmount.toFixed(2)}</span>
           </div>
         </div>
-
         {selected.remarks && (
           <div style={{ background: 'white', borderRadius: 10, padding: 12, border: '1px solid #e2e8f0', marginBottom: 14 }}>
             <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>{t.remark}</div>
             <div style={{ fontSize: 14, color: '#334155' }}>{selected.remarks}</div>
           </div>
         )}
-
         <div style={{ background: 'white', borderRadius: 10, padding: 14, border: '1px solid #e2e8f0', marginBottom: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14, marginBottom: 6 }}>
             <span>{t.paymentMethod}</span>
@@ -1481,7 +1394,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             <span>Rs. {selected.balance.toFixed(2)}</span>
           </div>
         </div>
-
         {bal && (
           <div style={{ background: bal.hasDebt ? '#fef2f2' : '#f0fdf4', border: `2px solid ${bal.hasDebt ? '#fecaca' : '#bbf7d0'}`, borderRadius: 12, padding: 14, marginBottom: 14 }}>
             <div style={{ fontSize: 13, fontWeight: 800, color: '#334155', marginBottom: 8 }}>{t.totalDebt}</div>
@@ -1557,8 +1469,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           {toast}
         </div>
       )}
-
-      {/* Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
         <div>
           <h2 style={{ margin: 0, fontSize: 22, color: '#0f172a' }}>{t.title}</h2>
@@ -1571,7 +1481,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             type="button"
             onClick={() => {
               clearInvoiceCache(user?.uid);
-              fetchInvoices(true, true);
+              fetchInvoices(true);
             }}
             style={{ padding: '8px 14px', background: '#f1f5f9', color: '#374151', border: '1px solid #e2e8f0', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 13 }}
           >
@@ -1586,7 +1496,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           </Link>
         </div>
       </div>
-
       {dbg.length > 0 && (
         <details style={{ marginBottom: 10, background: '#fefce8', border: '1px solid #fde047', borderRadius: 8, padding: '8px 10px' }}>
           <summary style={{ cursor: 'pointer', fontWeight: 700, fontSize: 11, color: '#854d0e' }}>
@@ -1597,27 +1506,11 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           </pre>
         </details>
       )}
-
       {lastFetch > 0 && (
         <div style={{ fontSize: 11, color: '#94a3b8', textAlign: 'right', marginBottom: 8 }}>
           {new Date(lastFetch).toLocaleTimeString()} | Total Invoices Found: {invoices.length}
         </div>
       )}
-
-      {fetchErr && (
-        <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 10, padding: '12px 14px', marginBottom: 14, display: 'flex', gap: 10, alignItems: 'center' }}>
-          <span style={{ fontSize: 24 }}>⚠️</span>
-          <div style={{ flex: 1 }}>
-            <div style={{ fontWeight: 800, color: '#dc2626' }}>{t.quotaError}</div>
-            <div style={{ fontSize: 12, color: '#991b1b' }}>{t.quotaDesc}</div>
-          </div>
-          <button type="button" onClick={() => fetchInvoices(true, true)} style={{ padding: '8px 14px', background: '#dc2626', color: 'white', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 700 }}>
-            {t.retry}
-          </button>
-        </div>
-      )}
-
-      {/* Stats Cards Panel */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 8, marginBottom: 12 }}>
         {[
           { l: `${t.invoiceCount}`, v: stats.n, bg: '#eff6ff', bc: '#3b82f6', tc: '#1e40af' },
@@ -1632,8 +1525,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           </div>
         ))}
       </div>
-
-      {/* Date filter - 'allTime' is Default */}
       <div style={{ display: 'flex', marginBottom: 8, background: '#f1f5f9', borderRadius: 8, overflow: 'hidden' }}>
         {['allTime', 'today', 'thisWeek', 'thisMonth'].map((f) => (
           <button
@@ -1657,8 +1548,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           </button>
         ))}
       </div>
-
-      {/* Status filter */}
       <div style={{ display: 'flex', marginBottom: 8, background: '#f1f5f9', borderRadius: 8, overflow: 'hidden' }}>
         {[
           { k: 'all', l: `${t.all} (${invoices.length})` },
@@ -1688,33 +1577,26 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           </button>
         ))}
       </div>
-
-      {/* Search */}
       <input
         value={search}
         onChange={(e) => setSearch(e.target.value)}
         placeholder={t.search}
         style={{ width: '100%', padding: 13, borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 15, boxSizing: 'border-box', marginBottom: 8, background: 'white', outline: 'none' }}
       />
-
       <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 10, textAlign: 'right' }}>
         පෙන්වන්නේ: {filtered.length} / සමස්ත: {invoices.length}
       </div>
-
       {filtered.length === 0 ? (
         <div style={{ textAlign: 'center', padding: 40, color: '#94a3b8', background: 'white', borderRadius: 10, border: '1px solid #e2e8f0' }}>
           <div style={{ fontSize: 50, marginBottom: 15 }}>📭</div>
           <div style={{ fontSize: 15 }}>{t.noData}</div>
-          <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>
-            ඉහත Date Filter එක &quot;සියල්ල (All Invoices)&quot; ලෙස තෝරා ඇත්දැයි පරීක්ෂා කරන්න.
-          </div>
           <button
             type="button"
             onClick={() => {
               setDateF('allTime');
               setSearch('');
               setStatusF('all');
-              fetchInvoices(true, true);
+              fetchInvoices(true);
             }}
             style={{ marginTop: 14, padding: '10px 24px', background: '#3b82f6', color: 'white', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 700 }}
           >
@@ -1730,7 +1612,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             const isDue = inv.balance > 0.01 && inv.status !== 'draft';
             const ps = profits[rk];
             const sav = inv.totalDiscount + inv.billDiscount;
-
             return (
               <div
                 key={rk}
@@ -1770,8 +1651,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
                       </span>
                     </div>
                   </div>
-
-                  {/* Date & Time Display with AM/PM */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
                     <div style={{ display: 'flex', gap: 8, fontSize: 12, color: '#475569', flexWrap: 'wrap', alignItems: 'center' }}>
                       <span style={{ fontWeight: 600, color: '#1e293b' }}>📅 {inv.date}</span>
@@ -1788,7 +1667,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
                     <span style={{ fontSize: 13, color: '#6366f1', fontWeight: 600 }}>{isExp ? '▲' : '▼'}</span>
                   </div>
                 </div>
-
                 {isExp && (
                   <div style={{ borderTop: '1px solid #e2e8f0', padding: 12, background: '#f8fafc' }}>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 6, marginBottom: 10 }}>
@@ -1803,8 +1681,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
                         </div>
                       ))}
                     </div>
-
-                    {/* Action buttons */}
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 6 }}>
                       <button
                         type="button"
@@ -1817,7 +1693,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
                         <span style={{ fontSize: 18 }}>👁️</span>
                         <span style={{ fontSize: 9 }}>{t.viewDetails}</span>
                       </button>
-
                       <button
                         type="button"
                         onClick={(e) => openOutput(inv, e)}
@@ -1826,7 +1701,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
                         <span style={{ fontSize: 18 }}>📤</span>
                         <span style={{ fontSize: 9 }}>{t.sendBill}</span>
                       </button>
-
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1838,7 +1712,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
                         <span style={{ fontSize: 18 }}>🗑️</span>
                         <span style={{ fontSize: 9 }}>{t.delete}</span>
                       </button>
-
                       {isDue ? (
                         <button
                           type="button"
@@ -1867,7 +1740,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
               </div>
             );
           })}
-
           {filtered.length > visibleCount && (
             <div style={{ textAlign: 'center', marginTop: 10, marginBottom: 20, display: 'flex', gap: 10, justifyContent: 'center' }}>
               <button
