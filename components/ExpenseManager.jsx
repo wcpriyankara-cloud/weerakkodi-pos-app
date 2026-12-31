@@ -1,8 +1,15 @@
 "use client";
-import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
+
+import React, {
+  useState,
+  useEffect,
+  useRef,
+  useCallback,
+  useMemo,
+} from "react";
 import { useRouter } from "next/navigation";
 import { db } from "@/firebaseConfig";
-import { useUserAuth } from "../context/UserContext";
+import { useUserAuth } from "@/context/UserAuthContext";
 import {
   collection,
   addDoc,
@@ -19,388 +26,353 @@ import {
 } from "firebase/firestore";
 import dexieDb from "@/lib/dexieDb";
 
-/* ═══════════════════════════════════════════════════════════════
-   PRO USER & DEXIE SYNC HELPERS
-   ═══════════════════════════════════════════════════════════════ */
-const checkIsProUser = (user, userProfile) => {
+// ═══════════════════════════════════════════════════════════════
+// DUAL-TIER & PRO HELPERS
+// ═══════════════════════════════════════════════════════════════
+const checkIsProUser = (user, profile) => {
   if (!user) return false;
-  if (user.email === "wcpriyankara@gmail.com") return true;
-  if (userProfile?.role === "super_admin") return true;
-  if (userProfile?.isPro === true) return true;
-  if (userProfile?.subscriptionPlan === "pro") return true;
-  return false;
+  if ((user.email || "").trim().toLowerCase() === "wcpriyankara@gmail.com")
+    return true;
+  if (profile?.role === "super_admin") return true;
+  if (profile?.isPro === true) return true;
+  const plan = (profile?.subscriptionPlan || profile?.plan || "").toLowerCase();
+  return plan === "pro" || plan === "premium" || plan === "lifetime";
 };
 
 const getDexieTable = (tableName) => {
   try {
     if (dexieDb && dexieDb[tableName]) return dexieDb[tableName];
-    if (typeof window !== "undefined" && window.dexieDb && window.dexieDb[tableName]) {
-      return window.dexieDb[tableName];
+    if (dexieDb && dexieDb.tables && Array.isArray(dexieDb.tables)) {
+      const exists = dexieDb.tables.some((t) => t.name === tableName);
+      if (exists) return dexieDb.table(tableName);
     }
-  } catch (err) {
-    console.warn(`Dexie table [${tableName}] error:`, err);
+    if (dexieDb && typeof dexieDb.table === "function") {
+      try {
+        return dexieDb.table(tableName);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  } catch {
+    return null;
   }
-  return null;
 };
 
-const notifyDexieMutated = (table, action, data, id) => {
-  if (typeof window !== "undefined") {
-    try {
-      window.dispatchEvent(
-        new CustomEvent("dexie-data-mutated", {
-          detail: { table, action, data, id, timestamp: Date.now() },
-        })
-      );
-    } catch (e) {
-      console.warn("Failed to dispatch dexie-data-mutated event:", e);
-    }
+const notifyDexieMutated = (table, action, data = null, id = null) => {
+  if (typeof window === "undefined") return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent("dexie-data-mutated", {
+        detail: {
+          table,
+          action,
+          data,
+          id,
+          timestamp: Date.now(),
+        },
+      })
+    );
+  } catch (err) {
+    console.warn("notifyDexieMutated error:", err);
   }
 };
 
 const filterByUid = (items, uid) => {
-  if (!uid || !Array.isArray(items)) return [];
-  return items.filter(
-    (item) => !item.uid || item.uid === uid || item.userId === uid
-  );
+  if (!Array.isArray(items) || !uid) return [];
+  return items.filter((item) => {
+    const itemUid = item.uid || item.userId;
+    return !itemUid || itemUid === uid;
+  });
 };
 
-/* ═══════════════════════════════════════════════════════════════
-   HELPERS
-   ═══════════════════════════════════════════════════════════════ */
+// ═══════════════════════════════════════════════════════════════
+// GENERAL HELPERS
+// ═══════════════════════════════════════════════════════════════
 const toNum = (v) => {
-  const n = parseFloat(v);
+  const n = Number(v);
   return isNaN(n) ? 0 : n;
 };
+
 const fmtC = (v) =>
-  toNum(v).toLocaleString("en-US", {
+  toNum(v).toLocaleString("en-LK", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-const todayISO = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
-    d.getDate()
-  ).padStart(2, "0")}`;
-};
+
+const todayISO = () => new Date().toISOString().split("T")[0];
+
 const nowHHMM = () => {
   const d = new Date();
   return `${String(d.getHours()).padStart(2, "0")}:${String(
     d.getMinutes()
   ).padStart(2, "0")}`;
 };
+
 const normalizeHHMM = (val) => {
   if (!val) return "";
-  if (typeof val === "string") {
-    const m = val.match(/^(\d{1,2}):(\d{2})/);
-    if (m) return `${m[1].padStart(2, "0")}:${m[2]}`;
-  }
-  try {
-    const d = val?.toDate
-      ? val.toDate()
-      : val?.seconds
-      ? new Date(val.seconds * 1000)
-      : new Date(val);
-    if (!isNaN(d.getTime())) return d.toTimeString().slice(0, 5);
-  } catch {}
-  return "";
+  const s = String(val).trim();
+  const m = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return "";
+  return `${String(Number(m[1])).padStart(2, "0")}:${m[2]}`;
 };
+
 const buildLocalDateTime = (dateStr, timeStr) => {
-  try {
-    const sd = dateStr || todayISO();
-    const st = normalizeHHMM(timeStr) || nowHHMM();
-    const [y, m, d] = sd.split("-").map(Number);
-    const [hh, mm] = st.split(":").map(Number);
-    const dt = new Date(y, (m || 1) - 1, d || 1, hh || 0, mm || 0, 0, 0);
-    return isNaN(dt.getTime()) ? new Date() : dt;
-  } catch {
-    return new Date();
-  }
+  const d = dateStr || todayISO();
+  const t = normalizeHHMM(timeStr) || nowHHMM();
+  const [yyyy, mm, dd] = d.split("-").map(Number);
+  const [hh, min] = t.split(":").map(Number);
+  const dt = new Date(yyyy, (mm || 1) - 1, dd || 1, hh || 0, min || 0, 0, 0);
+  return isNaN(dt.getTime()) ? new Date() : dt;
 };
-const localTimestampFromInputs = (dateStr, timeStr) =>
-  Timestamp.fromDate(buildLocalDateTime(dateStr, timeStr));
+
+const localTimestampFromInputs = (dateStr, timeStr) => {
+  const dt = buildLocalDateTime(dateStr, timeStr);
+  return Timestamp.fromDate(dt);
+};
 
 const tsMs = (ts) => {
   if (!ts) return 0;
-  try {
-    if (ts.seconds) return ts.seconds * 1000;
-    if (ts.toDate) return ts.toDate().getTime();
-    const d = new Date(ts);
-    return isNaN(d.getTime()) ? 0 : d.getTime();
-  } catch {
-    return 0;
+  if (typeof ts.toMillis === "function") return ts.toMillis();
+  if (typeof ts.toDate === "function") return ts.toDate().getTime();
+  if (ts.seconds !== undefined)
+    return ts.seconds * 1000 + Math.floor((ts.nanoseconds || 0) / 1000000);
+  if (typeof ts === "number") return ts;
+  if (typeof ts === "string") {
+    const p = Date.parse(ts);
+    return isNaN(p) ? 0 : p;
   }
+  return 0;
 };
+
 const getExpenseEventDate = (exp) => {
-  if (exp?.date) return exp.date;
-  const src = exp?.expenseTimestamp || exp?.timestamp || exp?.createdAt;
-  if (!src) return todayISO();
-  try {
-    const d = src.toDate
-      ? src.toDate()
-      : src.seconds
-      ? new Date(src.seconds * 1000)
-      : new Date(src);
-    if (isNaN(d.getTime())) return todayISO();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
-      d.getDate()
-    ).padStart(2, "0")}`;
-  } catch {
-    return todayISO();
+  if (exp?.date && /^\d{4}-\d{2}-\d{2}$/.test(exp.date)) return exp.date;
+  const ms = tsMs(exp?.expenseTimestamp) || tsMs(exp?.createdAt);
+  if (ms > 0) {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(
+      2,
+      "0"
+    )}-${String(d.getDate()).padStart(2, "0")}`;
   }
+  return todayISO();
 };
+
 const getExpenseEventTime = (exp) => {
-  if (exp?.time) return normalizeHHMM(exp.time) || nowHHMM();
-  return (
-    normalizeHHMM(exp?.expenseTimestamp || exp?.timestamp || exp?.createdAt) ||
-    nowHHMM()
-  );
-};
-const getExpenseEventMs = (exp) => {
-  if (!exp) return 0;
-  if (exp.expenseTimestamp) return tsMs(exp.expenseTimestamp);
-  return buildLocalDateTime(
-    getExpenseEventDate(exp),
-    getExpenseEventTime(exp)
-  ).getTime();
-};
-const rangeStart = (f) => {
-  const d = new Date();
-  switch (f) {
-    case "today":
-      return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-    case "yesterday":
-      return new Date(
-        d.getFullYear(),
-        d.getMonth(),
-        d.getDate() - 1
-      ).getTime();
-    case "thisWeek": {
-      const day = d.getDay();
-      return new Date(
-        d.getFullYear(),
-        d.getMonth(),
-        d.getDate() - day + (day === 0 ? -6 : 1)
-      ).getTime();
-    }
-    case "thisMonth":
-      return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
-    case "lastMonth":
-      return new Date(d.getFullYear(), d.getMonth() - 1, 1).getTime();
-    case "last3Months":
-      return new Date(d.getFullYear(), d.getMonth() - 3, 1).getTime();
-    case "thisYear":
-      return new Date(d.getFullYear(), 0, 1).getTime();
-    default:
-      return 0;
+  const norm = normalizeHHMM(exp?.time);
+  if (norm) return norm;
+  const ms = tsMs(exp?.expenseTimestamp) || tsMs(exp?.createdAt);
+  if (ms > 0) {
+    const d = new Date(ms);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(
+      d.getMinutes()
+    ).padStart(2, "0")}`;
   }
+  return "00:00";
 };
-const rangeEnd = (f) => {
-  const d = new Date();
+
+const getExpenseEventMs = (exp) => {
+  const ed = getExpenseEventDate(exp);
+  const et = getExpenseEventTime(exp);
+  return buildLocalDateTime(ed, et).getTime();
+};
+
+const rangeStart = (f) => {
+  const now = new Date();
+  if (f === "today")
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   if (f === "yesterday")
-    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    return (
+      new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() -
+      86400000
+    );
+  if (f === "thisWeek") {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+    return d.getTime();
+  }
+  if (f === "thisMonth")
+    return new Date(now.getFullYear(), now.getMonth(), 1).getTime();
   if (f === "lastMonth")
-    return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
-  return Date.now() + 86400000;
+    return new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime();
+  if (f === "last3Months")
+    return new Date(now.getFullYear(), now.getMonth() - 2, 1).getTime();
+  if (f === "thisYear") return new Date(now.getFullYear(), 0, 1).getTime();
+  return 0;
 };
-const compressImage = (file, maxW = 400, quality = 0.6) =>
-  new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
+
+const rangeEnd = (f) => {
+  const now = new Date();
+  if (f === "yesterday") {
+    const s = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate()
+    ).getTime();
+    return s - 1;
+  }
+  if (f === "lastMonth") {
+    return new Date(now.getFullYear(), now.getMonth(), 1).getTime() - 1;
+  }
+  return Infinity;
+};
+
+const compressImage = (file, maxW = 1000, q = 0.7) =>
+  new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = (e) => {
       const img = new Image();
       img.onload = () => {
-        const c = document.createElement("canvas");
         let w = img.width,
           h = img.height;
         if (w > maxW) {
           h = (h * maxW) / w;
           w = maxW;
         }
-        c.width = w;
-        c.height = h;
-        c.getContext("2d").drawImage(img, 0, 0, w, h);
-        const out = c.toDataURL("image/jpeg", quality);
-        c.width = 0;
-        c.height = 0;
-        resolve(out);
+        const cv = document.createElement("canvas");
+        cv.width = w;
+        cv.height = h;
+        cv.getContext("2d").drawImage(img, 0, 0, w, h);
+        res(cv.toDataURL("image/jpeg", q));
       };
-      img.onerror = () => resolve(null);
+      img.onerror = rej;
       img.src = e.target.result;
     };
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(file);
+    r.onerror = rej;
+    r.readAsDataURL(file);
   });
+
 const mapExpenseToCashCategory = (cat) => {
-  if (!cat) return "other";
-  const l = cat.toLowerCase();
-  if (l.includes("rent") || l.includes("කුලිය")) return "rent";
+  const c = (cat || "").toLowerCase();
+  if (c.includes("rent") || c.includes("කුලිය")) return "rent";
+  if (c.includes("salary") || c.includes("වැටුප්")) return "salary";
   if (
-    l.includes("electric") ||
-    l.includes("විදුලිය") ||
-    l.includes("water") ||
-    l.includes("ජලය") ||
-    l.includes("phone") ||
-    l.includes("දුරකථන") ||
-    l.includes("internet") ||
-    l.includes("ඉන්ටර්නෙට්")
+    c.includes("bill") ||
+    c.includes("electricity") ||
+    c.includes("water") ||
+    c.includes("බිල්")
   )
-    return "utilities";
-  if (l.includes("salary") || l.includes("වැටුප්")) return "salary";
-  if (
-    l.includes("transport") ||
-    l.includes("ප්‍රවාහනය") ||
-    l.includes("travel") ||
-    l.includes("ගමන්")
-  )
-    return "transport";
-  if (
-    l.includes("fuel") ||
-    l.includes("petrol") ||
-    l.includes("ඉන්ධන")
-  )
-    return "petrolExpense";
-  if (l.includes("food") || l.includes("ආහාර")) return "foodExpense";
-  if (l.includes("office") || l.includes("කාර්යාල")) return "officeExpense";
-  if (
-    l.includes("repair") ||
-    l.includes("maintenance") ||
-    l.includes("අලුත්වැඩියා") ||
-    l.includes("cleaning") ||
-    l.includes("පිරිසිදු")
-  )
-    return "maintenance";
-  if (l.includes("purchase") || l.includes("packaging") || l.includes("ඇසුරුම්"))
-    return "purchase";
-  return "other";
+    return "utility";
+  if (c.includes("transport") || c.includes("ප්‍රවාහන")) return "transport";
+  if (c.includes("maintenance") || c.includes("නඩත්තු")) return "maintenance";
+  if (c.includes("marketing") || c.includes("දැන්වීම්")) return "marketing";
+  return "other_expense";
 };
+
 const getItemImageUrl = (item) => {
-  if (!item) return null;
-  if (item.itemImage) return item.itemImage;
-  if (
-    item.picture &&
-    typeof item.picture === "string" &&
-    item.picture.length > 20
-  )
-    return item.picture;
-  if (
-    Array.isArray(item.images) &&
-    item.images.length > 0 &&
-    typeof item.images[0] === "string" &&
-    item.images[0].length > 20
-  )
-    return item.images[0];
-  if (item.photoURL) return item.photoURL;
-  return null;
+  if (!item) return "";
+  if (typeof item.image === "string" && item.image.trim()) return item.image;
+  if (typeof item.imageUrl === "string" && item.imageUrl.trim())
+    return item.imageUrl;
+  if (Array.isArray(item.images) && item.images.length) {
+    const first = item.images[0];
+    if (typeof first === "string" && first.trim()) return first;
+    if (first && typeof first.url === "string" && first.url.trim())
+      return first.url;
+  }
+  return "";
 };
-const summarizeExpenseItems = (items = [], limit = 3) => {
+
+const summarizeExpenseItems = (items, maxCount = 4) => {
   if (!Array.isArray(items) || !items.length) return "";
-  const parts = items
-    .filter((i) => i?.itemName)
-    .slice(0, limit)
-    .map((i) => `${i.itemName} x${toNum(i.qty || 1)}`);
-  const extra = items.length > limit ? ` +${items.length - limit}` : "";
-  return `${parts.join(", ")}${extra}`;
+  const names = items
+    .map((x) => (x.itemName || "").trim())
+    .filter(Boolean)
+    .slice(0, maxCount);
+  if (!names.length) return "";
+  const extra = items.length - names.length;
+  return extra > 0 ? `${names.join(", ")} +${extra}` : names.join(", ");
 };
-const buildCashTxFromExpense = (expData, expId, email, bankInfo = null) => {
-  const catLabel = (expData.category || "Expense").split("/")[0].trim();
-  const itemSum = summarizeExpenseItems(expData.expenseItems || []);
-  const desc = expData.description
-    ? `${catLabel} - ${expData.description}`
-    : itemSum
-    ? `${catLabel} - ${itemSum}`
-    : catLabel;
-  const sd = expData.date || todayISO();
-  const st = normalizeHHMM(expData.time) || nowHHMM();
-  const ts = localTimestampFromInputs(sd, st);
-  const noteParts = [];
-  if (expData.notes) noteParts.push(`📝 ${expData.notes}`);
-  if (itemSum) noteParts.push(`📦 ${itemSum}`);
-  if (expData.expenseBy) noteParts.push(`👤 ${expData.expenseBy}`);
-  if (!noteParts.length) noteParts.push(expData.category || "");
+
+const buildCashTxFromExpense = (expenseData, expenseId, isUpdate = false) => {
+  const amount = toNum(expenseData.amount);
+  const ed = expenseData.date || todayISO();
+  const et = normalizeHHMM(expenseData.time) || nowHHMM();
+  const itemSummary = summarizeExpenseItems(expenseData.expenseItems || [], 3);
+  const descParts = [
+    `[Expense] ${expenseData.category || "General"}`,
+    expenseData.description || "",
+    itemSummary ? `Items: ${itemSummary}` : "",
+    expenseData.expenseBy ? `By: ${expenseData.expenseBy}` : "",
+    expenseData.reference ? `Ref: ${expenseData.reference}` : "",
+  ].filter(Boolean);
+
   return {
-    type: "out",
-    category: mapExpenseToCashCategory(expData.category),
-    description: desc,
-    amount: toNum(expData.amount),
-    paymentMethod: expData.paymentMethod || "cash",
-    timestamp: ts,
-    date: sd,
-    time: st,
-    source: "expense",
-    isAutomatic: true,
-    expenseId: expId,
-    reference: expData.reference || "",
-    notes: noteParts.join(" | "),
-    receiptNo: "",
-    createdAt: Timestamp.now(),
-    createdBy: email || "Unknown",
-    bankAccountId: expData.bankAccountId || "",
-    bankAccountName: bankInfo
-      ? `${bankInfo.bankName || ""}${
-          bankInfo.accountName ? ` - ${bankInfo.accountName}` : ""
-        }`
-      : "",
-    bankName: bankInfo?.bankName || "",
-    accountNumber: bankInfo?.accountNumber || "",
-    expenseBy: expData.expenseBy || "",
-    supplierId: expData.expenseBySupplierId || "",
-    expenseItems: expData.expenseItems || [],
+    type: "cash_out",
+    amount,
+    category: mapExpenseToCashCategory(expenseData.category),
+    description: descParts.join(" | "),
+    reference: expenseId,
+    referenceType: "expense",
+    date: ed,
+    time: et,
+    txTimestamp: localTimestampFromInputs(ed, et),
+    source: "expense_manager",
+    notes: expenseData.notes || "",
+    expenseCategory: expenseData.category || "",
+    paymentMethod: expenseData.paymentMethod || "cash",
+    bankAccountId: expenseData.bankAccountId || "",
+    expenseItemsCount: Array.isArray(expenseData.expenseItems)
+      ? expenseData.expenseItems.length
+      : 0,
+    ...(isUpdate ? { updatedAt: serverTimestamp() } : {}),
   };
 };
 
-/* ═══════════════════════════════════════════════════════════════
-   DATA
-   ═══════════════════════════════════════════════════════════════ */
+// ═══════════════════════════════════════════════════════════════
+// CONSTANTS
+// ═══════════════════════════════════════════════════════════════
 const defaultCategories = [
-  { name: "කුලිය / Rent", icon: "🏠", color: "#ef4444" },
-  { name: "විදුලිය / Electricity", icon: "⚡", color: "#f59e0b" },
-  { name: "ජලය / Water", icon: "💧", color: "#3b82f6" },
-  { name: "ප්‍රවාහනය / Transport", icon: "🚗", color: "#8b5cf6" },
-  { name: "දුරකථන / Phone", icon: "📱", color: "#06b6d4" },
-  { name: "ඉන්ටර්නෙට් / Internet", icon: "🌐", color: "#6366f1" },
-  { name: "වැටුප් / Salary", icon: "👷", color: "#ec4899" },
-  { name: "ආහාර / Food", icon: "🍽️", color: "#f97316" },
-  { name: "අලුත්වැඩියා / Repairs", icon: "🔧", color: "#14b8a6" },
-  { name: "ඇසුරුම් / Packaging", icon: "📦", color: "#a855f7" },
-  { name: "ප්‍රචාරණය / Marketing", icon: "📢", color: "#e11d48" },
-  { name: "රක්ෂණ / Insurance", icon: "🛡️", color: "#0ea5e9" },
-  { name: "බදු / Tax", icon: "🏛️", color: "#dc2626" },
-  { name: "පිරිසිදු කිරීම / Cleaning", icon: "🧹", color: "#10b981" },
-  { name: "කාර්යාල උපකරණ / Office", icon: "🖨️", color: "#64748b" },
-  { name: "ඉන්ධන / Fuel", icon: "⛽", color: "#d97706" },
-  { name: "ඖෂධ / Medicine", icon: "💊", color: "#059669" },
-  { name: "ගමන් / Travel", icon: "✈️", color: "#7c3aed" },
-  { name: "අධ්‍යාපන / Education", icon: "📚", color: "#2563eb" },
-  { name: "වෙනත් / Other", icon: "📋", color: "#94a3b8" },
+  { name: "Rent / කුලිය", icon: "🏠", color: "#8b5cf6" },
+  { name: "Utilities / බිල්පත්", icon: "💡", color: "#f59e0b" },
+  { name: "Salaries / වැටුප්", icon: "👥", color: "#3b82f6" },
+  { name: "Inventory / බඩු මිලදී ගැනීම්", icon: "📦", color: "#10b981" },
+  { name: "Transportation / ප්‍රවාහන", icon: "🚗", color: "#06b6d4" },
+  { name: "Maintenance / නඩත්තු", icon: "🔧", color: "#64748b" },
+  { name: "Marketing / ප්‍රචාරණ", icon: "📢", color: "#ec4899" },
+  { name: "Stationery / ලිපිද්‍රව්‍ය", icon: "✏️", color: "#14b8a6" },
+  { name: "Tea & Food / තේ සහ ආහාර", icon: "☕", color: "#f97316" },
+  { name: "Communication / සන්නිවේදන", icon: "📞", color: "#6366f1" },
+  { name: "Fuel / ඉන්ධන", icon: "⛽", color: "#ef4444" },
+  { name: "Printing / මුද්‍රණ", icon: "🖨️", color: "#84cc16" },
+  { name: "Packaging / ඇසුරුම්", icon: "📦", color: "#d946ef" },
+  { name: "Insurance / රක්ෂණ", icon: "🛡️", color: "#0ea5e9" },
+  { name: "Taxes / බදු", icon: "🏛️", color: "#eab308" },
+  { name: "Bank Charges / බැංකු ගාස්තු", icon: "🏦", color: "#a855f7" },
+  { name: "Donations / පරිත්‍යාග", icon: "🎁", color: "#22c55e" },
+  { name: "Entertainment / විනෝදාස්වාද", icon: "🎉", color: "#f43f5e" },
+  { name: "Cleaning / පිරිසිදු කිරීම්", icon: "🧹", color: "#2dd4bf" },
+  { name: "Other / වෙනත්", icon: "📋", color: "#94a3b8" },
 ];
 
 const paymentMethods = [
-  { value: "cash", label: "💵 මුදල්", en: "Cash", icon: "💵", needsBank: false },
+  { value: "cash", label: "💵 Cash", icon: "💵", en: "Cash", needsBank: false },
   {
     value: "bank",
-    label: "🏦 බැංකු",
-    en: "Bank Transfer",
+    label: "🏦 Bank Transfer",
     icon: "🏦",
+    en: "Bank Transfer",
     needsBank: true,
   },
-  { value: "card", label: "💳 කාඩ්", en: "Card", icon: "💳", needsBank: true },
+  { value: "card", label: "💳 Card", icon: "💳", en: "Card", needsBank: true },
   {
     value: "cheque",
-    label: "📝 චෙක්",
-    en: "Cheque",
+    label: "📝 Cheque",
     icon: "📝",
+    en: "Cheque",
     needsBank: true,
   },
   {
     value: "online",
-    label: "📱 Online",
+    label: "🌐 Online / App",
+    icon: "🌐",
     en: "Online",
-    icon: "📱",
     needsBank: true,
   },
 ];
 
 const PLACEHOLDER_IMG =
-  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60'%3E%3Crect width='60' height='60' fill='%23f1f5f9'/%3E%3Ctext x='50%25' y='54%25' text-anchor='middle' fill='%2394a3b8' font-size='24'%3E📦%3C/text%3E%3C/svg%3E";
+  "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' fill='%23cbd5e1'><rect width='100' height='100' rx='12'/><text x='50%' y='53%' text-anchor='middle' dominant-baseline='middle' font-size='28' fill='%2394a3b8'>📦</text></svg>";
 
 const createEmptyExpenseItem = () => ({
   itemId: "",
@@ -428,313 +400,278 @@ const createInitialFormData = () => ({
   expenseItems: [],
 });
 
-/* ═══════════════════════════════════════════════════════════════
-   TRANSLATIONS
-   ═══════════════════════════════════════════════════════════════ */
+// ═══════════════════════════════════════════════════════════════
+// TRANSLATIONS
+// ═══════════════════════════════════════════════════════════════
 const T = {
   si: {
     title: "වියදම් කළමනාකරණය",
-    addExpense: "නව වියදමක්",
-    editExpense: "වියදම සංස්කරණය",
-    category: "වර්ගය",
-    amount: "මුදල",
+    totalExpenses: "මුළු වියදම්",
+    addExpense: "වියදමක් එක් කරන්න",
+    editExpense: "වියදම සංස්කරණය කරන්න",
+    category: "ප්‍රවර්ගය",
+    amount: "මුදල (රු.)",
+    description: "විස්තරය",
     date: "දිනය",
     time: "වේලාව",
-    description: "විස්තරය",
     paymentMethod: "ගෙවීම් ක්‍රමය",
     receipt: "රිසිට්පත",
+    notes: "සටහන්",
+    reference: "යොමු අංකය",
     save: "සුරකින්න",
-    update: "යාවත්කාලීන",
-    cancel: "අවලංගු",
+    update: "යාවත්කාලීන කරන්න",
+    cancel: "අවලංගු කරන්න",
     delete: "මකන්න",
-    deleteConfirm: "මෙම වියදම මකා දැමීමට අවශ්‍යද?",
-    deleted: "මකා දමන ලදී!",
-    saved: "සාර්ථකයි!",
-    updated: "යාවත්කාලීන විය!",
-    noExpenses: "වියදම් නොමැත",
-    loading: "පූරණය වෙමින්...",
+    all: "සියල්ල",
+    search: "සොයන්න...",
     today: "අද",
     yesterday: "ඊයේ",
-    thisWeek: "සතිය",
-    thisMonth: "මාසය",
-    lastMonth: "පසු මාසය",
-    last3Months: "මාස 3",
-    thisYear: "මේ වසර",
-    allTime: "සමස්ත",
-    totalExpenses: "මුළු වියදම්",
-    avgExpense: "සාමාන්‍ය",
-    highestExpense: "උපරිම",
-    lowestExpense: "අවම",
-    dailyAvg: "දිනකට සාමාන්‍ය",
-    search: "සොයන්න...",
-    categoryName: "වර්ග නම",
-    manageCategories: "වර්ග කළමනාකරණය",
-    attachReceipt: "රිසිට්පත එක් කරන්න",
-    viewReceipt: "රිසිට්පත බලන්න",
-    notes: "සටහන්",
-    expenseBy: "Expense By / Supplier",
-    reference: "යොමු අංකය",
-    saving: "සුරකිමින්...",
-    categoryBreakdown: "වර්ග අනුව",
-    all: "සියල්ල",
-    amountRequired: "මුදල ඇතුළත් කරන්න",
-    categoryRequired: "වර්ගය තෝරන්න",
-    exportCSV: "CSV බාගන්න",
-    print: "මුද්‍රණය",
-    list: "ලැයිස්තුව",
-    analytics: "විශ්ලේෂණ",
-    paymentBreakdown: "ගෙවීම් අනුව",
-    entries: "ඇතුළත් කිරීම්",
-    noCategory: "වර්ගයක් නැත",
-    catAdded: "වර්ගය එක් විය!",
-    catDeleted: "වර්ගය මකා දැමිණි!",
-    confirmDeleteCat: "මෙම වර්ගය මකන්නද?",
-    imgTooBig: "5MB ට වඩා විශාලයි",
-    imgError: "පින්තූරය process කළ නොහැක",
+    thisWeek: "මෙම සතිය",
+    thisMonth: "මෙම මාසය",
+    lastMonth: "පසුගිය මාසය",
+    last3Months: "පසුගිය මාස 3",
+    thisYear: "මෙම වසර",
+    allTime: "සෑමවිටම",
+    customRange: "දින පරාසය",
     from: "සිට",
     to: "දක්වා",
-    customRange: "අභිරුචි දින",
-    clearFilters: "පෙරහන් ඉවත්",
-    sortNewest: "අලුත්ම",
-    sortOldest: "පැරණිම",
-    sortHighest: "වැඩිම",
-    sortLowest: "අඩුම",
-    duplicateExpense: "අනුපිටපත්",
-    duplicated: "අනුපිටපත් විය!",
-    syncInfo: "Cash Management සමඟ සමමුහුර්ත වේ",
+    list: "ලැයිස්තුව",
+    analytics: "විශ්ලේෂණ",
+    manageCategories: "ප්‍රවර්ග කළමනාකරණය",
+    categoryName: "ප්‍රවර්ගයේ නම",
+    exportCSV: "CSV ලෙස බාගන්න",
+    print: "මුද්‍රණය කරන්න",
+    sortNewest: "අලුත්ම මුලින්",
+    sortOldest: "පැරණිතම මුලින්",
+    sortHighest: "වැඩිම මුදල",
+    sortLowest: "අඩුම මුදල",
+    noExpenses: "වියදම් හමු නොවීය",
+    entries: "වියදම්",
+    avgExpense: "සාමාන්‍ය වියදම",
+    highestExpense: "වැඩිම වියදම",
+    lowestExpense: "අඩුම වියදම",
+    dailyAvg: "දෛනික සාමාන්‍යය",
+    categoryBreakdown: "ප්‍රවර්ග අනුව විශ්ලේෂණය",
+    paymentBreakdown: "ගෙවීම් ක්‍රම අනුව",
+    saved: "වියදම සාර්ථකව සුරකින ලදී!",
+    updated: "වියදම සාර්ථකව යාවත්කාලීන කරන ලදී!",
+    deleted: "වියදම සාර්ථකව මකා දමන ලදී!",
+    deleteConfirm: "මෙම වියදම මකා දැමීමට ඔබට විශ්වාසද?",
+    amountRequired: "මුදල ඇතුළත් කරන්න!",
+    categoryRequired: "ප්‍රවර්ගයක් තෝරන්න!",
+    loading: "දත්ත පූරණය වෙමින් පවතී...",
+    saving: "සුරකිමින් පවතී...",
+    attachReceipt: "රිසිට්පතක් අමුණන්න",
+    viewReceipt: "රිසිට්පත බලන්න",
+    duplicateExpense: "පිටපත් කරන්න",
+    duplicated: "වියදම පිටපත් කරන ලදී!",
+    noCategory: "වර්ගීකරණය නොකළ",
+    syncInfo: "Cash Management වෙත ස්වයංක්‍රීයව Cash Out එකක් එක් වේ",
+    viewCashManagement: "Cash Management බලන්න",
+    cashManagementInfo: "දෛනික මුදල් ගලායාම සහ පෙටිකෑෂ් කළමනාකරණය",
+    clearFilters: "ෆිල්ටර් ඉවත් කරන්න",
+    fixOldTimes: "පැරණි වේලාවන් හදන්න",
+    fixingTimes: "වේලාවන් හදමින් පවතී...",
+    timesFixed: "පැරණි වියදම් වල වේලාවන් සාර්ථකව සකස් කරන ලදී!",
+    noTimesToFix: "සැකසීමට අවශ්‍ය පැරණි වියදම් නැත",
     selectBank: "බැංකු ගිණුම තෝරන්න",
     bankAccount: "බැංකු ගිණුම",
-    bankRequired: "බැංකු ගිණුමක් තෝරන්න",
-    noBankAccounts: "බැංකු ගිණුම් නොමැත.",
-    bankAutoDeduct: "බැංකු ශේෂයෙන් ස්වයංක්‍රීයව අඩු වේ",
-    viewCashManagement: "මුදල් කළමනාකරණය බලන්න",
-    cashManagementInfo: "සියලු ගනුදෙනු එකම තැනකින්",
-    fixOldTimes: "🔧 පැරණි වේලාවන් Fix",
-    fixingTimes: "Fix කරමින්...",
-    fixComplete: "Fix අවසන්!",
-    fixedCount: "records fix විය",
-    noFixNeeded: "Fix කළ යුතු records නැත",
-    expenseItems: "වියදම් භාණ්ඩ",
-    expenseItemsDesc: "භාණ්ඩ එකතු කළොත් මුළු මුදල ස්වයංක්‍රීයව ගණනය වේ.",
+    bankRequired: "බැංකු / කාඩ් / චෙක්පත් ගෙවීම් සඳහා බැංකු ගිණුමක් තෝරන්න!",
+    noBankAccounts:
+      "ක්‍රියාකාරී බැංකු ගිණුම් නොමැත. කරුණාකර Bank Accounts පිටුවෙන් ගිණුමක් එක් කරන්න.",
+    bankAutoDeduct: "තෝරාගත් බැංකු ගිණුමෙන් මෙම මුදල ස්වයංක්‍රීයව අඩු වේ.",
+    expenseBy: "වියදම්කරු / සැපයුම්කරු",
+    clickExpenseBy: "සැපයුම්කරු / පුද්ගලයා තෝරන්න",
+    supplierPicker: "සැපයුම්කරුවන් / වියදම්කරු තෝරන්න",
+    supplierSearch: "සැපයුම්කරු සොයන්න...",
+    noSuppliers: "සැපයුම්කරුවන් නොමැත",
+    noMatchingSuppliers: "ගැලපෙන සැපයුම්කරුවන් නොමැත",
+    createSupplier: "අලුත් සැපයුම්කරුවෙක් එක් කරන්න",
+    supplierName: "නම",
+    companyName: "ආයතනය",
+    phone: "දුරකථන අංකය",
+    saveSupplier: "සැපයුම්කරු සුරකින්න",
+    supplierSaved: "නව සැපයුම්කරු සාර්ථකව සුරකින ලදී!",
+    expenseItems: "භාණ්ඩ ලැයිස්තුව (Expense Items)",
+    expenseItemsDesc:
+      "මිලදී ගත් භාණ්ඩ itemize කර line items ලෙස සටහන් කළ හැක. මුළු එකතුව ස්වයංක්‍රීයව ගණනය වේ.",
     addItem: "භාණ්ඩයක් එක් කරන්න",
-    removeItem: "ඉවත් කරන්න",
-    itemName: "භාණ්ඩ නම",
-    selectItem: "භාණ්ඩය තෝරන්න",
-    searchItem: "භාණ්ඩය සොයන්න...",
     qty: "ප්‍රමාණය",
     unitPrice: "ඒකක මිල",
     lineTotal: "එකතුව",
-    itemsTotal: "භාණ්ඩ මුළු එකතුව",
-    amountFromItems: "භාණ්ඩවල එකතුව අනුව මුදල ස්වයංක්‍රීයව සැකසේ",
-    manualAmount: "Manual Amount",
-    supplierPicker: "සැපයුම්කරු තෝරන්න",
-    selectSupplier: "සැපයුම්කරු තෝරන්න",
-    createSupplier: "නව සැපයුම්කරු",
-    supplierName: "සැපයුම්කරු නම",
-    companyName: "ආයතනයේ නම",
-    phone: "දුරකථන",
-    saveSupplier: "සැපයුම්කරු සුරකින්න",
-    supplierSaved: "සැපයුම්කරු සාර්ථකව එක් විය!",
-    supplierRequired: "සැපයුම්කරු නම අවශ්‍යයි",
-    noSuppliers: "සැපයුම්කරුවන් නොමැත",
-    chooseSupplier: "Supplier තෝරන්න / Create කරන්න",
-    clearSupplier: "Supplier ඉවත් කරන්න",
-    supplierSearch: "සැපයුම්කරු සොයන්න...",
-    noMatchingSuppliers: "ගැලපෙන සැපයුම්කරුවන් නොමැත",
-    clickExpenseBy: "Click කර supplier select / create කරන්න",
-    selected: "තෝරාගෙන ඇත",
-    noMatchingItems: "ගැලපෙන භාණ්ඩ නොමැත",
-    orTypeManually: "හෝ අතින් ටයිප් කරන්න",
-    noItemsInInventory: "භාණ්ඩ ලියාපදිංචි නොමැත",
-    buyingPrice: "ගැනුම් මිල",
-    stock: "තොග",
+    selectItem: "භාණ්ඩයක් තෝරන්න හෝ නම ලියන්න",
+    itemsTotal: "භාණ්ඩ වල එකතුව",
+    manualAmount: "මුදල කෙලින්ම ඇතුළත් කරන්න",
+    amountFromItems: "භාණ්ඩ එකතුවෙන් ස්වයංක්‍රීයව සකස් වේ",
     freeMode: "Free මාදිලිය (0% Cloud Quota - Local DB & Hard Disk Sync)",
-    proMode: "Pro මාදිලිය (Cloud Sync සක්‍රීයයි)",
+    proMode: "Pro Cloud මාදිලිය (Real-time Firebase Cloud Sync)",
   },
   en: {
-    title: "Expense Manager",
-    addExpense: "New Expense",
+    title: "Expense Management",
+    totalExpenses: "Total Expenses",
+    addExpense: "Add Expense",
     editExpense: "Edit Expense",
     category: "Category",
-    amount: "Amount",
+    amount: "Amount (Rs.)",
+    description: "Description",
     date: "Date",
     time: "Time",
-    description: "Description",
     paymentMethod: "Payment Method",
     receipt: "Receipt",
+    notes: "Notes",
+    reference: "Reference #",
     save: "Save",
     update: "Update",
     cancel: "Cancel",
     delete: "Delete",
-    deleteConfirm: "Delete this expense?",
-    deleted: "Deleted!",
-    saved: "Saved!",
-    updated: "Updated!",
-    noExpenses: "No expenses found",
-    loading: "Loading...",
+    all: "All",
+    search: "Search...",
     today: "Today",
     yesterday: "Yesterday",
-    thisWeek: "Week",
-    thisMonth: "Month",
+    thisWeek: "This Week",
+    thisMonth: "This Month",
     lastMonth: "Last Month",
-    last3Months: "3 Months",
+    last3Months: "Last 3 Months",
     thisYear: "This Year",
-    allTime: "All",
-    totalExpenses: "Total Expenses",
-    avgExpense: "Average",
-    highestExpense: "Highest",
-    lowestExpense: "Lowest",
-    dailyAvg: "Daily Avg",
-    search: "Search...",
-    categoryName: "Category Name",
-    manageCategories: "Manage Categories",
-    attachReceipt: "Attach Receipt",
-    viewReceipt: "View Receipt",
-    notes: "Notes",
-    expenseBy: "Expense By / Supplier",
-    reference: "Reference",
-    saving: "Saving...",
-    categoryBreakdown: "By Category",
-    all: "All",
-    amountRequired: "Enter amount",
-    categoryRequired: "Select category",
-    exportCSV: "Export CSV",
-    print: "Print",
-    list: "List",
-    analytics: "Analytics",
-    paymentBreakdown: "By Payment",
-    entries: "Entries",
-    noCategory: "No Category",
-    catAdded: "Category added!",
-    catDeleted: "Category deleted!",
-    confirmDeleteCat: "Delete this category?",
-    imgTooBig: "File exceeds 5MB",
-    imgError: "Cannot process image",
+    allTime: "All Time",
+    customRange: "Custom Range",
     from: "From",
     to: "To",
-    customRange: "Custom Range",
-    clearFilters: "Clear Filters",
-    sortNewest: "Newest",
-    sortOldest: "Oldest",
-    sortHighest: "Highest",
-    sortLowest: "Lowest",
+    list: "List",
+    analytics: "Analytics",
+    manageCategories: "Manage Categories",
+    categoryName: "Category Name",
+    exportCSV: "Export CSV",
+    print: "Print",
+    sortNewest: "Newest First",
+    sortOldest: "Oldest First",
+    sortHighest: "Highest Amount",
+    sortLowest: "Lowest Amount",
+    noExpenses: "No expenses found",
+    entries: "expenses",
+    avgExpense: "Average Expense",
+    highestExpense: "Highest Expense",
+    lowestExpense: "Lowest Expense",
+    dailyAvg: "Daily Average",
+    categoryBreakdown: "Category Breakdown",
+    paymentBreakdown: "Payment Method Breakdown",
+    saved: "Expense saved successfully!",
+    updated: "Expense updated successfully!",
+    deleted: "Expense deleted successfully!",
+    deleteConfirm: "Are you sure you want to delete this expense?",
+    amountRequired: "Please enter an amount!",
+    categoryRequired: "Please select a category!",
+    loading: "Loading data...",
+    saving: "Saving...",
+    attachReceipt: "Attach Receipt",
+    viewReceipt: "View Receipt",
     duplicateExpense: "Duplicate",
-    duplicated: "Duplicated!",
-    syncInfo: "Syncs with Cash Management",
+    duplicated: "Expense duplicated!",
+    noCategory: "Uncategorized",
+    syncInfo: "Automatically adds a Cash Out entry to Cash Management",
+    viewCashManagement: "View Cash Management",
+    cashManagementInfo: "Manage daily cash flow, cash in/out, and petty cash",
+    clearFilters: "Clear Filters",
+    fixOldTimes: "Fix Old Times",
+    fixingTimes: "Fixing times...",
+    timesFixed: "Successfully fixed times on older expenses!",
+    noTimesToFix: "No older expenses needed time fixing",
     selectBank: "Select Bank Account",
     bankAccount: "Bank Account",
-    bankRequired: "Please select a bank account",
-    noBankAccounts: "No bank accounts found.",
-    bankAutoDeduct: "Will auto-deduct from bank balance",
-    viewCashManagement: "View Cash Management",
-    cashManagementInfo: "All transactions in one place",
-    fixOldTimes: "🔧 Fix Old Times",
-    fixingTimes: "Fixing...",
-    fixComplete: "Fix complete!",
-    fixedCount: "records fixed",
-    noFixNeeded: "No records need fixing",
+    bankRequired: "Please select a bank account for non-cash payments!",
+    noBankAccounts:
+      "No active bank accounts found. Please add an account from Bank Accounts page.",
+    bankAutoDeduct:
+      "This amount will be automatically deducted from the selected bank account.",
+    expenseBy: "Expense By / Supplier",
+    clickExpenseBy: "Select supplier or person",
+    supplierPicker: "Select Supplier / Person",
+    supplierSearch: "Search supplier...",
+    noSuppliers: "No suppliers found",
+    noMatchingSuppliers: "No matching suppliers",
+    createSupplier: "Add New Supplier",
+    supplierName: "Name",
+    companyName: "Company",
+    phone: "Phone",
+    saveSupplier: "Save Supplier",
+    supplierSaved: "New supplier created successfully!",
     expenseItems: "Expense Items",
-    expenseItemsDesc: "Add items and total will be calculated automatically.",
+    expenseItemsDesc:
+      "Itemize purchased goods as line items. Total amount calculates automatically.",
     addItem: "Add Item",
-    removeItem: "Remove",
-    itemName: "Item Name",
-    selectItem: "Select Item",
-    searchItem: "Search item...",
     qty: "Qty",
     unitPrice: "Unit Price",
     lineTotal: "Line Total",
+    selectItem: "Select inventory item or type name",
     itemsTotal: "Items Total",
-    amountFromItems: "Amount auto-calculated from items",
-    manualAmount: "Manual Amount",
-    supplierPicker: "Select Supplier",
-    selectSupplier: "Select Supplier",
-    createSupplier: "New Supplier",
-    supplierName: "Supplier Name",
-    companyName: "Company Name",
-    phone: "Phone",
-    saveSupplier: "Save Supplier",
-    supplierSaved: "Supplier added!",
-    supplierRequired: "Supplier name is required",
-    noSuppliers: "No suppliers found",
-    chooseSupplier: "Select / Create Supplier",
-    clearSupplier: "Clear Supplier",
-    supplierSearch: "Search supplier...",
-    noMatchingSuppliers: "No matching suppliers",
-    clickExpenseBy: "Click to select / create supplier",
-    selected: "Selected",
-    noMatchingItems: "No matching items",
-    orTypeManually: "or type manually",
-    noItemsInInventory: "No items registered",
-    buyingPrice: "Buying Price",
-    stock: "Stock",
+    manualAmount: "Enter amount directly",
+    amountFromItems: "Calculated automatically from items",
     freeMode: "Free Mode (0% Cloud Quota - Local DB & Hard Disk Sync)",
-    proMode: "Pro Mode (Cloud Sync Active)",
+    proMode: "Pro Cloud Mode (Real-time Firebase Cloud Sync)",
   },
 };
 
-/* ═══════════════════════════════════════════════════════════════
-   ITEM SEARCH DROPDOWN COMPONENT
-   ═══════════════════════════════════════════════════════════════ */
-function ItemSearchDropdown({
-  inventoryItems,
-  value,
+// ═══════════════════════════════════════════════════════════════
+// ITEM SEARCH DROPDOWN COMPONENT
+// ═══════════════════════════════════════════════════════════════
+const ItemSearchDropdown = ({
+  inventoryItems = [],
+  value = "",
+  currentName = "",
   onSelect,
   onNameChange,
-  currentName,
   t,
-}) {
+}) => {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const wrapRef = useRef(null);
-  const inputRef = useRef(null);
 
-  useEffect(() => {
-    const handler = (e) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target))
-        setOpen(false);
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, []);
+  const selectedItem = useMemo(
+    () => inventoryItems.find((i) => i.id === value),
+    [inventoryItems, value]
+  );
 
-  const filtered = useMemo(() => {
-    const s = search.trim().toLowerCase();
-    if (!s) return inventoryItems.slice(0, 50);
-    const terms = s.split(/\s+/);
+  const filteredItems = useMemo(() => {
+    if (!search.trim()) return inventoryItems.slice(0, 30);
+    const q = search.toLowerCase();
     return inventoryItems
-      .filter((it) => {
-        const hay =
-          `${it.name || ""} ${it.sinhalaName || ""} ${it.itemCode || ""} ${
-            it.barcode || ""
-          } ${it.brandName || ""} ${it.categoryName || ""}`.toLowerCase();
-        return terms.every((term) => hay.includes(term));
-      })
-      .slice(0, 50);
+      .filter(
+        (i) =>
+          (i.name || i.itemName || "").toLowerCase().includes(q) ||
+          (i.code || i.itemCode || "").toLowerCase().includes(q) ||
+          (i.category || "").toLowerCase().includes(q)
+      )
+      .slice(0, 30);
   }, [inventoryItems, search]);
 
-  const handleSelect = (item) => {
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  const handleChoose = (item) => {
     onSelect(item);
-    setSearch("");
     setOpen(false);
-  };
-
-  const handleInputFocus = () => {
     setSearch("");
-    setOpen(true);
   };
 
-  const selectedItem = value
-    ? inventoryItems.find((it) => it.id === value)
-    : null;
-  const imgUrl = selectedItem ? getItemImageUrl(selectedItem) : null;
+  const handleClearSelection = () => {
+    onSelect(null);
+    onNameChange("");
+  };
 
   return (
-    <div ref={wrapRef} style={{ position: "relative" }}>
+    <div ref={wrapRef} style={{ position: "relative", width: "100%" }}>
       {selectedItem ? (
         <div style={S.selectedItemCard}>
           <div style={S.selectedItemLeft}>
             <img
-              src={imgUrl || PLACEHOLDER_IMG}
+              src={getItemImageUrl(selectedItem) || PLACEHOLDER_IMG}
               alt=""
               style={S.selectedItemImg}
               onError={(e) => {
@@ -742,31 +679,30 @@ function ItemSearchDropdown({
                 e.target.src = PLACEHOLDER_IMG;
               }}
             />
-            <div>
+            <div style={{ flex: 1, minWidth: 0 }}>
               <div
-                style={{ fontWeight: 700, fontSize: 13, color: "#0f172a" }}
+                style={{
+                  fontWeight: 700,
+                  fontSize: 13,
+                  color: "#0f172a",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
               >
-                {selectedItem.name}
+                {selectedItem.name || selectedItem.itemName}
               </div>
-              {selectedItem.sinhalaName && (
-                <div style={{ fontSize: 11, color: "#64748b" }}>
-                  {selectedItem.sinhalaName}
-                </div>
-              )}
-              <div style={{ fontSize: 10, color: "#94a3b8" }}>
-                {selectedItem.itemCode}
-                {selectedItem.brandName
-                  ? ` • ${selectedItem.brandName}`
-                  : ""}
+              <div style={{ fontSize: 11, color: "#64748b" }}>
+                {selectedItem.category || "Inventory"}{" "}
+                {selectedItem.unit ? `• ${selectedItem.unit}` : ""}
               </div>
             </div>
           </div>
           <button
-            onClick={() => {
-              onSelect(null);
-              setSearch("");
-            }}
+            type="button"
+            onClick={handleClearSelection}
             style={S.clearItemBtn}
+            title="Clear"
           >
             ✕
           </button>
@@ -774,59 +710,51 @@ function ItemSearchDropdown({
       ) : (
         <div style={{ position: "relative" }}>
           <input
-            ref={inputRef}
-            value={open ? search : currentName || ""}
-            onChange={(e) => {
-              if (open) setSearch(e.target.value);
-              else onNameChange(e.target.value);
-            }}
-            onFocus={handleInputFocus}
-            placeholder={`🔍 ${t.searchItem}`}
+            type="text"
+            value={currentName}
+            onChange={(e) => onNameChange(e.target.value)}
+            onFocus={() => setOpen(true)}
+            placeholder={t.selectItem}
             style={S.inpSm}
           />
-          {!open && (
-            <button
-              onClick={() => {
-                setOpen(true);
-                setTimeout(() => inputRef.current?.focus(), 50);
-              }}
-              style={S.dropdownToggle}
-            >
-              ▼
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setOpen((p) => !p)}
+            style={S.dropdownToggle}
+          >
+            ▼
+          </button>
         </div>
       )}
-      {open && !selectedItem && (
+
+      {open && (
         <div style={S.itemDropdown}>
           <div style={S.itemDropdownSearch}>
             <input
-              autoFocus
+              type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={`🔍 ${t.searchItem}`}
+              placeholder="🔍 Search inventory item..."
+              autoFocus
               style={S.itemDropdownInput}
             />
           </div>
           <div style={S.itemDropdownList}>
-            {filtered.length === 0 ? (
-              <div style={S.itemDropdownEmpty}>
-                <span style={{ fontSize: 24 }}>🔍</span>
-                <div>
-                  {search ? t.noMatchingItems : t.noItemsInInventory}
-                </div>
-                <div style={{ fontSize: 11, color: "#94a3b8" }}>
-                  {t.orTypeManually}
-                </div>
-              </div>
+            {!filteredItems.length ? (
+              <div style={S.itemDropdownEmpty}>No items found</div>
             ) : (
-              filtered.map((item) => {
+              filteredItems.map((item) => {
                 const img = getItemImageUrl(item);
-                const stock = toNum(item.stock || 0);
+                const cost =
+                  toNum(item.costPrice) ||
+                  toNum(item.buyingPrice) ||
+                  toNum(item.purchasePrice) ||
+                  toNum(item.sellingPrice) ||
+                  0;
                 return (
                   <div
                     key={item.id}
-                    onClick={() => handleSelect(item)}
+                    onClick={() => handleChoose(item)}
                     style={S.itemDropdownRow}
                   >
                     <img
@@ -841,70 +769,32 @@ function ItemSearchDropdown({
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div
                         style={{
-                          fontWeight: 600,
+                          fontWeight: 700,
                           fontSize: 13,
                           color: "#0f172a",
-                          whiteSpace: "nowrap",
                           overflow: "hidden",
                           textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
                         }}
                       >
-                        {item.name}
+                        {item.name || item.itemName}
                       </div>
-                      {item.sinhalaName && (
-                        <div
-                          style={{
-                            fontSize: 11,
-                            color: "#64748b",
-                            whiteSpace: "nowrap",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                          }}
-                        >
-                          {item.sinhalaName}
-                        </div>
-                      )}
-                      <div
-                        style={{
-                          fontSize: 10,
-                          color: "#94a3b8",
-                          display: "flex",
-                          gap: 6,
-                          flexWrap: "wrap",
-                          marginTop: 2,
-                        }}
-                      >
-                        <span>{item.itemCode}</span>
-                        {item.brandName && (
-                          <span>• {item.brandName}</span>
-                        )}
-                        {item.uomName && <span>• {item.uomName}</span>}
+                      <div style={{ fontSize: 11, color: "#64748b" }}>
+                        {item.category || "General"}{" "}
+                        {item.code ? `• ${item.code}` : ""}
                       </div>
                     </div>
-                    <div style={{ textAlign: "right", flexShrink: 0 }}>
-                      {item.buyingPrice !== undefined &&
-                        toNum(item.buyingPrice) > 0 && (
-                          <div
-                            style={{
-                              fontSize: 12,
-                              fontWeight: 700,
-                              color: "#059669",
-                            }}
-                          >
-                            Rs.{fmtC(item.buyingPrice)}
-                          </div>
-                        )}
+                    {cost > 0 && (
                       <div
                         style={{
-                          fontSize: 10,
-                          color: stock > 0 ? "#16a34a" : "#dc2626",
-                          fontWeight: 600,
-                          marginTop: 2,
+                          fontWeight: 700,
+                          fontSize: 12,
+                          color: "#16a34a",
                         }}
                       >
-                        {t.stock}: {stock}
+                        Rs.{fmtC(cost)}
                       </div>
-                    </div>
+                    )}
                   </div>
                 );
               })
@@ -914,26 +804,28 @@ function ItemSearchDropdown({
       )}
     </div>
   );
-}
+};
 
-/* ═══════════════════════════════════════════════════════════════
-   MAIN COMPONENT
-   ═══════════════════════════════════════════════════════════════ */
+// ═══════════════════════════════════════════════════════════════
+// MAIN COMPONENT
+// ═══════════════════════════════════════════════════════════════
 function ExpenseManager({ lang = "si" }) {
-  const t = T[lang] || T.si;
-  const { user, userProfile } = useUserAuth();
   const router = useRouter();
+  const { user, profile } = useUserAuth();
+  const isProUser = checkIsProUser(user, profile);
+  const t = T[lang] || T.si;
 
-  const isProUser = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
-
+  // States
   const [expenses, setExpenses] = useState([]);
-  const [categories, setCategories] = useState([...defaultCategories]);
+  const [categories, setCategories] = useState(defaultCategories);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [toast, setToast] = useState("");
+  const [toast, setToast] = useState(null);
+
   const [bankAccounts, setBankAccounts] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
   const [inventoryItems, setInventoryItems] = useState([]);
+
   const [mainTab, setMainTab] = useState("list");
   const [dateFilter, setDateFilter] = useState("thisMonth");
   const [categoryFilter, setCategoryFilter] = useState("all");
@@ -943,7 +835,7 @@ function ExpenseManager({ lang = "si" }) {
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
   const [page, setPage] = useState(1);
-  const perPage = 20;
+
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [formData, setFormData] = useState(createInitialFormData());
@@ -952,6 +844,7 @@ function ExpenseManager({ lang = "si" }) {
   const [newCatName, setNewCatName] = useState("");
   const [expandedId, setExpandedId] = useState(null);
   const [fixing, setFixing] = useState(false);
+
   const [showSupplierModal, setShowSupplierModal] = useState(false);
   const [supplierSearch, setSupplierSearch] = useState("");
   const [showNewSupplierBox, setShowNewSupplierBox] = useState(false);
@@ -962,74 +855,76 @@ function ExpenseManager({ lang = "si" }) {
     phone: "",
   });
 
-  const fileRef = useRef(null);
-  const printRef = useRef(null);
+  const fileRef = useRef();
+  const printRef = useRef();
+  const perPage = 20;
 
   const showToast = useCallback((msg) => {
     setToast(msg);
-    setTimeout(() => setToast(""), 3500);
+    setTimeout(() => setToast(null), 3000);
   }, []);
 
-  const cashTxCollection = user ? `users/${user.uid}/cashTransactions` : null;
-
-  const selectedPaymentMethod = paymentMethods.find(
-    (p) => p.value === formData.paymentMethod
+  // Derived values
+  const selectedPaymentMethod = useMemo(
+    () =>
+      paymentMethods.find((p) => p.value === formData.paymentMethod) ||
+      paymentMethods[0],
+    [formData.paymentMethod]
   );
-  const needsBankAccount = selectedPaymentMethod?.needsBank || false;
+  const needsBankAccount = !!selectedPaymentMethod.needsBank;
 
   const activeBankAccounts = useMemo(
-    () => bankAccounts.filter((a) => a.isActive !== false),
+    () =>
+      bankAccounts.filter(
+        (b) => b.status === "active" || b.status === undefined
+      ),
     [bankAccounts]
   );
 
   const selectedBankAccount = useMemo(
-    () =>
-      formData.bankAccountId
-        ? bankAccounts.find((a) => a.id === formData.bankAccountId) || null
-        : null,
-    [formData.bankAccountId, bankAccounts]
+    () => bankAccounts.find((b) => b.id === formData.bankAccountId) || null,
+    [bankAccounts, formData.bankAccountId]
   );
 
   const normalizedExpenseItems = useMemo(() => {
-    return (formData.expenseItems || [])
-      .map((r) => {
-        const name = (r.itemName || "").trim();
-        const qty = toNum(r.qty || 1) || 1;
-        const up = toNum(r.unitPrice || 0);
-        if (!name && !r.itemId && !up) return null;
+    if (!Array.isArray(formData.expenseItems)) return [];
+    return formData.expenseItems
+      .filter((row) => (row.itemName || "").trim() !== "")
+      .map((row) => {
+        const q = Math.max(0.001, toNum(row.qty || 1));
+        const p = Math.max(0, toNum(row.unitPrice || 0));
         return {
-          itemId: r.itemId || "",
-          itemName: name,
-          qty,
-          unitPrice: up,
-          unit: r.unit || "",
-          lineTotal: qty * up,
-          itemImage: r.itemImage || "",
+          itemId: row.itemId || "",
+          itemName: (row.itemName || "").trim(),
+          qty: q,
+          unitPrice: p,
+          lineTotal: Math.round(q * p * 100) / 100,
+          unit: row.unit || "",
+          itemImage: row.itemImage || "",
         };
-      })
-      .filter(Boolean);
+      });
   }, [formData.expenseItems]);
 
   const expenseItemsTotal = useMemo(
-    () =>
-      normalizedExpenseItems.reduce((s, r) => s + toNum(r.lineTotal), 0),
+    () => normalizedExpenseItems.reduce((acc, r) => acc + toNum(r.lineTotal), 0),
     [normalizedExpenseItems]
   );
 
   const hasItemizedExpense = normalizedExpenseItems.length > 0;
 
   const supplierListFiltered = useMemo(() => {
-    const s = supplierSearch.trim().toLowerCase();
-    if (!s) return suppliers;
-    return suppliers.filter((sup) =>
-      `${sup.name || ""} ${sup.companyName || ""} ${sup.phone || ""}`
-        .toLowerCase()
-        .includes(s)
+    if (!supplierSearch.trim()) return suppliers;
+    const q = supplierSearch.toLowerCase();
+    return suppliers.filter(
+      (s) =>
+        (s.name || "").toLowerCase().includes(q) ||
+        (s.companyName || "").toLowerCase().includes(q) ||
+        (s.phone || "").toLowerCase().includes(q)
     );
   }, [suppliers, supplierSearch]);
 
   // ═══════════════════════════════════════════════════════════
-  // LOAD DATA (Dual-Tier Architecture)
+  // DATA LOADING (DUAL TIER)
   // ═══════════════════════════════════════════════════════════
   useEffect(() => {
     if (!user) {
@@ -1041,410 +936,434 @@ function ExpenseManager({ lang = "si" }) {
       return;
     }
 
+    let unsubExpenses = null;
+    let unsubBanks = null;
+    let unsubSuppliers = null;
+    let unsubItems = null;
+    let unsubCats = null;
+
     if (!isProUser) {
-      // ───────────────────────────────────────────────────────────
-      // FREE TIER: 0% FIREBASE QUOTA (Dexie IndexedDB only)
-      // ───────────────────────────────────────────────────────────
-      const loadDexieData = async () => {
+      // FREE TIER: Load from Dexie IndexedDB
+      const loadFreeData = async () => {
+        setLoading(true);
         try {
           const expTable = getDexieTable("expenses");
           if (expTable) {
-            const all = await expTable.toArray();
-            const userExp = filterByUid(all, user.uid);
-            userExp.sort((a, b) => getExpenseEventMs(b) - getExpenseEventMs(a));
-            setExpenses(userExp);
-          }
-
-          const catTable = getDexieTable("expenseCategories");
-          if (catTable) {
-            const allCats = await catTable.toArray();
-            const userCats = filterByUid(allCats, user.uid);
-            setCategories([
-              ...defaultCategories,
-              ...userCats.map((c) => ({
-                name: c.name,
-                icon: c.icon || "📋",
-                color: c.color || "#64748b",
-                id: c.id,
-                isCustom: true,
-              })),
-            ]);
+            const raw = await expTable.toArray();
+            setExpenses(filterByUid(raw, user.uid));
           }
 
           const bankTable = getDexieTable("bankAccounts");
           if (bankTable) {
-            const allBanks = await bankTable.toArray();
-            const userBanks = filterByUid(allBanks, user.uid);
-            setBankAccounts(userBanks);
+            const raw = await bankTable.toArray();
+            setBankAccounts(filterByUid(raw, user.uid));
           }
 
           const supTable = getDexieTable("suppliers");
           if (supTable) {
-            const allSup = await supTable.toArray();
-            const userSup = filterByUid(allSup, user.uid);
-            userSup.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-            setSuppliers(userSup);
+            const raw = await supTable.toArray();
+            setSuppliers(filterByUid(raw, user.uid));
           }
 
           const itemTable = getDexieTable("items");
           if (itemTable) {
-            const allItems = await itemTable.toArray();
-            const userItems = filterByUid(allItems, user.uid);
-            userItems.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-            setInventoryItems(userItems);
+            const raw = await itemTable.toArray();
+            setInventoryItems(filterByUid(raw, user.uid));
           }
-        } catch (err) {
-          console.warn("Free mode Dexie load error:", err);
+
+          const catTable = getDexieTable("expenseCategories");
+          if (catTable) {
+            const localCats = await catTable.toArray();
+            if (localCats.length > 0) {
+              setCategories(localCats);
+            } else {
+              const saved = localStorage.getItem(`exp_cats_${user.uid}`);
+              if (saved) setCategories(JSON.parse(saved));
+              else setCategories(defaultCategories);
+            }
+          } else {
+            const saved = localStorage.getItem(`exp_cats_${user.uid}`);
+            if (saved) setCategories(JSON.parse(saved));
+            else setCategories(defaultCategories);
+          }
+        } catch (e) {
+          console.error("Free mode Dexie load error:", e);
         } finally {
           setLoading(false);
         }
       };
 
-      loadDexieData();
+      loadFreeData();
 
-      const handleMutated = (ev) => {
-        const tbl = ev?.detail?.table;
+      const handleDexieMutated = (e) => {
+        const table = e.detail?.table;
         if (
           [
             "expenses",
-            "expenseCategories",
             "bankAccounts",
             "suppliers",
             "items",
-            "cashTransactions",
-          ].includes(tbl)
+            "expenseCategories",
+          ].includes(table)
         ) {
-          loadDexieData();
+          loadFreeData();
         }
       };
-
-      window.addEventListener("dexie-data-mutated", handleMutated);
+      window.addEventListener("dexie-data-mutated", handleDexieMutated);
       return () => {
-        window.removeEventListener("dexie-data-mutated", handleMutated);
+        window.removeEventListener("dexie-data-mutated", handleDexieMutated);
       };
-    }
-
-    // ───────────────────────────────────────────────────────────
-    // PRO TIER & SUPER ADMIN: FIREBASE CLOUD SYNC + DEXIE CACHE
-    // ───────────────────────────────────────────────────────────
-    const unsubExp = onSnapshot(
-      query(collection(db, "expenses"), where("uid", "==", user.uid)),
-      (snap) => {
-        const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-        data.sort((a, b) => getExpenseEventMs(b) - getExpenseEventMs(a));
-        setExpenses(data);
-        setLoading(false);
-
-        const expTable = getDexieTable("expenses");
-        if (expTable && data.length) {
-          expTable.bulkPut(data).catch(() => {});
+    } else {
+      // PRO TIER: Real-time Firestore Sync + Dexie mirror cache
+      setLoading(true);
+      const qExp = query(
+        collection(db, "expenses"),
+        where("userId", "==", user.uid)
+      );
+      unsubExpenses = onSnapshot(
+        qExp,
+        async (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          setExpenses(list);
+          const expTable = getDexieTable("expenses");
+          if (expTable) {
+            await expTable.bulkPut(list).catch(() => {});
+          }
+          setLoading(false);
+        },
+        (err) => {
+          console.error("Expenses snapshot error:", err);
+          setLoading(false);
         }
-      },
-      (error) => {
-        console.warn("⚠️ Expenses onSnapshot error:", error?.code, error?.message);
-        setLoading(false);
-      }
-    );
+      );
 
-    const unsubCats = onSnapshot(
-      query(collection(db, "expenseCategories"), where("uid", "==", user.uid)),
-      (snap) => {
-        const custom = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-        setCategories([
-          ...defaultCategories,
-          ...custom.map((c) => ({
-            name: c.name,
-            icon: c.icon || "📋",
-            color: c.color || "#64748b",
-            id: c.id,
-            isCustom: true,
-          })),
-        ]);
-
-        const catTable = getDexieTable("expenseCategories");
-        if (catTable && custom.length) {
-          catTable.bulkPut(custom).catch(() => {});
-        }
-      },
-      (error) => {
-        console.warn("⚠️ ExpenseCategories onSnapshot error:", error?.code, error?.message);
-      }
-    );
-
-    const unsubBanks = onSnapshot(
-      collection(db, `users/${user.uid}/bankAccounts`),
-      (snap) => {
+      const qBanks = query(
+        collection(db, "bankAccounts"),
+        where("userId", "==", user.uid)
+      );
+      unsubBanks = onSnapshot(qBanks, async (snap) => {
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setBankAccounts(list);
-
         const bankTable = getDexieTable("bankAccounts");
-        if (bankTable && list.length) {
-          bankTable.bulkPut(list).catch(() => {});
+        if (bankTable) {
+          await bankTable.bulkPut(list).catch(() => {});
         }
-      },
-      (error) => {
-        console.warn("⚠️ BankAccounts onSnapshot error:", error?.code, error?.message);
-      }
-    );
+      });
 
-    const unsubSup = onSnapshot(
-      query(collection(db, "suppliers"), where("uid", "==", user.uid)),
-      (snap) => {
+      const qSuppliers = query(
+        collection(db, "suppliers"),
+        where("userId", "==", user.uid)
+      );
+      unsubSuppliers = onSnapshot(qSuppliers, async (snap) => {
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-        list.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
         setSuppliers(list);
-
         const supTable = getDexieTable("suppliers");
-        if (supTable && list.length) {
-          supTable.bulkPut(list).catch(() => {});
+        if (supTable) {
+          await supTable.bulkPut(list).catch(() => {});
         }
-      },
-      (error) => {
-        console.warn("⚠️ Suppliers onSnapshot error:", error?.code, error?.message);
-      }
-    );
+      });
 
-    const unsubItems = onSnapshot(
-      query(collection(db, "items"), where("uid", "==", user.uid)),
-      (snap) => {
+      const qItems = query(
+        collection(db, "items"),
+        where("userId", "==", user.uid)
+      );
+      unsubItems = onSnapshot(qItems, async (snap) => {
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-        list.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
         setInventoryItems(list);
-
         const itemTable = getDexieTable("items");
-        if (itemTable && list.length) {
-          itemTable.bulkPut(list).catch(() => {});
+        if (itemTable) {
+          await itemTable.bulkPut(list).catch(() => {});
         }
-      },
-      (error) => {
-        console.warn("⚠️ Items onSnapshot error:", error?.code, error?.message);
-      }
-    );
+      });
 
-    return () => {
-      unsubExp();
-      unsubCats();
-      unsubBanks();
-      unsubSup();
-      unsubItems();
-    };
+      const qCats = query(
+        collection(db, "expenseCategories"),
+        where("userId", "==", user.uid)
+      );
+      unsubCats = onSnapshot(qCats, (snap) => {
+        if (!snap.empty) {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          setCategories(list);
+        } else {
+          setCategories(defaultCategories);
+        }
+      });
+
+      return () => {
+        if (unsubExpenses) unsubExpenses();
+        if (unsubBanks) unsubBanks();
+        if (unsubSuppliers) unsubSuppliers();
+        if (unsubItems) unsubItems();
+        if (unsubCats) unsubCats();
+      };
+    }
   }, [user, isProUser]);
 
   // ═══════════════════════════════════════════════════════════
-  // BANK BALANCE ADJUSTMENT HELPERS
+  // BANK & CASH DOUBLE-ENTRY ADJUSTMENTS
   // ═══════════════════════════════════════════════════════════
-  const adjustBankBalanceFree = async (bankId, delta) => {
-    if (!bankId || !delta) return;
+  const adjustBankBalanceFree = async (bankAccountId, diffAmount) => {
+    if (!bankAccountId || !toNum(diffAmount)) return;
     try {
       const bankTable = getDexieTable("bankAccounts");
       if (!bankTable) return;
-      const acc = await bankTable.get(bankId);
-      if (acc) {
-        const newBal = Math.max(0, toNum(acc.currentBalance) + delta);
-        const updated = { ...acc, currentBalance: newBal, updatedAt: new Date().toISOString() };
-        await bankTable.put(updated);
-        notifyDexieMutated("bankAccounts", "update", updated, bankId);
-      }
+      const acc = await bankTable.get(bankAccountId);
+      if (!acc) return;
+      const current = toNum(acc.currentBalance);
+      const updated = {
+        ...acc,
+        currentBalance: current + toNum(diffAmount),
+        updatedAt: new Date().toISOString(),
+      };
+      await bankTable.put(updated);
+      notifyDexieMutated("bankAccounts", "update", updated, bankAccountId);
+      setBankAccounts((prev) =>
+        prev.map((b) => (b.id === bankAccountId ? updated : b))
+      );
     } catch (e) {
-      console.warn("adjustBankBalanceFree error:", e);
+      console.error("adjustBankBalanceFree error:", e);
     }
   };
 
-  const adjustBankBalancePro = async (bankId, delta) => {
-    if (!bankId || !delta || !user) return;
+  const adjustBankBalancePro = async (bankAccountId, diffAmount) => {
+    if (!bankAccountId || !toNum(diffAmount)) return;
     try {
-      const bankRef = doc(db, `users/${user.uid}/bankAccounts`, bankId);
-      await updateDoc(bankRef, {
-        currentBalance: increment(delta),
+      await updateDoc(doc(db, "bankAccounts", bankAccountId), {
+        currentBalance: increment(toNum(diffAmount)),
         updatedAt: serverTimestamp(),
       });
-      const bankTable = getDexieTable("bankAccounts");
-      if (bankTable) {
-        const acc = await bankTable.get(bankId);
-        if (acc) {
-          const newBal = toNum(acc.currentBalance) + delta;
-          const updated = { ...acc, currentBalance: newBal, updatedAt: new Date().toISOString() };
-          await bankTable.put(updated).catch(() => {});
-          notifyDexieMutated("bankAccounts", "update", updated, bankId);
+      await adjustBankBalanceFree(bankAccountId, diffAmount);
+    } catch (e) {
+      console.error("adjustBankBalancePro error:", e);
+    }
+  };
+
+  const syncExpenseToCashFree = async (
+    expenseData,
+    expenseId,
+    action = "add",
+    oldExpense = null
+  ) => {
+    try {
+      const cashTable = getDexieTable("cashTransactions");
+
+      if (action === "add") {
+        if (expenseData.paymentMethod === "cash") {
+          const cashTx = {
+            ...buildCashTxFromExpense(expenseData, expenseId, false),
+            id: `ctx_exp_${expenseId}`,
+            uid: user.uid,
+            userId: user.uid,
+            createdAt: new Date().toISOString(),
+          };
+          if (cashTable) await cashTable.put(cashTx);
+          notifyDexieMutated("cashTransactions", "add", cashTx, cashTx.id);
+        }
+      } else if (action === "update") {
+        const wasCash = oldExpense?.paymentMethod === "cash";
+        const isCash = expenseData.paymentMethod === "cash";
+
+        if (wasCash && isCash) {
+          const cashTx = {
+            ...buildCashTxFromExpense(expenseData, expenseId, true),
+            id: `ctx_exp_${expenseId}`,
+            uid: user.uid,
+            userId: user.uid,
+            updatedAt: new Date().toISOString(),
+          };
+          if (cashTable) await cashTable.put(cashTx);
+          notifyDexieMutated("cashTransactions", "update", cashTx, cashTx.id);
+        } else if (wasCash && !isCash) {
+          if (cashTable) await cashTable.delete(`ctx_exp_${expenseId}`);
+          notifyDexieMutated(
+            "cashTransactions",
+            "delete",
+            null,
+            `ctx_exp_${expenseId}`
+          );
+        } else if (!wasCash && isCash) {
+          const cashTx = {
+            ...buildCashTxFromExpense(expenseData, expenseId, false),
+            id: `ctx_exp_${expenseId}`,
+            uid: user.uid,
+            userId: user.uid,
+            createdAt: new Date().toISOString(),
+          };
+          if (cashTable) await cashTable.put(cashTx);
+          notifyDexieMutated("cashTransactions", "add", cashTx, cashTx.id);
+        }
+      } else if (action === "delete") {
+        if (oldExpense?.paymentMethod === "cash") {
+          if (cashTable) await cashTable.delete(`ctx_exp_${expenseId}`);
+          notifyDexieMutated(
+            "cashTransactions",
+            "delete",
+            null,
+            `ctx_exp_${expenseId}`
+          );
+        }
+      }
+
+      // Bank account balance adjustment
+      if (
+        action === "add" &&
+        expenseData.bankAccountId &&
+        expenseData.paymentMethod !== "cash"
+      ) {
+        await adjustBankBalanceFree(
+          expenseData.bankAccountId,
+          -toNum(expenseData.amount)
+        );
+      } else if (
+        action === "delete" &&
+        oldExpense?.bankAccountId &&
+        oldExpense?.paymentMethod !== "cash"
+      ) {
+        await adjustBankBalanceFree(
+          oldExpense.bankAccountId,
+          toNum(oldExpense.amount)
+        );
+      } else if (action === "update") {
+        const oldNeedsBank =
+          oldExpense?.paymentMethod !== "cash" && oldExpense?.bankAccountId;
+        const newNeedsBank =
+          expenseData.paymentMethod !== "cash" && expenseData.bankAccountId;
+
+        if (
+          oldNeedsBank &&
+          newNeedsBank &&
+          oldExpense.bankAccountId === expenseData.bankAccountId
+        ) {
+          const diff = toNum(oldExpense.amount) - toNum(expenseData.amount);
+          if (diff !== 0)
+            await adjustBankBalanceFree(expenseData.bankAccountId, diff);
+        } else {
+          if (oldNeedsBank)
+            await adjustBankBalanceFree(
+              oldExpense.bankAccountId,
+              toNum(oldExpense.amount)
+            );
+          if (newNeedsBank)
+            await adjustBankBalanceFree(
+              expenseData.bankAccountId,
+              -toNum(expenseData.amount)
+            );
         }
       }
     } catch (e) {
-      console.warn("adjustBankBalancePro error:", e);
+      console.error("syncExpenseToCashFree error:", e);
     }
   };
 
-  // ═══════════════════════════════════════════════════════════
-  // CASH SYNC HELPERS (Free vs Pro)
-  // ═══════════════════════════════════════════════════════════
-  const syncExpenseToCashFree = async (expData, expId, action = "add", oldExp = null) => {
-    if (!user) return;
-    const cashTable = getDexieTable("cashTransactions");
-    const bankInfo = expData?.bankAccountId
-      ? bankAccounts.find((a) => a.id === expData.bankAccountId) || null
-      : null;
-
+  const syncExpenseToCashPro = async (
+    expenseData,
+    expenseId,
+    action = "add",
+    oldExpense = null
+  ) => {
     try {
-      if (action === "add") {
-        const txData = buildCashTxFromExpense(expData, expId, user.email, bankInfo);
-        txData.uid = user.uid;
-        txData.userId = user.uid;
-        const txId = `ctx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        const newTx = { ...txData, id: txId, createdAt: new Date().toISOString() };
-        if (cashTable) {
-          await cashTable.put(newTx);
-        }
-        notifyDexieMutated("cashTransactions", "add", newTx, txId);
+      const qCash = query(
+        collection(db, "cashTransactions"),
+        where("userId", "==", user.uid),
+        where("reference", "==", expenseId)
+      );
+      const snap = await getDocs(qCash);
 
-        if (expData?.bankAccountId) {
-          await adjustBankBalanceFree(expData.bankAccountId, -toNum(expData.amount));
-        }
-      } else if (action === "update") {
-        if (cashTable) {
-          const allTx = await cashTable.toArray();
-          const existingTx = allTx.find(
-            (tx) => tx.expenseId === expId && tx.source === "expense"
-          );
-          const txData = buildCashTxFromExpense(expData, expId, user.email, bankInfo);
-          txData.uid = user.uid;
-          txData.userId = user.uid;
-          const txId = existingTx ? existingTx.id : `ctx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-          const updatedTx = {
-            ...existingTx,
-            ...txData,
-            id: txId,
-            updatedAt: new Date().toISOString(),
+      if (action === "add") {
+        if (expenseData.paymentMethod === "cash") {
+          const cashTx = {
+            ...buildCashTxFromExpense(expenseData, expenseId, false),
+            userId: user.uid,
+            uid: user.uid,
+            createdAt: serverTimestamp(),
           };
-          await cashTable.put(updatedTx);
-          notifyDexieMutated("cashTransactions", existingTx ? "update" : "add", updatedTx, txId);
-        }
-
-        const oldBankId = oldExp?.bankAccountId;
-        const newBankId = expData?.bankAccountId;
-        const oldAmount = toNum(oldExp?.amount);
-        const newAmount = toNum(expData?.amount);
-
-        if (oldBankId === newBankId && newBankId) {
-          const diff = newAmount - oldAmount;
-          if (diff !== 0) {
-            await adjustBankBalanceFree(newBankId, -diff);
-          }
-        } else {
-          if (oldBankId) await adjustBankBalanceFree(oldBankId, oldAmount);
-          if (newBankId) await adjustBankBalanceFree(newBankId, -newAmount);
-        }
-      } else if (action === "delete") {
-        if (cashTable) {
-          const allTx = await cashTable.toArray();
-          const existingTxList = allTx.filter(
-            (tx) => tx.expenseId === expId && tx.source === "expense"
-          );
-          for (const tx of existingTxList) {
-            await cashTable.delete(tx.id);
-            notifyDexieMutated("cashTransactions", "delete", null, tx.id);
-          }
-        }
-
-        if (oldExp?.bankAccountId) {
-          await adjustBankBalanceFree(oldExp.bankAccountId, toNum(oldExp.amount));
-        }
-      }
-    } catch (err) {
-      console.warn(`Free Cash sync [${action}]:`, err.message);
-    }
-  };
-
-  const syncExpenseToCashPro = async (expData, expId, action = "add", oldExp = null) => {
-    if (!cashTxCollection || !user) return;
-    const bankInfo = expData?.bankAccountId
-      ? bankAccounts.find((a) => a.id === expData.bankAccountId) || null
-      : null;
-    const cashTable = getDexieTable("cashTransactions");
-
-    try {
-      if (action === "add") {
-        const txPayload = buildCashTxFromExpense(expData, expId, user.email, bankInfo);
-        txPayload.uid = user.uid;
-        txPayload.userId = user.uid;
-        const docRef = await addDoc(collection(db, cashTxCollection), txPayload);
-
-        if (cashTable) {
-          const localTx = { ...txPayload, id: docRef.id, createdAt: new Date().toISOString() };
-          await cashTable.put(localTx).catch(() => {});
-          notifyDexieMutated("cashTransactions", "add", localTx, docRef.id);
-        }
-
-        if (expData?.bankAccountId) {
-          await adjustBankBalancePro(expData.bankAccountId, -toNum(expData.amount));
+          await addDoc(collection(db, "cashTransactions"), cashTx);
         }
       } else if (action === "update") {
-        const q = query(
-          collection(db, cashTxCollection),
-          where("expenseId", "==", expId),
-          where("source", "==", "expense")
-        );
-        const snap = await getDocs(q);
-        const txData = buildCashTxFromExpense(expData, expId, user.email, bankInfo);
-        txData.uid = user.uid;
-        txData.userId = user.uid;
-        delete txData.createdAt;
-        txData.updatedAt = Timestamp.now();
+        const wasCash = oldExpense?.paymentMethod === "cash";
+        const isCash = expenseData.paymentMethod === "cash";
 
-        let targetId = null;
-        if (!snap.empty) {
-          targetId = snap.docs[0].id;
-          await updateDoc(doc(db, cashTxCollection, targetId), txData);
-        } else {
-          const ref = await addDoc(collection(db, cashTxCollection), {
-            ...txData,
-            createdAt: Timestamp.now(),
-          });
-          targetId = ref.id;
-        }
-
-        if (cashTable && targetId) {
-          const localTx = { ...txData, id: targetId, updatedAt: new Date().toISOString() };
-          await cashTable.put(localTx).catch(() => {});
-          notifyDexieMutated("cashTransactions", "update", localTx, targetId);
-        }
-
-        const oldBankId = oldExp?.bankAccountId;
-        const newBankId = expData?.bankAccountId;
-        const oldAmount = toNum(oldExp?.amount);
-        const newAmount = toNum(expData?.amount);
-
-        if (oldBankId === newBankId && newBankId) {
-          const diff = newAmount - oldAmount;
-          if (diff !== 0) {
-            await adjustBankBalancePro(newBankId, -diff);
+        if (wasCash && isCash) {
+          if (!snap.empty) {
+            const cashDoc = snap.docs[0];
+            await updateDoc(
+              doc(db, "cashTransactions", cashDoc.id),
+              buildCashTxFromExpense(expenseData, expenseId, true)
+            );
+          } else {
+            await addDoc(collection(db, "cashTransactions"), {
+              ...buildCashTxFromExpense(expenseData, expenseId, false),
+              userId: user.uid,
+              uid: user.uid,
+              createdAt: serverTimestamp(),
+            });
           }
-        } else {
-          if (oldBankId) await adjustBankBalancePro(oldBankId, oldAmount);
-          if (newBankId) await adjustBankBalancePro(newBankId, -newAmount);
+        } else if (wasCash && !isCash) {
+          for (const d of snap.docs) {
+            await deleteDoc(doc(db, "cashTransactions", d.id));
+          }
+        } else if (!wasCash && isCash) {
+          await addDoc(collection(db, "cashTransactions"), {
+            ...buildCashTxFromExpense(expenseData, expenseId, false),
+            userId: user.uid,
+            uid: user.uid,
+            createdAt: serverTimestamp(),
+          });
         }
       } else if (action === "delete") {
-        const q = query(
-          collection(db, cashTxCollection),
-          where("expenseId", "==", expId),
-          where("source", "==", "expense")
-        );
-        const snap = await getDocs(q);
-        await Promise.all(
-          snap.docs.map((d) => deleteDoc(doc(db, cashTxCollection, d.id)))
-        );
-
-        if (cashTable) {
-          snap.docs.forEach((d) => {
-            cashTable.delete(d.id).catch(() => {});
-            notifyDexieMutated("cashTransactions", "delete", null, d.id);
-          });
-        }
-
-        if (oldExp?.bankAccountId) {
-          await adjustBankBalancePro(oldExp.bankAccountId, toNum(oldExp.amount));
+        for (const d of snap.docs) {
+          await deleteDoc(doc(db, "cashTransactions", d.id));
         }
       }
-    } catch (err) {
-      console.warn(`Pro Cash sync [${action}]:`, err.message);
+
+      // Bank account balance adjustment for Pro
+      if (
+        action === "add" &&
+        expenseData.bankAccountId &&
+        expenseData.paymentMethod !== "cash"
+      ) {
+        await adjustBankBalancePro(
+          expenseData.bankAccountId,
+          -toNum(expenseData.amount)
+        );
+      } else if (
+        action === "delete" &&
+        oldExpense?.bankAccountId &&
+        oldExpense?.paymentMethod !== "cash"
+      ) {
+        await adjustBankBalancePro(
+          oldExpense.bankAccountId,
+          toNum(oldExpense.amount)
+        );
+      } else if (action === "update") {
+        const oldNeedsBank =
+          oldExpense?.paymentMethod !== "cash" && oldExpense?.bankAccountId;
+        const newNeedsBank =
+          expenseData.paymentMethod !== "cash" && expenseData.bankAccountId;
+
+        if (
+          oldNeedsBank &&
+          newNeedsBank &&
+          oldExpense.bankAccountId === expenseData.bankAccountId
+        ) {
+          const diff = toNum(oldExpense.amount) - toNum(expenseData.amount);
+          if (diff !== 0)
+            await adjustBankBalancePro(expenseData.bankAccountId, diff);
+        } else {
+          if (oldNeedsBank)
+            await adjustBankBalancePro(
+              oldExpense.bankAccountId,
+              toNum(oldExpense.amount)
+            );
+          if (newNeedsBank)
+            await adjustBankBalancePro(
+              expenseData.bankAccountId,
+              -toNum(expenseData.amount)
+            );
+        }
+      }
+    } catch (e) {
+      console.error("syncExpenseToCashPro error:", e);
     }
   };
 
@@ -1452,331 +1371,199 @@ function ExpenseManager({ lang = "si" }) {
   // FIX OLD TIMES
   // ═══════════════════════════════════════════════════════════
   const handleFixOldTimes = async () => {
-    if (!user) return;
-    if (
-      !window.confirm(
-        lang === "si"
-          ? "පැරණි cashTransaction records වල time නිවැරදි කරන්නද?"
-          : "Fix time in old cashTransaction records?"
-      )
-    )
+    if (!expenses.length) {
+      showToast(`ℹ️ ${t.noTimesToFix}`);
       return;
+    }
     setFixing(true);
-    let fixedCount = 0;
+    let count = 0;
     try {
-      if (!isProUser) {
-        const expTable = getDexieTable("expenses");
-        const cashTable = getDexieTable("cashTransactions");
-        if (!expTable || !cashTable) {
-          showToast(`ℹ️ ${t.noFixNeeded}`);
-          setFixing(false);
-          return;
-        }
+      for (const exp of expenses) {
+        const hasValidTime = normalizeHHMM(exp.time);
+        const hasValidDate = exp.date && /^\d{4}-\d{2}-\d{2}$/.test(exp.date);
+        const hasTimestamp = !!exp.expenseTimestamp;
 
-        const expList = filterByUid(await expTable.toArray(), user.uid);
-        const expMap = {};
-        expList.forEach((e) => {
-          const cd = e.date || todayISO();
-          const ct = normalizeHHMM(e.time) || nowHHMM();
-          expMap[e.id] = {
-            date: cd,
-            time: ct,
-            timestamp: e.expenseTimestamp || localTimestampFromInputs(cd, ct),
-          };
-        });
+        if (!hasValidTime || !hasValidDate || !hasTimestamp) {
+          const d = getExpenseEventDate(exp);
+          const tm = getExpenseEventTime(exp);
+          const ts = localTimestampFromInputs(d, tm);
+          const patch = { date: d, time: tm, expenseTimestamp: ts };
 
-        const cashList = filterByUid(await cashTable.toArray(), user.uid).filter(
-          (c) => c.source === "expense"
-        );
-
-        if (!cashList.length) {
-          showToast(`ℹ️ ${t.noFixNeeded}`);
-          setFixing(false);
-          return;
-        }
-
-        for (const c of cashList) {
-          const eid = c.expenseId;
-          if (!eid || !expMap[eid]) continue;
-          if (c.date === expMap[eid].date && c.time === expMap[eid].time) continue;
-          const updated = {
-            ...c,
-            date: expMap[eid].date,
-            time: expMap[eid].time,
-            timestamp: expMap[eid].timestamp,
-            updatedAt: new Date().toISOString(),
-          };
-          await cashTable.put(updated);
-          notifyDexieMutated("cashTransactions", "update", updated, c.id);
-          fixedCount++;
-        }
-      } else {
-        const expSnap = await getDocs(
-          query(collection(db, "expenses"), where("uid", "==", user.uid))
-        );
-        const expMap = {};
-        expSnap.docs.forEach((d) => {
-          const e = d.data();
-          const cd = e.date || todayISO();
-          const ct = normalizeHHMM(e.time) || nowHHMM();
-          expMap[d.id] = {
-            date: cd,
-            time: ct,
-            timestamp: e.expenseTimestamp || localTimestampFromInputs(cd, ct),
-          };
-        });
-
-        const cashSnap = await getDocs(
-          query(collection(db, cashTxCollection), where("source", "==", "expense"))
-        );
-        if (cashSnap.empty) {
-          showToast(`ℹ️ ${t.noFixNeeded}`);
-          setFixing(false);
-          return;
-        }
-        for (const cd of cashSnap.docs) {
-          const data = cd.data();
-          const eid = data.expenseId;
-          if (!eid || !expMap[eid]) continue;
-          if (data.date === expMap[eid].date && data.time === expMap[eid].time) continue;
-          await updateDoc(doc(db, cashTxCollection, cd.id), {
-            date: expMap[eid].date,
-            time: expMap[eid].time,
-            timestamp: expMap[eid].timestamp,
-            updatedAt: Timestamp.now(),
-          });
-          fixedCount++;
+          if (!isProUser) {
+            const expTable = getDexieTable("expenses");
+            if (expTable) {
+              await expTable.update(exp.id, patch);
+              notifyDexieMutated("expenses", "update", { ...exp, ...patch }, exp.id);
+            }
+          } else {
+            await updateDoc(doc(db, "expenses", exp.id), {
+              ...patch,
+              updatedAt: serverTimestamp(),
+            });
+            const expTable = getDexieTable("expenses");
+            if (expTable) await expTable.update(exp.id, patch).catch(() => {});
+          }
+          count++;
         }
       }
-
-      showToast(
-        fixedCount > 0
-          ? `✅ ${t.fixComplete} ${fixedCount} ${t.fixedCount}`
-          : `ℹ️ ${t.noFixNeeded}`
-      );
+      if (count > 0) {
+        showToast(`✅ ${t.timesFixed} (${count})`);
+      } else {
+        showToast(`ℹ️ ${t.noTimesToFix}`);
+      }
     } catch (e) {
       showToast(`❌ ${e.message}`);
+    } finally {
+      setFixing(false);
     }
-    setFixing(false);
   };
 
-  // ═══════════════════════════════════════════════════════════
-  // HELPERS
-  // ═══════════════════════════════════════════════════════════
-  const getCatInfo = useCallback(
-    (n) =>
-      categories.find((c) => c.name === n) || {
-        name: n,
-        icon: "📋",
-        color: "#94a3b8",
-      },
-    [categories]
-  );
+  const getCatInfo = (catName) => {
+    const f = categories.find((c) => c.name === catName);
+    if (f) return f;
+    return {
+      name: catName || t.noCategory,
+      icon: "📋",
+      color: "#94a3b8",
+    };
+  };
 
   const getBankAccountLabel = useCallback(
-    (bid) => {
-      if (!bid) return "";
-      const a = bankAccounts.find((b) => b.id === bid);
-      return a
-        ? `${a.bankName || ""}${
-            a.accountName ? ` - ${a.accountName}` : ""
-          }`
-        : "";
+    (accId) => {
+      if (!accId) return "";
+      const acc = bankAccounts.find((b) => b.id === accId);
+      if (!acc) return "Bank Account";
+      const bName = (acc.bankName || "").split("(")[0].trim();
+      const aName = acc.accountName ? ` - ${acc.accountName}` : "";
+      return `${bName}${aName}`;
     },
     [bankAccounts]
   );
 
-  // ═══════════════════════════════════════════════════════════
-  // CATEGORY CRUD
-  // ═══════════════════════════════════════════════════════════
+  // Category modal
   const handleAddCategory = async () => {
-    if (!newCatName.trim() || !user) return;
-    try {
-      if (!isProUser) {
-        const catTable = getDexieTable("expenseCategories");
-        const newCatId = `cat_${Date.now()}`;
-        const newCat = {
-          id: newCatId,
-          uid: user.uid,
-          userId: user.uid,
-          name: newCatName.trim(),
-          icon: "📋",
-          color: "#64748b",
-          createdAt: new Date().toISOString(),
-        };
-        if (catTable) await catTable.put(newCat);
-        notifyDexieMutated("expenseCategories", "add", newCat, newCatId);
-        setCategories((p) => [...p, { ...newCat, isCustom: true }]);
-      } else {
-        const ref = await addDoc(collection(db, "expenseCategories"), {
-          uid: user.uid,
-          userId: user.uid,
-          name: newCatName.trim(),
-          icon: "📋",
-          color: "#64748b",
-          createdAt: serverTimestamp(),
-        });
-        const catTable = getDexieTable("expenseCategories");
-        if (catTable) {
-          const localCat = {
-            id: ref.id,
-            uid: user.uid,
-            userId: user.uid,
-            name: newCatName.trim(),
-            icon: "📋",
-            color: "#64748b",
-            createdAt: new Date().toISOString(),
-          };
-          await catTable.put(localCat).catch(() => {});
-          notifyDexieMutated("expenseCategories", "add", localCat, ref.id);
-        }
-      }
-      setNewCatName("");
-      showToast(`✅ ${t.catAdded}`);
-    } catch (e) {
-      showToast(`❌ ${e.message}`);
+    if (!newCatName.trim()) return;
+    const newId = `cat_${Date.now()}`;
+    const newCat = {
+      id: newId,
+      name: newCatName.trim(),
+      icon: "🏷️",
+      color: `#${Math.floor(Math.random() * 16777215)
+        .toString(16)
+        .padStart(6, "0")}`,
+      isCustom: true,
+      userId: user.uid,
+      uid: user.uid,
+    };
+    const upd = [...categories, newCat];
+    setCategories(upd);
+    setNewCatName("");
+
+    if (!isProUser) {
+      const catTable = getDexieTable("expenseCategories");
+      if (catTable) await catTable.put(newCat);
+      notifyDexieMutated("expenseCategories", "add", newCat, newId);
+      localStorage.setItem(`exp_cats_${user.uid}`, JSON.stringify(upd));
+    } else {
+      await addDoc(collection(db, "expenseCategories"), {
+        ...newCat,
+        createdAt: serverTimestamp(),
+      });
     }
   };
 
-  const handleDeleteCategory = async (id) => {
-    if (!window.confirm(t.confirmDeleteCat)) return;
-    try {
-      if (!isProUser) {
-        const catTable = getDexieTable("expenseCategories");
-        if (catTable) await catTable.delete(id);
-        notifyDexieMutated("expenseCategories", "delete", null, id);
-        setCategories((p) => p.filter((c) => c.id !== id));
-      } else {
-        await deleteDoc(doc(db, "expenseCategories", id));
-        const catTable = getDexieTable("expenseCategories");
-        if (catTable) await catTable.delete(id).catch(() => {});
-        notifyDexieMutated("expenseCategories", "delete", null, id);
-      }
-      showToast(`✅ ${t.catDeleted}`);
-    } catch (e) {
-      showToast(`❌ ${e.message}`);
+  const handleDeleteCategory = async (catId) => {
+    const upd = categories.filter((c) => c.id !== catId);
+    setCategories(upd);
+    if (!isProUser) {
+      const catTable = getDexieTable("expenseCategories");
+      if (catTable) await catTable.delete(catId);
+      notifyDexieMutated("expenseCategories", "delete", null, catId);
+      localStorage.setItem(`exp_cats_${user.uid}`, JSON.stringify(upd));
+    } else {
+      await deleteDoc(doc(db, "expenseCategories", catId));
     }
   };
 
-  // ═══════════════════════════════════════════════════════════
-  // RECEIPT
-  // ═══════════════════════════════════════════════════════════
+  // Receipt image
   const handleReceipt = async (e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    if (f.size > 5 * 1024 * 1024) {
-      showToast(`⚠️ ${t.imgTooBig}`);
-      return;
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const c = await compressImage(file);
+      setFormData((p) => ({ ...p, receipt: c }));
+    } catch {
+      showToast("❌ Image error");
     }
-    const c = await compressImage(f, 400, 0.6);
-    if (c) setFormData((p) => ({ ...p, receipt: c }));
-    else showToast(`❌ ${t.imgError}`);
-    if (fileRef.current) fileRef.current.value = "";
   };
 
-  // ═══════════════════════════════════════════════════════════
-  // SUPPLIER PICKER
-  // ═══════════════════════════════════════════════════════════
+  // Supplier Picker
   const openSupplierPicker = () => {
     setSupplierSearch("");
     setShowNewSupplierBox(false);
-    setNewSupplier({ name: "", companyName: "", phone: "" });
     setShowSupplierModal(true);
   };
 
   const handleSelectSupplier = (sup) => {
     setFormData((p) => ({
       ...p,
-      expenseBy: sup?.name || "",
-      expenseBySupplierId: sup?.id || "",
+      expenseBy: sup.name || sup.companyName || "",
+      expenseBySupplierId: sup.id || "",
     }));
     setShowSupplierModal(false);
   };
 
-  const handleClearSupplier = () =>
+  const handleClearSupplier = () => {
     setFormData((p) => ({
       ...p,
       expenseBy: "",
       expenseBySupplierId: "",
     }));
+  };
 
   const handleCreateSupplier = async () => {
-    if (!user) return;
     if (!newSupplier.name.trim()) {
-      showToast(`⚠️ ${t.supplierRequired}`);
+      showToast("⚠️ Supplier name required");
       return;
     }
     setCreatingSupplier(true);
     try {
+      const supData = {
+        name: newSupplier.name.trim(),
+        companyName: newSupplier.companyName.trim(),
+        phone: newSupplier.phone.trim(),
+        userId: user.uid,
+        uid: user.uid,
+        currentBalance: 0,
+      };
+
       if (!isProUser) {
-        const supTable = getDexieTable("suppliers");
-        const newSupId = `sup_${Date.now()}`;
-        const payload = {
-          id: newSupId,
-          uid: user.uid,
-          userId: user.uid,
-          name: newSupplier.name.trim(),
-          companyName: newSupplier.companyName.trim(),
-          phone: newSupplier.phone.trim(),
-          email: "",
-          city: "",
-          address: "",
-          openingBalance: 0,
-          balance: 0,
-          currentBalance: 0,
+        const newId = `sup_${Date.now()}`;
+        const docWithId = {
+          ...supData,
+          id: newId,
           createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
         };
-        if (supTable) await supTable.put(payload);
-        notifyDexieMutated("suppliers", "add", payload, newSupId);
-        setSuppliers((prev) =>
-          [...prev, payload].sort((a, b) =>
-            (a.name || "").localeCompare(b.name || "")
-          )
-        );
-        setFormData((p) => ({
-          ...p,
-          expenseBy: payload.name,
-          expenseBySupplierId: newSupId,
-        }));
-      } else {
-        const payload = {
-          uid: user.uid,
-          userId: user.uid,
-          name: newSupplier.name.trim(),
-          companyName: newSupplier.companyName.trim(),
-          phone: newSupplier.phone.trim(),
-          email: "",
-          city: "",
-          address: "",
-          openingBalance: 0,
-          balance: 0,
-          currentBalance: 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        const ref = await addDoc(collection(db, "suppliers"), payload);
         const supTable = getDexieTable("suppliers");
-        if (supTable) {
-          const localSup = {
-            ...payload,
-            id: ref.id,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          };
-          await supTable.put(localSup).catch(() => {});
-          notifyDexieMutated("suppliers", "add", localSup, ref.id);
-        }
-        setFormData((p) => ({
-          ...p,
-          expenseBy: payload.name,
-          expenseBySupplierId: ref.id,
-        }));
+        if (supTable) await supTable.put(docWithId);
+        notifyDexieMutated("suppliers", "add", docWithId, newId);
+        setSuppliers((p) => [docWithId, ...p]);
+        handleSelectSupplier(docWithId);
+      } else {
+        const ref = await addDoc(collection(db, "suppliers"), {
+          ...supData,
+          createdAt: serverTimestamp(),
+        });
+        const docWithId = { ...supData, id: ref.id };
+        const supTable = getDexieTable("suppliers");
+        if (supTable) await supTable.put(docWithId).catch(() => {});
+        notifyDexieMutated("suppliers", "add", docWithId, ref.id);
+        setSuppliers((p) => [docWithId, ...p]);
+        handleSelectSupplier(docWithId);
       }
 
-      setShowSupplierModal(false);
-      setShowNewSupplierBox(false);
       setNewSupplier({ name: "", companyName: "", phone: "" });
+      setShowNewSupplierBox(false);
       showToast(`✅ ${t.supplierSaved}`);
     } catch (e) {
       showToast(`❌ ${e.message}`);
@@ -1785,51 +1572,44 @@ function ExpenseManager({ lang = "si" }) {
     }
   };
 
-  // ═══════════════════════════════════════════════════════════
-  // EXPENSE ITEMS
-  // ═══════════════════════════════════════════════════════════
-  const addExpenseItemRow = () =>
+  // Expense item rows
+  const addExpenseItemRow = () => {
     setFormData((p) => ({
       ...p,
-      expenseItems: [
-        ...(p.expenseItems || []),
-        createEmptyExpenseItem(),
-      ],
+      expenseItems: [...(p.expenseItems || []), createEmptyExpenseItem()],
     }));
+  };
 
-  const removeExpenseItemRow = (i) =>
+  const removeExpenseItemRow = (idx) => {
     setFormData((p) => ({
       ...p,
-      expenseItems: (p.expenseItems || []).filter((_, j) => j !== i),
+      expenseItems: (p.expenseItems || []).filter((_, i) => i !== idx),
     }));
+  };
 
-  const updateExpenseItemRow = (i, patch) =>
+  const updateExpenseItemRow = (idx, patch) => {
     setFormData((p) => ({
       ...p,
-      expenseItems: (p.expenseItems || []).map((r, j) =>
-        j === i ? { ...r, ...patch } : r
+      expenseItems: (p.expenseItems || []).map((row, i) =>
+        i === idx ? { ...row, ...patch } : row
       ),
     }));
+  };
 
   const handleSelectInventoryItem = (idx, item) => {
-    if (!item) {
-      updateExpenseItemRow(idx, {
-        itemId: "",
-        itemName: "",
-        unit: "",
-        itemImage: "",
-      });
-      return;
-    }
+    if (!item) return;
+    const bestPrice =
+      toNum(item.costPrice) ||
+      toNum(item.buyingPrice) ||
+      toNum(item.purchasePrice) ||
+      toNum(item.sellingPrice) ||
+      "";
     const img = getItemImageUrl(item);
     updateExpenseItemRow(idx, {
-      itemId: item.id,
-      itemName: item.name || "",
-      unitPrice:
-        item.buyingPrice !== undefined && item.buyingPrice !== null
-          ? String(item.buyingPrice)
-          : "",
-      unit: item.uomName || "",
+      itemId: item.id || "",
+      itemName: item.name || item.itemName || "",
+      unitPrice: bestPrice ? String(bestPrice) : "",
+      unit: item.unit || "",
       itemImage: img || "",
     });
   };
@@ -1877,6 +1657,10 @@ function ExpenseManager({ lang = "si" }) {
   // SAVE
   // ═══════════════════════════════════════════════════════════
   const handleSave = async () => {
+    if (!user) {
+      showToast("⚠️ User not authenticated");
+      return;
+    }
     if (!formData.category) {
       showToast(`⚠️ ${t.categoryRequired}`);
       return;
@@ -1892,6 +1676,7 @@ function ExpenseManager({ lang = "si" }) {
       showToast(`⚠️ ${t.bankRequired}`);
       return;
     }
+
     setSaving(true);
     try {
       const cleanItems = normalizedExpenseItems;
@@ -1901,6 +1686,7 @@ function ExpenseManager({ lang = "si" }) {
         !formData.description && cleanItems.length
           ? summarizeExpenseItems(cleanItems, 5)
           : formData.description || "";
+
       const baseData = {
         uid: user.uid,
         userId: user.uid,
@@ -1943,7 +1729,9 @@ function ExpenseManager({ lang = "si" }) {
           );
           showToast(`✅ ${t.updated}`);
         } else {
-          const newId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const newId = `exp_${Date.now()}_${Math.random()
+            .toString(36)
+            .slice(2, 7)}`;
           const newDoc = {
             ...baseData,
             id: newId,
@@ -2032,7 +1820,9 @@ function ExpenseManager({ lang = "si" }) {
 
       if (!isProUser) {
         const expTable = getDexieTable("expenses");
-        const newId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const newId = `exp_${Date.now()}_${Math.random()
+          .toString(36)
+          .slice(2, 7)}`;
         const newDoc = {
           ...baseData,
           id: newId,
@@ -2095,26 +1885,21 @@ function ExpenseManager({ lang = "si" }) {
     let res = expenses.filter((exp) => {
       const ed = getExpenseEventDate(exp);
       const em = getExpenseEventMs(exp);
+
       if (dateFilter === "custom") {
         if (customFrom && ed < customFrom) return false;
         if (customTo && ed > customTo) return false;
       } else if (dateFilter !== "allTime") {
-        if (
-          em < rangeStart(dateFilter) ||
-          em > rangeEnd(dateFilter)
-        )
+        if (em < rangeStart(dateFilter) || em > rangeEnd(dateFilter))
           return false;
       }
-      if (
-        categoryFilter !== "all" &&
-        exp.category !== categoryFilter
-      )
+
+      if (categoryFilter !== "all" && exp.category !== categoryFilter)
         return false;
-      if (
-        paymentFilter !== "all" &&
-        exp.paymentMethod !== paymentFilter
-      )
+
+      if (paymentFilter !== "all" && exp.paymentMethod !== paymentFilter)
         return false;
+
       if (searchTerm) {
         const s = searchTerm.toLowerCase();
         const ih = (exp.expenseItems || [])
@@ -2135,31 +1920,24 @@ function ExpenseManager({ lang = "si" }) {
           .toLowerCase();
         if (!hay.includes(s)) return false;
       }
+
       return true;
     });
+
     switch (sortBy) {
       case "oldest":
-        res.sort(
-          (a, b) =>
-            getExpenseEventMs(a) - getExpenseEventMs(b)
-        );
+        res.sort((a, b) => getExpenseEventMs(a) - getExpenseEventMs(b));
         break;
       case "highest":
-        res.sort(
-          (a, b) => toNum(b.amount) - toNum(a.amount)
-        );
+        res.sort((a, b) => toNum(b.amount) - toNum(a.amount));
         break;
       case "lowest":
-        res.sort(
-          (a, b) => toNum(a.amount) - toNum(b.amount)
-        );
+        res.sort((a, b) => toNum(a.amount) - toNum(b.amount));
         break;
       default:
-        res.sort(
-          (a, b) =>
-            getExpenseEventMs(b) - getExpenseEventMs(a)
-        );
+        res.sort((a, b) => getExpenseEventMs(b) - getExpenseEventMs(a));
     }
+
     return res;
   }, [
     expenses,
@@ -2177,20 +1955,14 @@ function ExpenseManager({ lang = "si" }) {
   // STATS
   // ═══════════════════════════════════════════════════════════
   const stats = useMemo(() => {
-    const total = filtered.reduce(
-      (s, e) => s + toNum(e.amount),
-      0
-    );
+    const total = filtered.reduce((s, e) => s + toNum(e.amount), 0);
     const count = filtered.length;
     const avg = count > 0 ? total / count : 0;
     const highest =
-      count > 0
-        ? Math.max(...filtered.map((e) => toNum(e.amount)))
-        : 0;
+      count > 0 ? Math.max(...filtered.map((e) => toNum(e.amount))) : 0;
     const lowest =
-      count > 0
-        ? Math.min(...filtered.map((e) => toNum(e.amount)))
-        : 0;
+      count > 0 ? Math.min(...filtered.map((e) => toNum(e.amount))) : 0;
+
     const catMap = {};
     filtered.forEach((e) => {
       const c = e.category || t.noCategory;
@@ -2201,6 +1973,7 @@ function ExpenseManager({ lang = "si" }) {
     const catBreak = Object.entries(catMap).sort(
       (a, b) => b[1].total - a[1].total
     );
+
     const payMap = {};
     filtered.forEach((e) => {
       const p = e.paymentMethod || "cash";
@@ -2211,11 +1984,11 @@ function ExpenseManager({ lang = "si" }) {
     const payBreak = Object.entries(payMap).sort(
       (a, b) => b[1].total - a[1].total
     );
+
     const bankMap = {};
     filtered.forEach((e) => {
       if (e.bankAccountId) {
-        const l =
-          getBankAccountLabel(e.bankAccountId) || "Unknown";
+        const l = getBankAccountLabel(e.bankAccountId) || "Unknown";
         if (!bankMap[l]) bankMap[l] = { total: 0, count: 0 };
         bankMap[l].total += toNum(e.amount);
         bankMap[l].count++;
@@ -2224,6 +1997,7 @@ function ExpenseManager({ lang = "si" }) {
     const bankBreak = Object.entries(bankMap).sort(
       (a, b) => b[1].total - a[1].total
     );
+
     const dayMap = {};
     filtered.forEach((e) => {
       const d = getExpenseEventDate(e);
@@ -2232,6 +2006,7 @@ function ExpenseManager({ lang = "si" }) {
     });
     const days = Object.keys(dayMap).length;
     const dailyAvg = days > 0 ? total / days : 0;
+
     return {
       total,
       count,
@@ -2265,11 +2040,7 @@ function ExpenseManager({ lang = "si" }) {
   ]);
 
   const usedCats = useMemo(
-    () => [
-      ...new Set(
-        expenses.map((e) => e.category).filter(Boolean)
-      ),
-    ],
+    () => [...new Set(expenses.map((e) => e.category).filter(Boolean))],
     [expenses]
   );
 
@@ -2311,9 +2082,7 @@ function ExpenseManager({ lang = "si" }) {
       summarizeExpenseItems(e.expenseItems || [], 10).replace(/,/g, ";"),
       (e.notes || "").replace(/,/g, ";"),
     ]);
-    const csv = [hdr, ...rows]
-      .map((r) => r.join(","))
-      .join("\n");
+    const csv = [hdr, ...rows].map((r) => r.join(",")).join("\n");
     const blob = new Blob(["\uFEFF" + csv], {
       type: "text/csv;charset=utf-8;",
     });
@@ -2525,8 +2294,7 @@ function ExpenseManager({ lang = "si" }) {
         <div
           style={{
             ...S.statCard,
-            background:
-              "linear-gradient(135deg,#dc2626,#ef4444)",
+            background: "linear-gradient(135deg,#dc2626,#ef4444)",
             color: "white",
           }}
         >
@@ -2555,8 +2323,7 @@ function ExpenseManager({ lang = "si" }) {
         <div
           style={{
             ...S.statCard,
-            background:
-              "linear-gradient(135deg,#7c3aed,#a855f7)",
+            background: "linear-gradient(135deg,#7c3aed,#a855f7)",
             color: "white",
           }}
         >
@@ -2585,8 +2352,7 @@ function ExpenseManager({ lang = "si" }) {
         <div
           style={{
             ...S.statCard,
-            background:
-              "linear-gradient(135deg,#059669,#10b981)",
+            background: "linear-gradient(135deg,#059669,#10b981)",
             color: "white",
           }}
         >
@@ -2652,6 +2418,7 @@ function ExpenseManager({ lang = "si" }) {
             📅 {t.customRange}
           </button>
         </div>
+
         {dateFilter === "custom" && (
           <div
             style={{
@@ -2677,6 +2444,7 @@ function ExpenseManager({ lang = "si" }) {
             />
           </div>
         )}
+
         <div style={S.filterBar}>
           <div style={S.srchWrap}>
             <span style={S.srchIco}>🔍</span>
@@ -2740,8 +2508,7 @@ function ExpenseManager({ lang = "si" }) {
         </div>
         <div style={S.actRow}>
           <span style={S.resCnt}>
-            📋 {filtered.length} {t.entries} • Rs.
-            {fmtC(stats.total)}
+            📋 {filtered.length} {t.entries} • Rs.{fmtC(stats.total)}
           </span>
           <div style={{ display: "flex", gap: 6 }}>
             <button onClick={exportCSV} style={S.expBtn}>
@@ -2771,9 +2538,7 @@ function ExpenseManager({ lang = "si" }) {
               {stats.catBreak.map(([cat, data]) => {
                 const info = getCatInfo(cat);
                 const pct =
-                  stats.total > 0
-                    ? (data.total / stats.total) * 100
-                    : 0;
+                  stats.total > 0 ? (data.total / stats.total) * 100 : 0;
                 return (
                   <div key={cat} style={{ marginBottom: 10 }}>
                     <div
@@ -2789,8 +2554,7 @@ function ExpenseManager({ lang = "si" }) {
                           fontWeight: 600,
                         }}
                       >
-                        {info.icon}{" "}
-                        {cat.split("/")[0].trim()}
+                        {info.icon} {cat.split("/")[0].trim()}
                       </span>
                       <span
                         style={{
@@ -2825,6 +2589,7 @@ function ExpenseManager({ lang = "si" }) {
               })}
             </div>
           )}
+
           {stats.payBreak.length > 0 && (
             <div style={S.card}>
               <h3 style={S.cardH}>
@@ -2833,16 +2598,16 @@ function ExpenseManager({ lang = "si" }) {
               <div
                 style={{
                   display: "grid",
-                  gridTemplateColumns:
-                    "repeat(auto-fill,minmax(160px,1fr))",
+                  gridTemplateColumns: "repeat(auto-fill,minmax(160px,1fr))",
                   gap: 10,
                 }}
               >
                 {stats.payBreak.map(([pay, data]) => {
                   const pm =
-                    paymentMethods.find(
-                      (p) => p.value === pay
-                    ) || { icon: "💵", en: pay };
+                    paymentMethods.find((p) => p.value === pay) || {
+                      icon: "💵",
+                      en: pay,
+                    };
                   return (
                     <div
                       key={pay}
@@ -2854,9 +2619,7 @@ function ExpenseManager({ lang = "si" }) {
                         textAlign: "center",
                       }}
                     >
-                      <div style={{ fontSize: 24 }}>
-                        {pm.icon}
-                      </div>
+                      <div style={{ fontSize: 24 }}>{pm.icon}</div>
                       <div
                         style={{
                           fontSize: 12,
@@ -2889,24 +2652,17 @@ function ExpenseManager({ lang = "si" }) {
               </div>
             </div>
           )}
+
           {stats.bankBreak.length > 0 && (
             <div style={S.card}>
               <h3 style={S.cardH}>
-                🏦{" "}
-                {lang === "si"
-                  ? "බැංකු ගිණුම් අනුව"
-                  : "By Bank Account"}
+                🏦 {lang === "si" ? "බැංකු ගිණුම් අනුව" : "By Bank Account"}
               </h3>
               {stats.bankBreak.map(([bank, data]) => {
                 const pct =
-                  stats.total > 0
-                    ? (data.total / stats.total) * 100
-                    : 0;
+                  stats.total > 0 ? (data.total / stats.total) * 100 : 0;
                 return (
-                  <div
-                    key={bank}
-                    style={{ marginBottom: 10 }}
-                  >
+                  <div key={bank} style={{ marginBottom: 10 }}>
                     <div
                       style={{
                         display: "flex",
@@ -2956,9 +2712,7 @@ function ExpenseManager({ lang = "si" }) {
           {!filtered.length ? (
             <div style={S.empty}>
               <span style={{ fontSize: 56 }}>📭</span>
-              <p style={{ color: "#94a3b8", marginTop: 12 }}>
-                {t.noExpenses}
-              </p>
+              <p style={{ color: "#94a3b8", marginTop: 12 }}>{t.noExpenses}</p>
               <button onClick={clearFilters} style={S.clrBtn2}>
                 {t.clearFilters}
               </button>
@@ -2979,12 +2733,12 @@ function ExpenseManager({ lang = "si" }) {
                     ? exp.expenseItems[0].itemImage ||
                       getItemImageUrl(
                         inventoryItems.find(
-                          (i) =>
-                            i.id === exp.expenseItems[0].itemId
+                          (i) => i.id === exp.expenseItems[0].itemId
                         )
                       ) ||
                       null
                     : null;
+
                 return (
                   <div
                     key={exp.id}
@@ -2996,9 +2750,7 @@ function ExpenseManager({ lang = "si" }) {
                     <div
                       style={S.expTop}
                       onClick={() =>
-                        setExpandedId(
-                          isExpanded ? null : exp.id
-                        )
+                        setExpandedId(isExpanded ? null : exp.id)
                       }
                     >
                       <div
@@ -3038,9 +2790,8 @@ function ExpenseManager({ lang = "si" }) {
                               color: "#0f172a",
                             }}
                           >
-                            {exp.category
-                              ?.split("/")[0]
-                              ?.trim() || t.noCategory}
+                            {exp.category?.split("/")[0]?.trim() ||
+                              t.noCategory}
                           </div>
                           {exp.description && (
                             <div
@@ -3074,8 +2825,7 @@ function ExpenseManager({ lang = "si" }) {
                                 background: "#f1f5f9",
                               }}
                             >
-                              {pmInfo?.icon || "💰"}{" "}
-                              {pmInfo?.en || "Cash"}
+                              {pmInfo?.icon || "💰"} {pmInfo?.en || "Cash"}
                             </span>
                             {exp.bankAccountId && (
                               <span
@@ -3083,14 +2833,10 @@ function ExpenseManager({ lang = "si" }) {
                                   ...S.tag,
                                   background: "#eff6ff",
                                   color: "#1e40af",
-                                  border:
-                                    "1px solid #bfdbfe",
+                                  border: "1px solid #bfdbfe",
                                 }}
                               >
-                                🏦{" "}
-                                {getBankAccountLabel(
-                                  exp.bankAccountId
-                                )}
+                                🏦 {getBankAccountLabel(exp.bankAccountId)}
                               </span>
                             )}
                             {exp.expenseBy && (
@@ -3099,8 +2845,7 @@ function ExpenseManager({ lang = "si" }) {
                                   ...S.tag,
                                   background: "#ecfeff",
                                   color: "#155e75",
-                                  border:
-                                    "1px solid #a5f3fc",
+                                  border: "1px solid #a5f3fc",
                                 }}
                               >
                                 👤 {exp.expenseBy}
@@ -3112,8 +2857,7 @@ function ExpenseManager({ lang = "si" }) {
                                   ...S.tag,
                                   background: "#f5f3ff",
                                   color: "#6d28d9",
-                                  border:
-                                    "1px solid #ddd6fe",
+                                  border: "1px solid #ddd6fe",
                                 }}
                               >
                                 📦 {itemCount}
@@ -3152,13 +2896,12 @@ function ExpenseManager({ lang = "si" }) {
                         </div>
                       </div>
                     </div>
+
                     {isExpanded && (
                       <div style={S.expDetail}>
                         {exp.notes && (
                           <div style={S.detailRow}>
-                            <span style={S.detailLabel}>
-                              📝 {t.notes}:
-                            </span>
+                            <span style={S.detailLabel}>📝 {t.notes}:</span>
                             <span>{exp.notes}</span>
                           </div>
                         )}
@@ -3184,12 +2927,11 @@ function ExpenseManager({ lang = "si" }) {
                               🏦 {t.bankAccount}:
                             </span>
                             <span>
-                              {getBankAccountLabel(
-                                exp.bankAccountId
-                              )}
+                              {getBankAccountLabel(exp.bankAccountId)}
                             </span>
                           </div>
                         )}
+
                         {itemCount > 0 && (
                           <div style={{ marginTop: 10 }}>
                             <div
@@ -3207,105 +2949,83 @@ function ExpenseManager({ lang = "si" }) {
                                 gap: 6,
                               }}
                             >
-                              {exp.expenseItems.map(
-                                (row, idx) => {
-                                  const rowImg =
-                                    row.itemImage ||
-                                    getItemImageUrl(
-                                      inventoryItems.find(
-                                        (i) =>
-                                          i.id === row.itemId
-                                      )
-                                    ) ||
-                                    null;
-                                  return (
+                              {exp.expenseItems.map((row, idx) => {
+                                const rowImg =
+                                  row.itemImage ||
+                                  getItemImageUrl(
+                                    inventoryItems.find(
+                                      (i) => i.id === row.itemId
+                                    )
+                                  ) ||
+                                  null;
+                                return (
+                                  <div
+                                    key={idx}
+                                    style={S.expandedItemRow}
+                                  >
+                                    <img
+                                      src={rowImg || PLACEHOLDER_IMG}
+                                      alt=""
+                                      style={S.expandedItemImg}
+                                      onError={(e) => {
+                                        e.target.onerror = null;
+                                        e.target.src = PLACEHOLDER_IMG;
+                                      }}
+                                    />
                                     <div
-                                      key={idx}
-                                      style={
-                                        S.expandedItemRow
-                                      }
+                                      style={{
+                                        flex: 1,
+                                        minWidth: 0,
+                                      }}
                                     >
-                                      <img
-                                        src={
-                                          rowImg ||
-                                          PLACEHOLDER_IMG
-                                        }
-                                        alt=""
-                                        style={
-                                          S.expandedItemImg
-                                        }
-                                        onError={(e) => {
-                                          e.target.onerror =
-                                            null;
-                                          e.target.src =
-                                            PLACEHOLDER_IMG;
-                                        }}
-                                      />
                                       <div
                                         style={{
-                                          flex: 1,
-                                          minWidth: 0,
-                                        }}
-                                      >
-                                        <div
-                                          style={{
-                                            fontWeight: 600,
-                                            fontSize: 13,
-                                            color: "#0f172a",
-                                          }}
-                                        >
-                                          {row.itemName}
-                                          {row.unit ? (
-                                            <small
-                                              style={{
-                                                color:
-                                                  "#64748b",
-                                                marginLeft: 6,
-                                              }}
-                                            >
-                                              ({row.unit})
-                                            </small>
-                                          ) : null}
-                                        </div>
-                                        <div
-                                          style={{
-                                            fontSize: 12,
-                                            color: "#64748b",
-                                          }}
-                                        >
-                                          {toNum(
-                                            row.qty || 1
-                                          )}{" "}
-                                          × Rs.
-                                          {fmtC(row.unitPrice)}
-                                        </div>
-                                      </div>
-                                      <div
-                                        style={{
-                                          fontWeight: 800,
-                                          fontSize: 14,
+                                          fontWeight: 600,
+                                          fontSize: 13,
                                           color: "#0f172a",
                                         }}
                                       >
-                                        Rs.
-                                        {fmtC(
-                                          row.lineTotal ||
-                                            toNum(
-                                              row.qty || 1
-                                            ) *
-                                              toNum(
-                                                row.unitPrice
-                                              )
-                                        )}
+                                        {row.itemName}
+                                        {row.unit ? (
+                                          <small
+                                            style={{
+                                              color: "#64748b",
+                                              marginLeft: 6,
+                                            }}
+                                          >
+                                            ({row.unit})
+                                          </small>
+                                        ) : null}
+                                      </div>
+                                      <div
+                                        style={{
+                                          fontSize: 12,
+                                          color: "#64748b",
+                                        }}
+                                      >
+                                        {toNum(row.qty || 1)} × Rs.
+                                        {fmtC(row.unitPrice)}
                                       </div>
                                     </div>
-                                  );
-                                }
-                              )}
+                                    <div
+                                      style={{
+                                        fontWeight: 800,
+                                        fontSize: 14,
+                                        color: "#0f172a",
+                                      }}
+                                    >
+                                      Rs.
+                                      {fmtC(
+                                        row.lineTotal ||
+                                          toNum(row.qty || 1) *
+                                            toNum(row.unitPrice)
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
                               <div style={S.itemsTotalBar}>
-                                <span>
-                                  📦 {t.itemsTotal}
-                                </span>
+                                <span>📦 {t.itemsTotal}</span>
                                 <span>
                                   Rs.
                                   {fmtC(
@@ -3314,12 +3034,8 @@ function ExpenseManager({ lang = "si" }) {
                                         s +
                                         toNum(
                                           r.lineTotal ||
-                                            toNum(
-                                              r.qty || 1
-                                            ) *
-                                              toNum(
-                                                r.unitPrice
-                                              )
+                                            toNum(r.qty || 1) *
+                                              toNum(r.unitPrice)
                                         ),
                                       0
                                     )
@@ -3329,6 +3045,7 @@ function ExpenseManager({ lang = "si" }) {
                             </div>
                           </div>
                         )}
+
                         <div
                           style={{
                             display: "flex",
@@ -3339,9 +3056,7 @@ function ExpenseManager({ lang = "si" }) {
                         >
                           {exp.receipt && (
                             <button
-                              onClick={() =>
-                                setViewReceipt(exp.receipt)
-                              }
+                              onClick={() => setViewReceipt(exp.receipt)}
                               style={S.actBtnBlue}
                             >
                               📷 {t.viewReceipt}
@@ -3351,23 +3066,16 @@ function ExpenseManager({ lang = "si" }) {
                             onClick={() => handleEdit(exp)}
                             style={S.actBtnBlue}
                           >
-                            ✏️{" "}
-                            {lang === "si"
-                              ? "සංස්කරණය"
-                              : "Edit"}
+                            ✏️ {lang === "si" ? "සංස්කරණය" : "Edit"}
                           </button>
                           <button
-                            onClick={() =>
-                              handleDuplicate(exp)
-                            }
+                            onClick={() => handleDuplicate(exp)}
                             style={S.actBtnGreen}
                           >
                             📋 {t.duplicateExpense}
                           </button>
                           <button
-                            onClick={() =>
-                              handleDelete(exp.id)
-                            }
+                            onClick={() => handleDelete(exp.id)}
                             style={S.actBtnRed}
                           >
                             🗑️ {t.delete}
@@ -3375,11 +3083,9 @@ function ExpenseManager({ lang = "si" }) {
                         </div>
                       </div>
                     )}
+
                     {!isExpanded && (
-                      <div
-                        style={S.expQuickAct}
-                        className="noPrint"
-                      >
+                      <div style={S.expQuickAct} className="noPrint">
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
@@ -3416,23 +3122,18 @@ function ExpenseManager({ lang = "si" }) {
                   </div>
                 );
               })}
+
               {totalPages > 1 && (
-                <div
-                  style={S.pgBar}
-                  className="noPrint"
-                >
+                <div style={S.pgBar} className="noPrint">
                   <button
-                    onClick={() =>
-                      setPage((p) => Math.max(1, p - 1))
-                    }
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
                     disabled={page === 1}
                     style={{
                       ...S.pgBtn,
                       opacity: page === 1 ? 0.4 : 1,
                     }}
                   >
-                    ◀{" "}
-                    {lang === "en" ? "Prev" : "පෙර"}
+                    ◀ {lang === "en" ? "Prev" : "පෙර"}
                   </button>
                   <span
                     style={{
@@ -3444,16 +3145,11 @@ function ExpenseManager({ lang = "si" }) {
                     {page}/{totalPages}
                   </span>
                   <button
-                    onClick={() =>
-                      setPage((p) =>
-                        Math.min(totalPages, p + 1)
-                      )
-                    }
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                     disabled={page === totalPages}
                     style={{
                       ...S.pgBtn,
-                      opacity:
-                        page === totalPages ? 0.4 : 1,
+                      opacity: page === totalPages ? 0.4 : 1,
                     }}
                   >
                     {lang === "en" ? "Next" : "ඊළඟ"} ▶
@@ -3471,9 +3167,7 @@ function ExpenseManager({ lang = "si" }) {
           <div style={S.modal}>
             <div style={S.modalHead}>
               <h3 style={{ margin: 0, fontSize: 18 }}>
-                {editingId
-                  ? `✏️ ${t.editExpense}`
-                  : `➕ ${t.addExpense}`}
+                {editingId ? `✏️ ${t.editExpense}` : `➕ ${t.addExpense}`}
               </h3>
               <button onClick={resetForm} style={S.closeBtn}>
                 ✕
@@ -3482,14 +3176,11 @@ function ExpenseManager({ lang = "si" }) {
             <div style={S.modalBody}>
               {/* Category */}
               <div style={{ marginBottom: 16 }}>
-                <label style={S.formLabel}>
-                  📁 {t.category} *
-                </label>
+                <label style={S.formLabel}>📁 {t.category} *</label>
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns:
-                      "repeat(auto-fill,minmax(100px,1fr))",
+                    gridTemplateColumns: "repeat(auto-fill,minmax(100px,1fr))",
                     gap: 6,
                   }}
                 >
@@ -3518,9 +3209,7 @@ function ExpenseManager({ lang = "si" }) {
                             ? `${cat.color}12`
                             : "white",
                         color:
-                          formData.category === cat.name
-                            ? cat.color
-                            : "#475569",
+                          formData.category === cat.name ? cat.color : "#475569",
                       }}
                     >
                       <div
@@ -3548,9 +3237,7 @@ function ExpenseManager({ lang = "si" }) {
 
               {/* Amount */}
               <div style={{ marginBottom: 14 }}>
-                <label style={S.formLabel}>
-                  💰 {t.amount} *
-                </label>
+                <label style={S.formLabel}>💰 {t.amount} *</label>
                 <input
                   type="number"
                   value={
@@ -3568,12 +3255,8 @@ function ExpenseManager({ lang = "si" }) {
                   style={{
                     ...S.amountInp,
                     opacity: hasItemizedExpense ? 0.85 : 1,
-                    background: hasItemizedExpense
-                      ? "#fef7ed"
-                      : "#fef2f2",
-                    borderColor: hasItemizedExpense
-                      ? "#f59e0b"
-                      : "#ef4444",
+                    background: hasItemizedExpense ? "#fef7ed" : "#fef2f2",
+                    borderColor: hasItemizedExpense ? "#f59e0b" : "#ef4444",
                   }}
                   placeholder="0.00"
                   readOnly={hasItemizedExpense}
@@ -3595,9 +3278,7 @@ function ExpenseManager({ lang = "si" }) {
                 }}
               >
                 <div>
-                  <label style={S.formLabel}>
-                    📅 {t.date}
-                  </label>
+                  <label style={S.formLabel}>📅 {t.date}</label>
                   <input
                     type="date"
                     value={formData.date}
@@ -3611,9 +3292,7 @@ function ExpenseManager({ lang = "si" }) {
                   />
                 </div>
                 <div>
-                  <label style={S.formLabel}>
-                    🕒 {t.time}
-                  </label>
+                  <label style={S.formLabel}>🕒 {t.time}</label>
                   <input
                     type="time"
                     value={formData.time || ""}
@@ -3630,9 +3309,7 @@ function ExpenseManager({ lang = "si" }) {
 
               {/* Description */}
               <div style={{ marginBottom: 14 }}>
-                <label style={S.formLabel}>
-                  📝 {t.description}
-                </label>
+                <label style={S.formLabel}>📝 {t.description}</label>
                 <input
                   value={formData.description}
                   onChange={(e) =>
@@ -3647,9 +3324,7 @@ function ExpenseManager({ lang = "si" }) {
 
               {/* Payment Method */}
               <div style={{ marginBottom: 14 }}>
-                <label style={S.formLabel}>
-                  💳 {t.paymentMethod}
-                </label>
+                <label style={S.formLabel}>💳 {t.paymentMethod}</label>
                 <div
                   style={{
                     display: "flex",
@@ -3664,9 +3339,7 @@ function ExpenseManager({ lang = "si" }) {
                         setFormData((p) => ({
                           ...p,
                           paymentMethod: pm.value,
-                          bankAccountId: pm.needsBank
-                            ? p.bankAccountId
-                            : "",
+                          bankAccountId: pm.needsBank ? p.bankAccountId : "",
                         }))
                       }
                       style={{
@@ -3704,8 +3377,7 @@ function ExpenseManager({ lang = "si" }) {
                     marginBottom: 14,
                     padding: 16,
                     borderRadius: 12,
-                    background:
-                      "linear-gradient(135deg,#eff6ff,#dbeafe)",
+                    background: "linear-gradient(135deg,#eff6ff,#dbeafe)",
                     border: "2px solid #93c5fd",
                   }}
                 >
@@ -3742,8 +3414,7 @@ function ExpenseManager({ lang = "si" }) {
                         }}
                       >
                         {activeBankAccounts.map((acc) => {
-                          const isSel =
-                            formData.bankAccountId === acc.id;
+                          const isSel = formData.bankAccountId === acc.id;
                           return (
                             <button
                               key={acc.id}
@@ -3764,9 +3435,7 @@ function ExpenseManager({ lang = "si" }) {
                                 background: isSel
                                   ? "linear-gradient(135deg,#2563eb,#3b82f6)"
                                   : "white",
-                                color: isSel
-                                  ? "white"
-                                  : "#1e293b",
+                                color: isSel ? "white" : "#1e293b",
                               }}
                             >
                               <div
@@ -3776,19 +3445,12 @@ function ExpenseManager({ lang = "si" }) {
                                   marginBottom: 4,
                                 }}
                               >
-                                🏦{" "}
-                                {(
-                                  acc.bankName || ""
-                                )
-                                  .split("(")[0]
-                                  .trim()}
+                                🏦 {(acc.bankName || "").split("(")[0].trim()}
                               </div>
                               <div
                                 style={{
                                   fontSize: 12,
-                                  opacity: isSel
-                                    ? 0.9
-                                    : 0.7,
+                                  opacity: isSel ? 0.9 : 0.7,
                                   marginBottom: 6,
                                 }}
                               >
@@ -3800,10 +3462,7 @@ function ExpenseManager({ lang = "si" }) {
                                   fontWeight: 900,
                                 }}
                               >
-                                Rs.
-                                {fmtC(
-                                  toNum(acc.currentBalance)
-                                )}
+                                Rs.{fmtC(toNum(acc.currentBalance))}
                               </div>
                             </button>
                           );
@@ -3822,8 +3481,7 @@ function ExpenseManager({ lang = "si" }) {
                               background: "white",
                               border: "1px solid #bfdbfe",
                               display: "flex",
-                              justifyContent:
-                                "space-between",
+                              justifyContent: "space-between",
                               alignItems: "center",
                             }}
                           >
@@ -3840,14 +3498,10 @@ function ExpenseManager({ lang = "si" }) {
                                 fontSize: 18,
                                 fontWeight: 900,
                                 color:
-                                  toNum(
-                                    selectedBankAccount.currentBalance
-                                  ) -
+                                  toNum(selectedBankAccount.currentBalance) -
                                     (hasItemizedExpense
                                       ? expenseItemsTotal
-                                      : toNum(
-                                          formData.amount
-                                        )) >=
+                                      : toNum(formData.amount)) >=
                                   0
                                     ? "#10b981"
                                     : "#ef4444",
@@ -3855,9 +3509,7 @@ function ExpenseManager({ lang = "si" }) {
                             >
                               Rs.
                               {fmtC(
-                                toNum(
-                                  selectedBankAccount.currentBalance
-                                ) -
+                                toNum(selectedBankAccount.currentBalance) -
                                   (hasItemizedExpense
                                     ? expenseItemsTotal
                                     : toNum(formData.amount))
@@ -3889,9 +3541,7 @@ function ExpenseManager({ lang = "si" }) {
                 }}
               >
                 <div>
-                  <label style={S.formLabelSm}>
-                    🔖 {t.reference}
-                  </label>
+                  <label style={S.formLabelSm}>🔖 {t.reference}</label>
                   <input
                     value={formData.reference}
                     onChange={(e) =>
@@ -3904,9 +3554,7 @@ function ExpenseManager({ lang = "si" }) {
                   />
                 </div>
                 <div>
-                  <label style={S.formLabelSm}>
-                    👤 {t.expenseBy}
-                  </label>
+                  <label style={S.formLabelSm}>👤 {t.expenseBy}</label>
                   <button
                     type="button"
                     onClick={openSupplierPicker}
@@ -3914,20 +3562,13 @@ function ExpenseManager({ lang = "si" }) {
                   >
                     <span
                       style={{
-                        color: formData.expenseBy
-                          ? "#0f172a"
-                          : "#94a3b8",
-                        fontWeight: formData.expenseBy
-                          ? 700
-                          : 500,
+                        color: formData.expenseBy ? "#0f172a" : "#94a3b8",
+                        fontWeight: formData.expenseBy ? 700 : 500,
                       }}
                     >
-                      {formData.expenseBy ||
-                        t.clickExpenseBy}
+                      {formData.expenseBy || t.clickExpenseBy}
                     </span>
-                    <span style={{ color: "#64748b" }}>
-                      ▼
-                    </span>
+                    <span style={{ color: "#64748b" }}>▼</span>
                   </button>
                   {formData.expenseBy && (
                     <div style={S.selectedChipRow}>
@@ -3947,9 +3588,7 @@ function ExpenseManager({ lang = "si" }) {
 
               {/* Notes */}
               <div style={{ marginBottom: 14 }}>
-                <label style={S.formLabelSm}>
-                  📋 {t.notes}
-                </label>
+                <label style={S.formLabelSm}>📋 {t.notes}</label>
                 <textarea
                   value={formData.notes}
                   onChange={(e) =>
@@ -3979,9 +3618,7 @@ function ExpenseManager({ lang = "si" }) {
                     flexWrap: "wrap",
                   }}
                 >
-                  <label style={S.formLabel}>
-                    📦 {t.expenseItems}
-                  </label>
+                  <label style={S.formLabel}>📦 {t.expenseItems}</label>
                   <button
                     onClick={addExpenseItemRow}
                     style={S.smallAddBtn}
@@ -3989,10 +3626,7 @@ function ExpenseManager({ lang = "si" }) {
                     ➕ {t.addItem}
                   </button>
                 </div>
-                <div style={S.helperLine}>
-                  {t.expenseItemsDesc}
-                </div>
-
+                <div style={S.helperLine}>{t.expenseItemsDesc}</div>
                 {!formData.expenseItems.length ? (
                   <div style={S.emptyItemsBox}>
                     <div style={{ fontSize: 28 }}>📦</div>
@@ -4016,10 +3650,7 @@ function ExpenseManager({ lang = "si" }) {
                     {formData.expenseItems.map((row, idx) => {
                       const rowImg = row.itemImage || null;
                       return (
-                        <div
-                          key={idx}
-                          style={S.itemLineCard}
-                        >
+                        <div key={idx} style={S.itemLineCard}>
                           {rowImg && (
                             <div
                               style={{
@@ -4031,9 +3662,7 @@ function ExpenseManager({ lang = "si" }) {
                               <img
                                 src={rowImg}
                                 alt=""
-                                style={
-                                  S.formItemPreviewImg
-                                }
+                                style={S.formItemPreviewImg}
                                 onError={(e) => {
                                   e.target.onerror = null;
                                   e.target.style.display = "none";
@@ -4072,12 +3701,9 @@ function ExpenseManager({ lang = "si" }) {
                               ✕
                             </button>
                           </div>
-
                           <div style={S.itemRowGrid}>
                             <div>
-                              <label style={S.formLabelSm}>
-                                {t.qty}
-                              </label>
+                              <label style={S.formLabelSm}>{t.qty}</label>
                               <input
                                 type="number"
                                 min="0"
@@ -4115,8 +3741,7 @@ function ExpenseManager({ lang = "si" }) {
                               <div style={S.lineTotalBox}>
                                 Rs.
                                 {fmtC(
-                                  toNum(row.qty || 1) *
-                                    toNum(row.unitPrice)
+                                  toNum(row.qty || 1) * toNum(row.unitPrice)
                                 )}
                               </div>
                             </div>
@@ -4137,7 +3762,6 @@ function ExpenseManager({ lang = "si" }) {
                     })}
                   </div>
                 )}
-
                 <div style={S.itemsTotalBar}>
                   <span>📦 {t.itemsTotal}</span>
                   <span>Rs.{fmtC(expenseItemsTotal)}</span>
@@ -4146,9 +3770,7 @@ function ExpenseManager({ lang = "si" }) {
 
               {/* Receipt */}
               <div style={{ marginBottom: 16 }}>
-                <label style={S.formLabel}>
-                  📷 {t.receipt}
-                </label>
+                <label style={S.formLabel}>📷 {t.receipt}</label>
                 <input
                   type="file"
                   accept="image/*"
@@ -4231,10 +3853,7 @@ function ExpenseManager({ lang = "si" }) {
               </div>
 
               <div style={{ display: "flex", gap: 10 }}>
-                <button
-                  onClick={resetForm}
-                  style={S.cancelBtn}
-                >
+                <button onClick={resetForm} style={S.cancelBtn}>
                   {t.cancel}
                 </button>
                 <button
@@ -4264,8 +3883,7 @@ function ExpenseManager({ lang = "si" }) {
             <div
               style={{
                 ...S.modalHead,
-                background:
-                  "linear-gradient(135deg,#0f766e,#14b8a6)",
+                background: "linear-gradient(135deg,#0f766e,#14b8a6)",
               }}
             >
               <h3 style={{ margin: 0, fontSize: 17 }}>
@@ -4281,9 +3899,7 @@ function ExpenseManager({ lang = "si" }) {
             <div style={S.modalBody}>
               <input
                 value={supplierSearch}
-                onChange={(e) =>
-                  setSupplierSearch(e.target.value)
-                }
+                onChange={(e) => setSupplierSearch(e.target.value)}
                 placeholder={t.supplierSearch}
                 style={{ ...S.inpSm, marginBottom: 12 }}
               />
@@ -4295,15 +3911,12 @@ function ExpenseManager({ lang = "si" }) {
                 }}
               >
                 <button
-                  onClick={() =>
-                    setShowNewSupplierBox((p) => !p)
-                  }
+                  onClick={() => setShowNewSupplierBox((p) => !p)}
                   style={S.smallAddBtn}
                 >
                   ➕ {t.createSupplier}
                 </button>
               </div>
-
               {showNewSupplierBox && (
                 <div style={S.newSupplierBox}>
                   <div style={{ display: "grid", gap: 8 }}>
@@ -4356,7 +3969,6 @@ function ExpenseManager({ lang = "si" }) {
                   </div>
                 </div>
               )}
-
               <div
                 style={{
                   maxHeight: "50vh",
@@ -4379,22 +3991,15 @@ function ExpenseManager({ lang = "si" }) {
                   </div>
                 ) : (
                   supplierListFiltered.map((sup) => {
-                    const isS =
-                      formData.expenseBySupplierId === sup.id;
+                    const isS = formData.expenseBySupplierId === sup.id;
                     return (
                       <button
                         key={sup.id}
-                        onClick={() =>
-                          handleSelectSupplier(sup)
-                        }
+                        onClick={() => handleSelectSupplier(sup)}
                         style={{
                           ...S.supplierRowBtn,
-                          borderColor: isS
-                            ? "#14b8a6"
-                            : "#e2e8f0",
-                          background: isS
-                            ? "#f0fdfa"
-                            : "white",
+                          borderColor: isS ? "#14b8a6" : "#e2e8f0",
+                          background: isS ? "#f0fdfa" : "white",
                         }}
                       >
                         <div>
@@ -4513,13 +4118,9 @@ function ExpenseManager({ lang = "si" }) {
               >
                 <input
                   value={newCatName}
-                  onChange={(e) =>
-                    setNewCatName(e.target.value)
-                  }
+                  onChange={(e) => setNewCatName(e.target.value)}
                   placeholder={t.categoryName}
-                  onKeyDown={(e) =>
-                    e.key === "Enter" && handleAddCategory()
-                  }
+                  onKeyDown={(e) => e.key === "Enter" && handleAddCategory()}
                   style={{
                     flex: 1,
                     padding: 12,
@@ -4568,9 +4169,7 @@ function ExpenseManager({ lang = "si" }) {
                         gap: 8,
                       }}
                     >
-                      <span style={{ fontSize: 20 }}>
-                        {cat.icon}
-                      </span>
+                      <span style={{ fontSize: 20 }}>{cat.icon}</span>
                       <span
                         style={{
                           fontSize: 14,
@@ -4598,9 +4197,7 @@ function ExpenseManager({ lang = "si" }) {
                       />
                       {cat.isCustom && (
                         <button
-                          onClick={() =>
-                            handleDeleteCategory(cat.id)
-                          }
+                          onClick={() => handleDeleteCategory(cat.id)}
                           style={{
                             background: "#fef2f2",
                             color: "#dc2626",

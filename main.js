@@ -127,7 +127,6 @@ function startLocalServer(dir, port) {
           } else if (fs.existsSync(path.join(filePath, 'index.html'))) {
             filePath = path.join(filePath, 'index.html');
           } else {
-            // SPA Fallback to root index.html
             filePath = path.join(dir, 'index.html');
           }
         } else if (fs.statSync(filePath).isDirectory()) {
@@ -162,8 +161,9 @@ function startLocalServer(dir, port) {
       }
     });
 
-    localServer.listen(port, '127.0.0.1', () => {
-      console.log('[Server] Local static server active on http://127.0.0.1:' + port);
+    // ⚡ 127.0.0.1 වෙනුවට localhost ලෙස Server එක listen කරවන්න (Google OAuth සඳහා)
+    localServer.listen(port, 'localhost', () => {
+      console.log('[Server] Local static server active on http://localhost:' + port);
       resolve(port);
     });
 
@@ -182,7 +182,6 @@ function startLocalServer(dir, port) {
 // 6. User-Friendly Backup Directory Resolvers
 // ══════════════════════════════════════════════════════
 function getBackupDirectory() {
-  // 1st Preference: D:\Weerakkodi_POS_Backups
   try {
     if (fs.existsSync('D:\\')) {
       const dDrivePath = 'D:\\Weerakkodi_POS_Backups';
@@ -191,14 +190,12 @@ function getBackupDirectory() {
     }
   } catch (e) {}
 
-  // 2nd Preference: C:\Weerakkodi_POS_Backups (Easy for store owners to access)
   try {
     const cDrivePath = 'C:\\Weerakkodi_POS_Backups';
     if (!fs.existsSync(cDrivePath)) fs.mkdirSync(cDrivePath, { recursive: true });
     return cDrivePath;
   } catch (e) {}
 
-  // 3rd Preference: AppData directory
   const fallbackPath = path.join(app.getPath('userData'), 'Weerakkodi_Backups');
   if (!fs.existsSync(fallbackPath)) fs.mkdirSync(fallbackPath, { recursive: true });
   return fallbackPath;
@@ -220,6 +217,10 @@ function resolveBackupDir(customPath) {
 // 7. Window Creation & Configuration
 // ══════════════════════════════════════════════════════
 function createWindow(port) {
+  // ⚡ Google OAuth "Disallowed User-Agent" block වීම වැළැක්වීමට Chrome User-Agent එකක්
+  const chromeUserAgent =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
   mainWindow = new BrowserWindow({
     width: 1366,
     height: 768,
@@ -228,7 +229,7 @@ function createWindow(port) {
     title: 'Weerakkodi POS System',
     backgroundColor: '#0f172a',
     show: false,
-    autoHideMenuBar: true, // Clean POS UI
+    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
@@ -240,8 +241,24 @@ function createWindow(port) {
     }
   });
 
+  mainWindow.webContents.setUserAgent(chromeUserAgent);
   mainWindow.webContents.setBackgroundThrottling(false);
   blockOfflineRequests(mainWindow);
+
+  // ⚡ Google OAuth Sign-in Popup Window එක Electron තුළ හිර නොවී Open වීමට
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    return {
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        autoHideMenuBar: true,
+        webPreferences: {
+          nodeIntegration: false,
+          contextIsolation: true,
+          sandbox: false,
+        }
+      }
+    };
+  });
 
   const isDev = !app.isPackaged && process.env.NODE_ENV !== 'production';
 
@@ -250,7 +267,8 @@ function createWindow(port) {
     mainWindow.loadURL('http://localhost:3000');
     mainWindow.webContents.openDevTools({ mode: 'detach' });
   } else {
-    const localUrl = 'http://127.0.0.1:' + port;
+    // ⚡ 127.0.0.1 වෙනුවට http://localhost:19876 ලෙස load කරන්න
+    const localUrl = 'http://localhost:' + port;
     console.log('[Electron] Production mode — loading', localUrl);
 
     const tryLoad = (retries) => {
@@ -286,6 +304,10 @@ function createWindow(port) {
 app.whenReady().then(async () => {
   try {
     await session.defaultSession.clearHostResolverCache();
+    // Default session එකටද Chrome User-Agent සකසන්න
+    session.defaultSession.setUserAgent(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+    );
   } catch (e) {}
 
   const isDev = !app.isPackaged && process.env.NODE_ENV !== 'production';
@@ -319,7 +341,6 @@ app.on('activate', () => {
 // 9. IPC HANDLERS - Master JSON, Backups, Printing & System
 // ══════════════════════════════════════════════════════
 
-// 🌟 Master Single JSON Database File Handler (Atomic Safe Write with Backup)
 ipcMain.handle('save-master-json', async (_event, dataString) => {
   try {
     const backupDir = getBackupDirectory();
@@ -329,12 +350,10 @@ ipcMain.handle('save-master-json', async (_event, dataString) => {
     const backupFilePath = path.join(backupDir, 'weerakkodi_pos_master.bak.json');
     const tempFilePath = path.join(backupDir, 'weerakkodi_pos_master.tmp');
 
-    // 1. කලින් තිබූ File එක Backup ගොනුවක් ලෙස Copy කර තබාගැනීම
     if (fs.existsSync(masterFilePath)) {
       try { fs.copyFileSync(masterFilePath, backupFilePath); } catch (e) {}
     }
 
-    // 2. Temp file එකට ලියා ක්ෂණිකව Rename කිරීම (Power Cut වලදී Data Corrupt වීම 100% වළකයි)
     await fs.promises.writeFile(tempFilePath, dataString, 'utf-8');
     await fs.promises.rename(tempFilePath, masterFilePath);
 
@@ -345,7 +364,6 @@ ipcMain.handle('save-master-json', async (_event, dataString) => {
   }
 });
 
-// 🌟 Load Master Single JSON Database File
 ipcMain.handle('load-master-json', async () => {
   try {
     const backupDir = getBackupDirectory();
@@ -366,7 +384,6 @@ ipcMain.handle('load-master-json', async () => {
   }
 });
 
-// Save general JSON data to local PC disk
 ipcMain.handle('save-local-data', async (_event, { key, data, customPath }) => {
   try {
     const backupDir = resolveBackupDir(customPath);
@@ -381,7 +398,6 @@ ipcMain.handle('save-local-data', async (_event, { key, data, customPath }) => {
   }
 });
 
-// Save single invoice backup JSON
 ipcMain.handle('save-backup-invoice', async (_event, invoiceData) => {
   try {
     const backupDir = getBackupDirectory();
@@ -396,7 +412,6 @@ ipcMain.handle('save-backup-invoice', async (_event, invoiceData) => {
   }
 });
 
-// Load JSON data from local PC disk
 ipcMain.handle('load-local-data', async (_event, { key, customPath }) => {
   try {
     const backupDir = resolveBackupDir(customPath);
@@ -409,7 +424,6 @@ ipcMain.handle('load-local-data', async (_event, { key, customPath }) => {
   }
 });
 
-// Open backup folder in Windows File Explorer
 ipcMain.handle('open-backup-folder', async (_event, args) => {
   try {
     const backupDir = resolveBackupDir(args?.customPath);
@@ -420,7 +434,6 @@ ipcMain.handle('open-backup-folder', async (_event, args) => {
   }
 });
 
-// Select custom folder dialog
 ipcMain.handle('select-backup-folder', async () => {
   try {
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -435,7 +448,6 @@ ipcMain.handle('select-backup-folder', async () => {
   }
 });
 
-// 🖨️ POS Thermal Printer Handlers
 ipcMain.handle('get-printers', async () => {
   try {
     if (!mainWindow) return [];
@@ -467,7 +479,6 @@ ipcMain.handle('print-silent', async (_event, { printerName }) => {
   }
 });
 
-// System Info
 ipcMain.handle('get-backup-path', async () => getBackupDirectory());
 ipcMain.handle('is-online', () => net.isOnline());
 ipcMain.handle('get-app-version', () => app.getVersion());

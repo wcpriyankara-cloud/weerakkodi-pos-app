@@ -29,7 +29,9 @@ const checkIsProUser = (user, profile) => {
 ═══════════════════════════════════════ */
 const getDexieTable = (tableName) => {
   try {
-    return dbHolder?.db?.[tableName] || dexieDb?.[tableName] || null;
+    const database = dbHolder?.db || dexieDb;
+    if (database && database[tableName]) return database[tableName];
+    return null;
   } catch {
     return null;
   }
@@ -38,26 +40,29 @@ const getDexieTable = (tableName) => {
 const notifyDexieMutated = (table, action, data, id) => {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('dexie-data-mutated', {
-      detail: { table, action, data, id }
+      detail: { table, action, data, id, timestamp: Date.now() }
     }));
   }
 };
 
 /* ═══════════════════════════════════════
-   HELPERS
+   HELPERS & MATH UTILS
 ═══════════════════════════════════════ */
 const toNum = (v) => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
 const fmtC  = (v) => toNum(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtQ  = (v) => { const n = Math.round(toNum(v) * 100) / 100; return n % 1 === 0 ? String(n) : (Number(n) || 0).toFixed(2); };
 const pad   = (n) => String(n).padStart(2, '0');
+
 const todayStr = () => {
   const d = new Date();
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 };
+
 const nowHHMM = () => {
   const d = new Date();
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
+
 const tsMs = (src) => {
   if (!src) return 0;
   try {
@@ -68,6 +73,7 @@ const tsMs = (src) => {
     return isNaN(d.getTime()) ? 0 : d.getTime();
   } catch { return 0; }
 };
+
 const toDateStr = (src) => {
   if (!src) return '';
   if (typeof src === 'string' && /^\d{4}-\d{2}-\d{2}/.test(src)) return src.slice(0, 10);
@@ -78,6 +84,7 @@ const toDateStr = (src) => {
   }
   return '';
 };
+
 const diffDaysFrom = (src) => {
   if (!src) return 0;
   const ms = tsMs(src);
@@ -85,7 +92,8 @@ const diffDaysFrom = (src) => {
   if (isNaN(d.getTime())) return 0;
   return Math.max(0, Math.floor((Date.now() - d.getTime()) / 86400000));
 };
-const compressImage = (file, maxW = 400, quality = 0.6) =>
+
+const compressImage = (file, maxW = 500, quality = 0.65) =>
   new Promise((resolve) => {
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -104,6 +112,7 @@ const compressImage = (file, maxW = 400, quality = 0.6) =>
     reader.onerror = () => resolve(null);
     reader.readAsDataURL(file);
   });
+
 const getItemImageUrl = (item) => {
   if (!item) return null;
   if (item.itemImage) return item.itemImage;
@@ -112,6 +121,7 @@ const getItemImageUrl = (item) => {
   if (item.photoURL) return item.photoURL;
   return null;
 };
+
 const rangeStart = (f) => {
   const d = new Date();
   switch (f) {
@@ -124,12 +134,14 @@ const rangeStart = (f) => {
     default:          return 0;
   }
 };
+
 const rangeEnd = (f) => {
   const d = new Date();
   if (f === 'yesterday') return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   if (f === 'lastMonth') return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
   return Date.now() + 86400000;
 };
+
 const PLACEHOLDER_IMG = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60'%3E%3Crect width='60' height='60' fill='%23f1f5f9'/%3E%3Ctext x='50%25' y='54%25' text-anchor='middle' fill='%2394a3b8' font-size='24'%3E📦%3C/text%3E%3C/svg%3E";
 
 /* ═══════════════════════════════════════
@@ -156,7 +168,7 @@ const TRANSLATIONS = {
     bankAccount:         'බැංකු ගිණුම',
     noBankAccounts:      'බැංකු ගිණුම් නොමැත.',
     reference:           'යොමු අංකය',
-    supplier:            'Supplier',
+    supplier:            'Supplier / වෙළඳසැල',
     selectSupplier:      'Supplier තෝරන්න...',
     notes:               'සටහන්',
     receipt:             'රිසිට්පත',
@@ -164,8 +176,8 @@ const TRANSLATIONS = {
     receiptSource:       'පින්තූරය කොතැනින් ගන්නද?',
     gallery:             'Gallery / Folder තෝරන්න',
     camera:              'Camera එකෙන් ගන්න',
-    expenseItems:        'වියදම් භාණ්ඩ',
-    addItem:             'භාණ්ඩයක්',
+    expenseItems:        'වියදම් භාණ්ඩ (Inventory Parts)',
+    addItem:             'භාණ්ඩයක් එක් කරන්න',
     itemsAutoNote:       'භාණ්ඩ එකතු කළොත් මුළු මුදල ස්වයංක්‍රීයව ගණනය වේ.',
     addItemsPlaceholder: 'භාණ්ඩ එකතු කරන්න',
     itemsTotal:          'භාණ්ඩ මුළු එකතුව',
@@ -263,7 +275,7 @@ const TRANSLATIONS = {
     bank:                '🏦 බැංකු',
     card:                '💳 කාඩ්',
     cheque:              '📝 චෙක්',
-    credit:              '📋 ණය',
+    credit:              '📋 ණය (Credit)',
     unit:                'ඒකකය',
     freeModeBadge:       '💾 Free Mode (0% Firebase Quota - Local Storage)',
     proModeBadge:        '☁️ Pro Mode (Firebase Cloud Sync Active)',
@@ -288,7 +300,7 @@ const TRANSLATIONS = {
     bankAccount:         'Bank Account',
     noBankAccounts:      'No bank accounts.',
     reference:           'Reference No',
-    supplier:            'Supplier',
+    supplier:            'Supplier / Shop',
     selectSupplier:      'Select Supplier...',
     notes:               'Notes',
     receipt:             'Receipt',
@@ -296,7 +308,7 @@ const TRANSLATIONS = {
     receiptSource:       'Choose photo source',
     gallery:             'Gallery / Browse Folder',
     camera:              'Take Photo (Camera)',
-    expenseItems:        'Expense Items',
+    expenseItems:        'Expense Items (Inventory Parts)',
     addItem:             'Add Item',
     itemsAutoNote:       'Total auto-calculates when items are added.',
     addItemsPlaceholder: 'Add items',
@@ -417,10 +429,12 @@ const EXP_TYPES = {
   parking:   { label: 'Parking / Toll',   labelEn: 'Parking',   icon: '🅿️', color: '#9333ea', bg: '#fdf4ff', border: '#e9d5ff' },
   other:     { label: 'වෙනත් / Other',   labelEn: 'Other',     icon: '📌', color: '#475569', bg: '#f8fafc', border: '#cbd5e1' },
 };
+
 const getExpMeta = (k, lang = 'si') => {
   const m = EXP_TYPES[k] || EXP_TYPES.other;
   return { ...m, displayLabel: lang === 'en' ? (m.labelEn || m.label) : m.label };
 };
+
 const DEFAULT_CATEGORIES = Object.entries(EXP_TYPES).map(([k, v]) => ({
   key: k, name: v.label, icon: v.icon, color: v.color,
 }));
@@ -437,6 +451,7 @@ const fuelCalc = (f) => {
   const kmPerLitre = litres > 0 && kmDriven > 0 ? kmDriven / litres : 0;
   return { litres, kmB, kmA, kmDriven, autoAmt, kmPerLitre };
 };
+
 const tyreCalc = (f) => {
   const iKm        = toNum(f.installedKm);
   const cKm        = toNum(f.currentKm);
@@ -457,6 +472,7 @@ const PAY_METHODS = [
   { value: 'cheque', icon: '📝', needsBank: true  },
   { value: 'credit', icon: '📋', needsBank: false },
 ];
+
 const getPayLabel = (value, lang) => {
   const map = {
     cash:   { si: '💵 මුදල්', en: '💵 Cash'   },
@@ -495,6 +511,7 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
   const [search, setSearch] = useState('');
   const wrapRef  = useRef(null);
   const inputRef = useRef(null);
+
   useEffect(() => {
     const h = (e) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
@@ -502,6 +519,7 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
     document.addEventListener('mousedown', h);
     return () => document.removeEventListener('mousedown', h);
   }, []);
+
   const filtered = useMemo(() => {
     const s = search.trim().toLowerCase();
     if (!s) return inventoryItems.slice(0, 50);
@@ -511,8 +529,10 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
       return terms.every((term) => hay.includes(term));
     }).slice(0, 50);
   }, [inventoryItems, search]);
+
   const selectedItem = value ? inventoryItems.find((it) => it.id === value) : null;
   const imgUrl = selectedItem ? getItemImageUrl(selectedItem) : null;
+
   if (selectedItem) {
     return (
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 10px', borderRadius: 10, border: '2px solid #22c55e', background: '#f0fdf4' }}>
@@ -524,10 +544,11 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
             <div style={{ fontSize: 10, color: '#94a3b8' }}>{selectedItem.itemCode}{selectedItem.brandName ? ` • ${selectedItem.brandName}` : ''}</div>
           </div>
         </div>
-        <button onClick={() => { onSelect(null); setSearch(''); }} style={{ width: 28, height: 28, borderRadius: '50%', border: '1px solid #fecaca', background: '#fef2f2', color: '#dc2626', cursor: 'pointer', fontWeight: 700, fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>X</button>
+        <button onClick={() => { onSelect(null); setSearch(''); }} style={{ width: 28, height: 28, borderRadius: '50%', border: '1px solid #fecaca', background: '#fef2f2', color: '#dc2626', cursor: 'pointer', fontWeight: 700, fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✕</button>
       </div>
     );
   }
+
   return (
     <div ref={wrapRef} style={{ position: 'relative' }}>
       <div style={{ position: 'relative' }}>
@@ -585,7 +606,6 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
 export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: externalLang }) {
   const { user, userProfile } = useUserAuth();
   const [lang, setLang] = useState(externalLang || 'si');
-
   const isPro = useMemo(() => checkIsProUser(user, userProfile), [user, userProfile]);
 
   useEffect(() => {
@@ -645,6 +665,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   const [showNewSupplier,   setShowNewSupplier]   = useState(false);
   const [creatingSupplier,  setCreatingSupplier]  = useState(false);
   const [newSupplier,       setNewSupplier]       = useState({ name: '', companyName: '', phone: '' });
+
   const [viewReceipt,       setViewReceipt]       = useState(null);
   const [showReceiptSource, setShowReceiptSource] = useState(false);
   const receiptBrowseRef = useRef(null);
@@ -659,6 +680,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   const setField = (k, v) => setForm((p) => ({ ...p, [k]: v }));
   const fs = fuelCalc(form);
   const ts = tyreCalc(form);
+
   const activeBanks = useMemo(() => bankAccounts.filter((a) => a.isActive !== false), [bankAccounts]);
   const selectedPM  = PAY_METHODS.find((p) => p.value === form.paymentMethod);
   const needsBank   = selectedPM?.needsBank || false;
@@ -684,7 +706,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
     );
   }, [suppliers, supplierSearch]);
 
-  /* ── Load data (Dual-Tier with Tenant Isolation) ── */
+  /* ── Load data (Dual-Tier with Multi-Tenant Isolation) ── */
   const loadLocalDexieData = useCallback(async () => {
     if (!user?.uid) return;
     try {
@@ -694,14 +716,14 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
         const vTbl = getDexieTable('vehicles');
         if (vTbl) {
           const allV = await vTbl.toArray();
-          setVehicles(allV.filter((r) => r.uid === uid || r.userId === uid));
+          setVehicles(allV.filter((r) => !r.uid || r.uid === uid || r.userId === uid));
         }
       }
       // 2. Expenses
       const expTbl = getDexieTable('vehicleExpenses');
       if (expTbl) {
         const allE = await expTbl.toArray();
-        const myE = allE.filter((r) => r.uid === uid || r.userId === uid);
+        const myE = allE.filter((r) => !r.uid || r.uid === uid || r.userId === uid);
         myE.sort((a, b) => tsMs(b.timestamp || b.createdAt) - tsMs(a.timestamp || a.createdAt));
         setExpenses(myE);
       }
@@ -709,13 +731,13 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       const bTbl = getDexieTable('bankAccounts');
       if (bTbl) {
         const allB = await bTbl.toArray();
-        setBankAccounts(allB.filter((r) => r.uid === uid || r.userId === uid));
+        setBankAccounts(allB.filter((r) => !r.uid || r.uid === uid || r.userId === uid));
       }
       // 4. Suppliers
       const supTbl = getDexieTable('suppliers');
       if (supTbl) {
         const allS = await supTbl.toArray();
-        const myS = allS.filter((r) => r.uid === uid || r.userId === uid);
+        const myS = allS.filter((r) => !r.uid || r.uid === uid || r.userId === uid);
         myS.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
         setSuppliers(myS);
       }
@@ -723,24 +745,35 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       const itmTbl = getDexieTable('items');
       if (itmTbl) {
         const allI = await itmTbl.toArray();
-        const myI = allI.filter((r) => r.uid === uid || r.userId === uid);
+        const myI = allI.filter((r) => !r.uid || r.uid === uid || r.userId === uid);
         myI.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
         setInventoryItems(myI);
       }
-      // 6. Categories
+      // 6. Categories (Dexie table or universalJson / localStorage fallback)
+      let customCats = [];
       const catTbl = getDexieTable('vehicleExpenseCategories');
       if (catTbl) {
         const allC = await catTbl.toArray();
-        const myC = allC.filter((r) => r.uid === uid || r.userId === uid);
-        setCategories([
-          ...DEFAULT_CATEGORIES,
-          ...myC.map((c) => ({
-            key: c.key || c.name, name: c.name,
-            icon: c.icon || '📋', color: c.color || '#64748b',
-            id: c.id, isCustom: true,
-          })),
-        ]);
+        customCats = allC.filter((r) => !r.uid || r.uid === uid || r.userId === uid);
+      } else {
+        try {
+          const uTbl = getDexieTable('universalJson');
+          const stored = uTbl ? await uTbl.get(`veh_cats_${uid}`) : null;
+          if (stored?.value && Array.isArray(stored.value)) {
+            customCats = stored.value;
+          } else {
+            customCats = JSON.parse(localStorage.getItem(`veh_cats_${uid}`) || '[]');
+          }
+        } catch {}
       }
+      setCategories([
+        ...DEFAULT_CATEGORIES,
+        ...customCats.map((c) => ({
+          key: c.key || c.name, name: c.name,
+          icon: c.icon || '📋', color: c.color || '#64748b',
+          id: c.id, isCustom: true,
+        })),
+      ]);
     } catch (err) {
       console.error('Dexie read error in VehicleExpenseTab:', err);
     } finally {
@@ -751,12 +784,12 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   useEffect(() => {
     if (!user?.uid) { setLoading(false); return; }
 
-    // IF FREE TIER -> 0% FIREBASE QUOTA (Use IndexedDB Only)
+    // FREE TIER -> 0% FIREBASE QUOTA (Pure IndexedDB + Hard Disk/Drive Mirror)
     if (!isPro) {
       loadLocalDexieData();
       const onMutated = (e) => {
         const tbl = e?.detail?.table;
-        if (['vehicleExpenses', 'vehicles', 'bankAccounts', 'suppliers', 'items', 'vehicleExpenseCategories'].includes(tbl)) {
+        if (['vehicleExpenses', 'vehicles', 'bankAccounts', 'suppliers', 'items', 'vehicleExpenseCategories', 'universalJson'].includes(tbl)) {
           loadLocalDexieData();
         }
       };
@@ -764,7 +797,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       return () => window.removeEventListener('dexie-data-mutated', onMutated);
     }
 
-    // IF PRO TIER OR SUPER ADMIN -> FIREBASE CLOUD SYNC
+    // PRO TIER OR SUPER ADMIN -> FIREBASE CLOUD SYNC + LOCAL CACHE
     const unsubs = [];
     if (!externalVehicles) {
       unsubs.push(onSnapshot(collection(db, `users/${user.uid}/vehicles`), (s) => {
@@ -841,8 +874,9 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       }
       return true;
     });
+
     switch (sortBy) {
-      case 'oldest':  res.sort((a, b) => tsMs(a.timestamp) - tsMs(b.timestamp)); break;
+      case 'oldest':  res.sort((a, b) => tsMs(a.timestamp || a.createdAt) - tsMs(b.timestamp || b.createdAt)); break;
       case 'highest': res.sort((a, b) => toNum(b.amount) - toNum(a.amount)); break;
       case 'lowest':  res.sort((a, b) => toNum(a.amount) - toNum(b.amount)); break;
       default:        res.sort((a, b) => tsMs(b.timestamp || b.createdAt) - tsMs(a.timestamp || a.createdAt));
@@ -850,7 +884,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
     return res;
   }, [expenses, user?.uid, dateFilter, typeFilter, vehicleFilter, searchTerm, sortBy]);
 
-  /* ── Stats ── */
+  /* ── Analytics & Summary ── */
   const stats = useMemo(() => {
     const total = filtered.reduce((s, e) => s + toNum(e.amount), 0);
     const count = filtered.length;
@@ -861,6 +895,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       byType[tp].total += toNum(e.amount);
       byType[tp].count++;
     });
+
     const byVehicle = {};
     filtered.forEach((e) => {
       const v = e.vehicleNo || '-';
@@ -868,6 +903,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       byVehicle[v].total += toNum(e.amount);
       byVehicle[v].count++;
     });
+
     const byPay = {};
     filtered.forEach((e) => {
       const p = e.paymentMethod || 'cash';
@@ -875,11 +911,13 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       byPay[p].total += toNum(e.amount);
       byPay[p].count++;
     });
+
     const typeBreak    = Object.entries(byType).sort((a, b) => b[1].total - a[1].total);
     const vehicleBreak = Object.entries(byVehicle).sort((a, b) => b[1].total - a[1].total);
     const payBreak     = Object.entries(byPay).sort((a, b) => b[1].total - a[1].total);
     const fuelRecs     = filtered.filter((e) => e.expenseType === 'fuel' && toNum(e.kmPerLitre) > 0);
     const avgKmL       = fuelRecs.length > 0 ? fuelRecs.reduce((s, e) => s + toNum(e.kmPerLitre), 0) / fuelRecs.length : 0;
+
     return { total, count, typeBreak, vehicleBreak, payBreak, avgKmL };
   }, [filtered]);
 
@@ -893,7 +931,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
     setSortBy('newest'); setPage(1);
   };
 
-  /* ── Category Management ── */
+  /* ── Category Management with Fail-Safe Persistence ── */
   const handleAddCategory = async () => {
     if (!newCatName.trim() || !user) return;
     const catData = {
@@ -912,10 +950,20 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       } else {
         catData.id = `cat_${Date.now()}`;
       }
-      const catTbl = getDexieTable('vehicleExpenseCategories');
-      if (catTbl) await catTbl.put(catData);
-      notifyDexieMutated('vehicleExpenseCategories', 'put', catData, catData.id);
 
+      const catTbl = getDexieTable('vehicleExpenseCategories');
+      if (catTbl) {
+        await catTbl.put(catData);
+      } else {
+        const uTbl = getDexieTable('universalJson');
+        const customCats = JSON.parse(localStorage.getItem(`veh_cats_${user.uid}`) || '[]');
+        customCats.push(catData);
+        localStorage.setItem(`veh_cats_${user.uid}`, JSON.stringify(customCats));
+        if (uTbl) {
+          await uTbl.put({ id: `veh_cats_${user.uid}`, key: `veh_cats_${user.uid}`, value: customCats, updatedAt: new Date().toISOString() });
+        }
+      }
+      notifyDexieMutated('vehicleExpenseCategories', 'put', catData, catData.id);
       setCategories((p) => [...p, { ...catData, isCustom: true }]);
       setNewCatName('');
       showToast(`✅ ${t.categoryAdded}`);
@@ -929,15 +977,24 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
         await deleteDoc(doc(db, 'vehicleExpenseCategories', id));
       }
       const catTbl = getDexieTable('vehicleExpenseCategories');
-      if (catTbl) await catTbl.delete(id);
+      if (catTbl) {
+        await catTbl.delete(id);
+      } else {
+        const uTbl = getDexieTable('universalJson');
+        let customCats = JSON.parse(localStorage.getItem(`veh_cats_${user.uid}`) || '[]');
+        customCats = customCats.filter((c) => c.id !== id);
+        localStorage.setItem(`veh_cats_${user.uid}`, JSON.stringify(customCats));
+        if (uTbl) {
+          await uTbl.put({ id: `veh_cats_${user.uid}`, key: `veh_cats_${user.uid}`, value: customCats, updatedAt: new Date().toISOString() });
+        }
+      }
       notifyDexieMutated('vehicleExpenseCategories', 'delete', null, id);
-
       setCategories((p) => p.filter((c) => c.id !== id));
       showToast(`✅ ${t.categoryDeleted}`);
     } catch (e) { showToast(`❌ ${e.message}`); }
   };
 
-  /* ── Receipt ── */
+  /* ── Receipt Handling ── */
   const handleReceiptFile = async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
@@ -978,11 +1035,9 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
         supId = `sup_${Date.now()}`;
       }
       payload.id = supId;
-
       const supTbl = getDexieTable('suppliers');
       if (supTbl) await supTbl.put(payload);
       notifyDexieMutated('suppliers', 'put', payload, supId);
-
       setSuppliers((p) => [...p, payload]);
       setForm((p) => ({ ...p, expenseBy: payload.name, expenseBySupplierId: supId }));
       setShowSupplierModal(false); setShowNewSupplier(false);
@@ -996,10 +1051,17 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   const addItemRow    = () => setForm((p) => ({ ...p, expenseItems: [...(p.expenseItems || []), { itemId: '', itemName: '', qty: '1', unitPrice: '', unit: '', itemImage: '' }] }));
   const removeItemRow = (i) => setForm((p) => ({ ...p, expenseItems: (p.expenseItems || []).filter((_, j) => j !== i) }));
   const updateItemRow = (i, patch) => setForm((p) => ({ ...p, expenseItems: (p.expenseItems || []).map((r, j) => j === i ? { ...r, ...patch } : r) }));
+
   const handleSelectInventoryItem = (idx, item) => {
     if (!item) { updateItemRow(idx, { itemId: '', itemName: '', unit: '', itemImage: '' }); return; }
     const img = getItemImageUrl(item);
-    updateItemRow(idx, { itemId: item.id, itemName: item.name || '', unitPrice: toNum(item.buyingPrice) > 0 ? String(item.buyingPrice) : '', unit: item.uomName || '', itemImage: img || '' });
+    updateItemRow(idx, {
+      itemId: item.id,
+      itemName: item.name || '',
+      unitPrice: toNum(item.buyingPrice) > 0 ? String(item.buyingPrice) : (toNum(item.sellingPrice) > 0 ? String(item.sellingPrice) : ''),
+      unit: item.uomName || item.unit || '',
+      itemImage: img || ''
+    });
   };
 
   /* ── Reset ── */
@@ -1029,7 +1091,14 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       serviceKm:       exp.serviceKm       !== undefined ? String(exp.serviceKm)       : '',
       nextServiceKm:   exp.nextServiceKm   !== undefined ? String(exp.nextServiceKm)   : '',
       expenseItems: Array.isArray(exp.expenseItems)
-        ? exp.expenseItems.map((r) => ({ itemId: r.itemId || '', itemName: r.itemName || '', qty: String(r.qty ?? 1), unitPrice: String(r.unitPrice ?? ''), unit: r.unit || '', itemImage: r.itemImage || '' }))
+        ? exp.expenseItems.map((r) => ({
+            itemId: r.itemId || '',
+            itemName: r.itemName || '',
+            qty: String(r.qty ?? 1),
+            unitPrice: String(r.unitPrice ?? ''),
+            unit: r.unit || '',
+            itemImage: r.itemImage || ''
+          }))
         : [],
     });
     setEditingId(exp.id); setShowReceiptSource(false); setShowForm(true);
@@ -1083,7 +1152,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       let currentExpId = editingId;
 
       if (isPro) {
-        // Cloud Save
+        // CLOUD SAVE (PRO MODE)
         if (editingId) {
           delete payload.createdAt;
           payload.updatedAt = serverTimestamp();
@@ -1094,6 +1163,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
           currentExpId = docRef.id;
         }
 
+        // Cash flow ledger entry
         if (!editingId && form.paymentMethod === 'cash') {
           await addDoc(collection(db, `users/${user.uid}/cashTransactions`), {
             type: 'out', source: 'vehicleExpense',
@@ -1108,7 +1178,8 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
           });
         }
 
-        if (!editingId && form.paymentMethod === 'bank' && form.bankAccountId) {
+        // Bank ledger update
+        if (!editingId && needsBank && form.bankAccountId) {
           const bankRef = doc(db, `users/${user.uid}/bankAccounts`, form.bankAccountId);
           await updateDoc(bankRef, { currentBalance: increment(-amount), liveBalance: increment(-amount), updatedAt: serverTimestamp() });
           await addDoc(collection(db, `users/${user.uid}/bankTransactions`), {
@@ -1119,8 +1190,38 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
             date: txTs, createdAt: serverTimestamp(), uid: user.uid, userId: user.uid
           });
         }
+
+        // Supplier ledger update (Credit)
+        if (!editingId && form.paymentMethod === 'credit' && form.expenseBySupplierId) {
+          try {
+            const supRef = doc(db, 'suppliers', form.expenseBySupplierId);
+            await updateDoc(supRef, {
+              balance: increment(amount),
+              currentBalance: increment(amount),
+              updatedAt: serverTimestamp()
+            });
+          } catch (e) {
+            console.warn('Supplier credit balance update warning:', e);
+          }
+        }
+
+        // Inventory Stock Deduction (If items were used)
+        if (!editingId && normalizedItems.length > 0) {
+          for (const it of normalizedItems) {
+            if (it.itemId) {
+              try {
+                await updateDoc(doc(db, 'items', it.itemId), {
+                  stock: increment(-toNum(it.qty || 1)),
+                  updatedAt: serverTimestamp()
+                });
+              } catch (e) {
+                console.warn('Stock decrement cloud error:', e);
+              }
+            }
+          }
+        }
       } else {
-        // Free Mode (Local IndexedDB + Hard Disk Master JSON Mirroring)
+        // FREE MODE (0% Firebase Quota - Local Dexie + Auto Drive Mirror)
         if (!currentExpId) currentExpId = `vexp_${Date.now()}`;
         payload.id = currentExpId;
 
@@ -1142,7 +1243,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
           notifyDexieMutated('cashTransactions', 'put', cashTx, cashTx.id);
         }
 
-        if (!editingId && form.paymentMethod === 'bank' && form.bankAccountId) {
+        if (!editingId && needsBank && form.bankAccountId) {
           const bTbl = getDexieTable('bankAccounts');
           if (bTbl) {
             const acc = await bTbl.get(form.bankAccountId);
@@ -1170,6 +1271,42 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
           if (btxTbl) await btxTbl.put(bankTx);
           notifyDexieMutated('bankTransactions', 'put', bankTx, bankTx.id);
         }
+
+        if (!editingId && form.paymentMethod === 'credit' && form.expenseBySupplierId) {
+          const supTbl = getDexieTable('suppliers');
+          if (supTbl) {
+            const sup = await supTbl.get(form.expenseBySupplierId);
+            if (sup) {
+              const newBal = toNum(sup.balance || sup.currentBalance || 0) + amount;
+              const updatedSup = {
+                ...sup,
+                balance: newBal,
+                currentBalance: newBal,
+                updatedAt: nowIso
+              };
+              await supTbl.put(updatedSup);
+              notifyDexieMutated('suppliers', 'put', updatedSup, updatedSup.id);
+            }
+          }
+        }
+
+        // Inventory Stock Deduction (Local)
+        if (!editingId && normalizedItems.length > 0) {
+          const itmTbl = getDexieTable('items');
+          if (itmTbl) {
+            for (const it of normalizedItems) {
+              if (it.itemId) {
+                const found = await itmTbl.get(it.itemId);
+                if (found) {
+                  const newStock = Math.max(0, toNum(found.stock || 0) - toNum(it.qty || 1));
+                  const updatedItem = { ...found, stock: newStock, updatedAt: nowIso };
+                  await itmTbl.put(updatedItem);
+                  notifyDexieMutated('items', 'put', updatedItem, it.itemId);
+                }
+              }
+            }
+          }
+        }
       }
 
       // Always update local Dexie table for offline fast reading & hard disk mirror
@@ -1178,7 +1315,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       if (expTbl) await expTbl.put(payload);
       notifyDexieMutated('vehicleExpenses', 'put', payload, currentExpId);
 
-      // Update state
+      // Update in-memory state
       setExpenses((prev) => {
         const existing = prev.findIndex((e) => e.id === currentExpId);
         if (existing >= 0) {
@@ -1192,23 +1329,43 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       showToast(editingId ? `✅ ${t.updated}` : `✅ ${t.saved}`);
       resetForm();
     } catch (err) {
-      console.error(err);
+      console.error('Save vehicle expense error:', err);
       showToast(`❌ ${err.message}`);
     } finally {
       setSaving(false);
     }
   };
 
-  /* ── Delete ── */
+  /* ── Delete with Double-Entry Transaction Cascading ── */
   const handleDelete = async (id) => {
     if (!window.confirm(t.deleteConfirm)) return;
     try {
       if (isPro) {
         await deleteDoc(doc(db, `users/${user.uid}/vehicleExpenses`, id));
+
+        // Delete linked cash transactions
         try {
-          const q2 = query(collection(db, `users/${user.uid}/cashTransactions`), where('expenseId', '==', id), where('source', '==', 'vehicleExpense'));
-          const snap = await getDocs(q2);
-          await Promise.all(snap.docs.map((d) => deleteDoc(doc(db, `users/${user.uid}/cashTransactions`, d.id))));
+          const qCash = query(collection(db, `users/${user.uid}/cashTransactions`), where('expenseId', '==', id), where('source', '==', 'vehicleExpense'));
+          const snapCash = await getDocs(qCash);
+          await Promise.all(snapCash.docs.map((d) => deleteDoc(doc(db, `users/${user.uid}/cashTransactions`, d.id))));
+        } catch {}
+
+        // Refund and delete linked bank transactions
+        try {
+          const refCode = `VEXP-${id.slice(-6).toUpperCase()}`;
+          const qBank = query(collection(db, `users/${user.uid}/bankTransactions`), where('reference', '==', refCode));
+          const snapBank = await getDocs(qBank);
+          for (const bDoc of snapBank.docs) {
+            const bData = bDoc.data();
+            if (bData.accountId && bData.amount) {
+              await updateDoc(doc(db, `users/${user.uid}/bankAccounts`, bData.accountId), {
+                currentBalance: increment(toNum(bData.amount)),
+                liveBalance: increment(toNum(bData.amount)),
+                updatedAt: serverTimestamp()
+              });
+            }
+            await deleteDoc(doc(db, `users/${user.uid}/bankTransactions`, bDoc.id));
+          }
         } catch {}
       }
 
@@ -1217,6 +1374,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
       if (expTbl) await expTbl.delete(id);
       notifyDexieMutated('vehicleExpenses', 'delete', null, id);
 
+      // Clean local cash transactions
       const ctxTbl = getDexieTable('cashTransactions');
       if (ctxTbl) {
         const cashMatches = await ctxTbl.where('expenseId').equals(id).toArray();
@@ -1226,10 +1384,38 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
         }
       }
 
+      // Clean local bank transactions and refund account
+      const btxTbl = getDexieTable('bankTransactions');
+      const bTbl = getDexieTable('bankAccounts');
+      if (btxTbl) {
+        const refCode = `VEXP-${id.slice(-6).toUpperCase()}`;
+        const bankMatches = await btxTbl.where('reference').equals(refCode).toArray();
+        for (const bm of bankMatches) {
+          if (bTbl && bm.accountId && bm.amount) {
+            const acc = await bTbl.get(bm.accountId);
+            if (acc) {
+              const refunded = {
+                ...acc,
+                currentBalance: toNum(acc.currentBalance) + toNum(bm.amount),
+                liveBalance: toNum(acc.liveBalance || acc.currentBalance) + toNum(bm.amount),
+                updatedAt: new Date().toISOString()
+              };
+              await bTbl.put(refunded);
+              notifyDexieMutated('bankAccounts', 'put', refunded, refunded.id);
+            }
+          }
+          await btxTbl.delete(bm.id);
+          notifyDexieMutated('bankTransactions', 'delete', null, bm.id);
+        }
+      }
+
       setExpenses((p) => p.filter((e) => e.id !== id));
       if (expandedId === id) setExpandedId(null);
       showToast(`✅ ${t.deleted}`);
-    } catch (e) { showToast(`❌ ${e.message}`); }
+    } catch (e) {
+      console.error('Delete expense error:', e);
+      showToast(`❌ ${e.message}`);
+    }
   };
 
   /* ── Duplicate ── */
@@ -1296,7 +1482,10 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
 
       setExpenses((p) => [data, ...p]);
       showToast(`✅ ${t.duplicated}`);
-    } catch (e) { showToast(`❌ ${e.message}`); }
+    } catch (e) {
+      console.error('Duplicate expense error:', e);
+      showToast(`❌ ${e.message}`);
+    }
   };
 
   /* ── Export ── */
@@ -1314,13 +1503,13 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   const handlePrint = () => {
     const el = printRef.current; if (!el) return;
     const w  = window.open('', '_blank'); if (!w) return;
-    w.document.write(`<html><head><title>🚛 ${t.pageTitle}</title><style>body{font-family:Arial;padding:20px;font-size:12px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #ddd;padding:6px}th{background:#f0f0f0}h1{font-size:18px}.total{font-size:16px;font-weight:bold;margin:10px 0}</style></head><body><h1>🚛 ${t.pageTitle}</h1><div class="total">${t.total}: Rs.${fmtC(stats.total)} (${stats.count})</div>${el.innerHTML}</body></html>`);
+    w.document.write(`<html><head><title>🚛 ${t.pageTitle}</title><style>body{font-family:Arial,sans-serif;padding:20px;font-size:12px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #ddd;padding:6px}th{background:#f0f0f0}h1{font-size:18px}.total{font-size:16px;font-weight:bold;margin:10px 0}</style></head><body><h1>🚛 ${t.pageTitle}</h1><div class="total">${t.total}: Rs.${fmtC(stats.total)} (${stats.count})</div>${el.innerHTML}</body></html>`);
     w.document.close();
     w.onafterprint = () => w.close();
     setTimeout(() => { w.focus(); w.print(); }, 500);
   };
 
-  /* ── Loading ── */
+  /* ── Loading Spinner ── */
   if (loading) return (
     <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', height: '40vh' }}>
       <div style={{ width: 44, height: 44, border: '4px solid #e2e8f0', borderTopColor: '#ef4444', borderRadius: '50%', animation: 'spin .8s linear infinite' }} />
@@ -1335,6 +1524,8 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
   return (
     <div style={{ maxWidth: 1200, margin: '0 auto', padding: '0 8px 80px', fontFamily: '-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif', background: '#f8fafc', minHeight: '100vh' }}>
       <style>{`@keyframes spin{to{transform:rotate(360deg)}}@media print{.noPrint{display:none!important}}`}</style>
+
+      {/* Floating Toast Message */}
       {toast && (
         <div style={{ position: 'fixed', top: 20, left: '50%', transform: 'translateX(-50%)', background: '#1e293b', color: '#fff', padding: '12px 24px', borderRadius: 10, zIndex: 9999, fontSize: 15, fontWeight: 600, boxShadow: '0 8px 24px rgba(0,0,0,.2)' }}>
           {toast}
@@ -1535,7 +1726,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                       </div>
                       <div style={{ textAlign: 'right' }}>
                         <div style={{ fontWeight: 900, fontSize: 20, color: '#dc2626' }}>Rs.{fmtC(exp.amount)}</div>
-                        <div style={{ fontSize: 11, color: '#94a3b8' }}>{isExpanded ? '🔼' : '🔽'}</div>
+                        <div style={{ fontSize: 11, color: '#94a3b8' }}>{isExpanded ? '▲' : '▼'}</div>
                       </div>
                     </div>
                     {isExpanded && (
@@ -1663,6 +1854,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   <input type="time" value={form.expenseTime} onChange={(e) => setField('expenseTime', e.target.value)} style={ST.inp} />
                 </div>
               </div>
+
               {/* Expense Type */}
               <div style={{ marginBottom: 16 }}>
                 <label style={ST.formLabel}>📌 {t.expenseType} *</label>
@@ -1675,7 +1867,8 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   ))}
                 </div>
               </div>
-              {/* FUEL */}
+
+              {/* FUEL TRACKING */}
               {form.expenseType === 'fuel' && (
                 <div style={{ background: '#fff7ed', border: '2px solid #fdba74', borderRadius: 14, padding: 16, marginBottom: 14 }}>
                   <div style={{ fontSize: 15, fontWeight: 800, color: '#ea580c', marginBottom: 12 }}>⛽ {t.fuelTracking}</div>
@@ -1701,7 +1894,8 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   </div>
                 </div>
               )}
-              {/* TYRE */}
+
+              {/* TYRE TRACKING */}
               {form.expenseType === 'tyre' && (
                 <div style={{ background: '#eff6ff', border: '2px solid #93c5fd', borderRadius: 14, padding: 16, marginBottom: 14 }}>
                   <div style={{ fontSize: 15, fontWeight: 800, color: '#2563eb', marginBottom: 12 }}>🛞 {t.tyreTracking}</div>
@@ -1734,7 +1928,8 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   </div>
                 </div>
               )}
-              {/* SERVICE */}
+
+              {/* SERVICE TRACKING */}
               {form.expenseType === 'service' && (
                 <div style={{ background: '#faf5ff', border: '2px solid #c4b5fd', borderRadius: 14, padding: 16, marginBottom: 14 }}>
                   <div style={{ fontSize: 15, fontWeight: 800, color: '#7c3aed', marginBottom: 12 }}>🔧 {t.serviceTracking}</div>
@@ -1746,7 +1941,8 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   <div><label style={ST.formLabelSm}>{t.serviceDetails}</label><textarea value={form.serviceDetails} onChange={(e) => setField('serviceDetails', e.target.value)} rows={2} style={{ ...ST.inpSm, resize: 'vertical', fontFamily: 'inherit' }} /></div>
                 </div>
               )}
-              {/* Amount */}
+
+              {/* AMOUNT */}
               <div style={{ marginBottom: 14 }}>
                 <label style={ST.formLabel}>💰 {t.amount} *</label>
                 <input
@@ -1761,23 +1957,26 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   {hasItems ? `ℹ️ ${t.itemsAutoAmount}` : form.expenseType === 'fuel' && fs.autoAmt > 0 ? `ℹ️ Auto: ${fmtQ(fs.litres)}L x Rs.${fmtC(form.pricePerLitre)} = Rs.${fmtC(fs.autoAmt)}` : `✍️ ${t.manualAmount}`}
                 </div>
               </div>
-              {/* Description */}
+
+              {/* DESCRIPTION */}
               <div style={{ marginBottom: 14 }}>
                 <label style={ST.formLabel}>📝 {t.description}</label>
                 <input value={form.description} onChange={(e) => setField('description', e.target.value)} style={ST.inp} />
               </div>
-              {/* Payment */}
+
+              {/* PAYMENT METHOD */}
               <div style={{ marginBottom: 14 }}>
                 <label style={ST.formLabel}>💳 {t.paymentMethod}</label>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {PAY_METHODS.map((pm) => (
-                    <button key={pm.value} onClick={() => setForm((p) => ({ ...p, paymentMethod: pm.value, bankAccountId: pm.needsBank ? p.bankAccountId : '' }))} style={{ flex: 1, padding: '10px 6px', borderRadius: 8, cursor: 'pointer', fontWeight: 600, fontSize: 12, minWidth: 70, border: form.paymentMethod === pm.value ? '2px solid #3b82f6' : '1px solid #e2e8f0', background: form.paymentMethod === pm.value ? '#eff6ff' : 'white', color: form.paymentMethod === pm.value ? '#3b82f6' : '#64748b' }}>
+                    <button key={pm.value} type="button" onClick={() => setForm((p) => ({ ...p, paymentMethod: pm.value, bankAccountId: pm.needsBank ? p.bankAccountId : '' }))} style={{ flex: 1, padding: '10px 6px', borderRadius: 8, cursor: 'pointer', fontWeight: 600, fontSize: 12, minWidth: 70, border: form.paymentMethod === pm.value ? '2px solid #3b82f6' : '1px solid #e2e8f0', background: form.paymentMethod === pm.value ? '#eff6ff' : 'white', color: form.paymentMethod === pm.value ? '#3b82f6' : '#64748b' }}>
                       {getPayLabel(pm.value, lang)}
                     </button>
                   ))}
                 </div>
               </div>
-              {/* Bank */}
+
+              {/* BANK ACCOUNT SELECTION */}
               {needsBank && (
                 <div style={{ marginBottom: 14, padding: 16, borderRadius: 12, background: 'linear-gradient(135deg,#eff6ff,#dbeafe)', border: '2px solid #93c5fd' }}>
                   <label style={{ ...ST.formLabel, color: '#1e40af' }}>🏦 {t.bankAccount} *</label>
@@ -1788,7 +1987,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                       {activeBanks.map((acc) => {
                         const isSel = form.bankAccountId === acc.id;
                         return (
-                          <button key={acc.id} onClick={() => setField('bankAccountId', acc.id)} style={{ padding: '12px 14px', borderRadius: 12, cursor: 'pointer', textAlign: 'left', border: isSel ? '2px solid #2563eb' : '1px solid #cbd5e1', background: isSel ? 'linear-gradient(135deg,#2563eb,#3b82f6)' : 'white', color: isSel ? 'white' : '#1e293b' }}>
+                          <button key={acc.id} type="button" onClick={() => setField('bankAccountId', acc.id)} style={{ padding: '12px 14px', borderRadius: 12, cursor: 'pointer', textAlign: 'left', border: isSel ? '2px solid #2563eb' : '1px solid #cbd5e1', background: isSel ? 'linear-gradient(135deg,#2563eb,#3b82f6)' : 'white', color: isSel ? 'white' : '#1e293b' }}>
                             <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 4 }}>🏦 {String((acc.bankName || '').split('(')[0].trim())}</div>
                             <div style={{ fontSize: 12, opacity: isSel ? .9 : .7, marginBottom: 6 }}>{String(acc.accountName || '-')}</div>
                             <div style={{ fontSize: 16, fontWeight: 900 }}>Rs.{fmtC(toNum(acc.currentBalance))}</div>
@@ -1799,7 +1998,8 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   )}
                 </div>
               )}
-              {/* Reference / Supplier */}
+
+              {/* REFERENCE & SUPPLIER */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
                 <div>
                   <label style={ST.formLabelSm}>🔖 {t.reference}</label>
@@ -1814,21 +2014,23 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   {form.expenseBy && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
                       <span style={{ padding: '6px 10px', borderRadius: 999, background: '#ecfeff', color: '#155e75', border: '1px solid #a5f3fc', fontSize: 12, fontWeight: 700 }}>👤 {String(form.expenseBy)}</span>
-                      <button onClick={handleClearSupplier} style={{ padding: '6px 10px', borderRadius: 999, border: '1px solid #e2e8f0', background: 'white', color: '#64748b', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>✕</button>
+                      <button type="button" onClick={handleClearSupplier} style={{ padding: '6px 10px', borderRadius: 999, border: '1px solid #e2e8f0', background: 'white', color: '#64748b', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>✕</button>
                     </div>
                   )}
                 </div>
               </div>
-              {/* Notes */}
+
+              {/* NOTES */}
               <div style={{ marginBottom: 14 }}>
                 <label style={ST.formLabelSm}>📋 {t.notes}</label>
                 <textarea value={form.notes} onChange={(e) => setField('notes', e.target.value)} rows={2} style={{ ...ST.inpSm, resize: 'vertical', fontFamily: 'inherit' }} />
               </div>
-              {/* Items */}
+
+              {/* INVENTORY ITEMS ATTACHMENT */}
               <div style={{ marginBottom: 16, padding: 14, borderRadius: 12, background: '#fafafc', border: '1px solid #e2e8f0' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
                   <label style={ST.formLabel}>📦 {t.expenseItems}</label>
-                  <button onClick={addItemRow} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #22c55e', background: '#f0fdf4', color: '#166534', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>➕ {t.addItem}</button>
+                  <button type="button" onClick={addItemRow} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #22c55e', background: '#f0fdf4', color: '#166534', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>➕ {t.addItem}</button>
                 </div>
                 <div style={{ fontSize: 11, color: '#64748b', marginBottom: 8 }}>{t.itemsAutoNote}</div>
                 {!(form.expenseItems || []).length ? (
@@ -1847,7 +2049,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                             <div style={{ flex: 1 }}>
                               <ItemSearchDropdown inventoryItems={inventoryItems} value={row.itemId || ''} currentName={row.itemName || ''} onSelect={(item) => handleSelectInventoryItem(idx, item)} onNameChange={(v) => updateItemRow(idx, { itemName: v })} t={t} />
                             </div>
-                            <button onClick={() => removeItemRow(idx)} style={{ width: 40, height: 40, borderRadius: 8, border: '1px solid #fecaca', background: '#fef2f2', color: '#dc2626', cursor: 'pointer', fontWeight: 700, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 14 }}>✕</button>
+                            <button type="button" onClick={() => removeItemRow(idx)} style={{ width: 40, height: 40, borderRadius: 8, border: '1px solid #fecaca', background: '#fef2f2', color: '#dc2626', cursor: 'pointer', fontWeight: 700, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 14 }}>✕</button>
                           </div>
                           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
                             <div><label style={ST.formLabelSm}>{t.qty}</label><input type="number" min="0" step="0.01" value={row.qty || ''} onChange={(e) => updateItemRow(idx, { qty: e.target.value })} style={ST.inpSm} /></div>
@@ -1865,7 +2067,8 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                   <span>Rs.{fmtC(itemsTotal)}</span>
                 </div>
               </div>
-              {/* Receipt */}
+
+              {/* RECEIPT ATTACHMENT */}
               <div style={{ marginBottom: 16 }}>
                 <label style={ST.formLabel}>📷 {t.receipt}</label>
                 <input type="file" accept="image/*" ref={receiptBrowseRef} onChange={handleReceiptFile} style={{ display: 'none' }} />
@@ -1873,30 +2076,31 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                 {form.receipt ? (
                   <div style={{ position: 'relative' }}>
                     <img src={form.receipt} alt="Receipt" style={{ width: '100%', height: 140, objectFit: 'cover', borderRadius: 10, border: '2px solid #16a34a' }} />
-                    <button onClick={() => { setField('receipt', null); setShowReceiptSource(false); }} style={{ position: 'absolute', top: 6, right: 6, background: 'rgba(239,68,68,.9)', color: 'white', border: 'none', borderRadius: '50%', width: 28, height: 28, fontSize: 14, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✕</button>
+                    <button type="button" onClick={() => { setField('receipt', null); setShowReceiptSource(false); }} style={{ position: 'absolute', top: 6, right: 6, background: 'rgba(239,68,68,.9)', color: 'white', border: 'none', borderRadius: '50%', width: 28, height: 28, fontSize: 14, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✕</button>
                   </div>
                 ) : (
                   <>
-                    <button onClick={() => setShowReceiptSource((p) => !p)} style={{ width: '100%', padding: 14, border: '2px dashed #cbd5e1', borderRadius: 10, background: '#f8fafc', color: '#64748b', cursor: 'pointer', fontWeight: 600, fontSize: 14 }}>📷 {t.addReceipt}</button>
+                    <button type="button" onClick={() => setShowReceiptSource((p) => !p)} style={{ width: '100%', padding: 14, border: '2px dashed #cbd5e1', borderRadius: 10, background: '#f8fafc', color: '#64748b', cursor: 'pointer', fontWeight: 600, fontSize: 14 }}>📷 {t.addReceipt}</button>
                     {showReceiptSource && (
                       <div style={{ marginTop: 10, padding: 14, borderRadius: 12, background: '#f8fafc', border: '2px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: 10 }}>
                         <p style={{ margin: 0, fontSize: 13, fontWeight: 700, color: '#334155', textAlign: 'center' }}>📂 {t.receiptSource}</p>
-                        <button onClick={() => receiptBrowseRef.current?.click()} style={{ width: '100%', padding: 13, borderRadius: 10, border: '2px solid #3b82f6', background: '#eff6ff', color: '#1d4ed8', fontWeight: 700, fontSize: 14, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10 }}>
+                        <button type="button" onClick={() => receiptBrowseRef.current?.click()} style={{ width: '100%', padding: 13, borderRadius: 10, border: '2px solid #3b82f6', background: '#eff6ff', color: '#1d4ed8', fontWeight: 700, fontSize: 14, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10 }}>
                           <span style={{ fontSize: 22 }}>🖼️</span>{t.gallery}
                         </button>
-                        <button onClick={() => receiptCameraRef.current?.click()} style={{ width: '100%', padding: 13, borderRadius: 10, border: '2px solid #16a34a', background: '#f0fdf4', color: '#15803d', fontWeight: 700, fontSize: 14, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10 }}>
+                        <button type="button" onClick={() => receiptCameraRef.current?.click()} style={{ width: '100%', padding: 13, borderRadius: 10, border: '2px solid #16a34a', background: '#f0fdf4', color: '#15803d', fontWeight: 700, fontSize: 14, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10 }}>
                           <span style={{ fontSize: 22 }}>📷</span>{t.camera}
                         </button>
-                        <button onClick={() => setShowReceiptSource(false)} style={{ width: '100%', padding: 10, borderRadius: 10, border: 'none', background: '#e2e8f0', color: '#475569', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}>{t.cancel}</button>
+                        <button type="button" onClick={() => setShowReceiptSource(false)} style={{ width: '100%', padding: 10, borderRadius: 10, border: 'none', background: '#e2e8f0', color: '#475569', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}>{t.cancel}</button>
                       </div>
                     )}
                   </>
                 )}
               </div>
-              {/* Save */}
+
+              {/* SAVE / SUBMIT BUTTONS */}
               <div style={{ display: 'flex', gap: 10 }}>
-                <button onClick={resetForm} style={{ flex: 1, padding: 14, background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 10, fontWeight: 700, fontSize: 15, cursor: 'pointer' }}>{t.cancel}</button>
-                <button onClick={handleSave} disabled={saving} style={{ flex: 2, padding: 14, background: saving ? '#94a3b8' : 'linear-gradient(135deg,#dc2626,#ef4444)', color: 'white', border: 'none', borderRadius: 10, fontWeight: 900, fontSize: 16, cursor: saving ? 'not-allowed' : 'pointer', opacity: saving ? .6 : 1 }}>
+                <button type="button" onClick={resetForm} style={{ flex: 1, padding: 14, background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 10, fontWeight: 700, fontSize: 15, cursor: 'pointer' }}>{t.cancel}</button>
+                <button type="button" onClick={handleSave} disabled={saving} style={{ flex: 2, padding: 14, background: saving ? '#94a3b8' : 'linear-gradient(135deg,#dc2626,#ef4444)', color: 'white', border: 'none', borderRadius: 10, fontWeight: 900, fontSize: 16, cursor: saving ? 'not-allowed' : 'pointer', opacity: saving ? .6 : 1 }}>
                   {saving ? `⏳ ${t.saving}` : editingId ? `✅ ${t.update}` : `💾 ${t.save}`}
                 </button>
               </div>
@@ -1915,14 +2119,14 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
             </div>
             <div style={{ padding: 22, overflowY: 'auto', flex: 1 }}>
               <input value={supplierSearch} onChange={(e) => setSupplierSearch(e.target.value)} placeholder={t.searchSupplier} style={{ ...ST.inpSm, marginBottom: 12 }} />
-              <button onClick={() => setShowNewSupplier((p) => !p)} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #22c55e', background: '#f0fdf4', color: '#166534', fontSize: 12, fontWeight: 700, cursor: 'pointer', marginBottom: 12 }}>➕ {t.newSupplier}</button>
+              <button type="button" onClick={() => setShowNewSupplier((p) => !p)} style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #22c55e', background: '#f0fdf4', color: '#166534', fontSize: 12, fontWeight: 700, cursor: 'pointer', marginBottom: 12 }}>➕ {t.newSupplier}</button>
               {showNewSupplier && (
                 <div style={{ padding: 14, borderRadius: 12, background: '#f0fdfa', border: '1px solid #99f6e4', marginBottom: 12 }}>
                   <div style={{ display: 'grid', gap: 8 }}>
                     <input value={newSupplier.name} onChange={(e) => setNewSupplier((p) => ({ ...p, name: e.target.value }))} placeholder={t.supplierName} style={ST.inpSm} />
                     <input value={newSupplier.companyName} onChange={(e) => setNewSupplier((p) => ({ ...p, companyName: e.target.value }))} placeholder={t.companyName} style={ST.inpSm} />
                     <input value={newSupplier.phone} onChange={(e) => setNewSupplier((p) => ({ ...p, phone: e.target.value }))} placeholder={t.phone} style={ST.inpSm} />
-                    <button onClick={handleCreateSupplier} disabled={creatingSupplier} style={{ padding: 14, background: creatingSupplier ? '#94a3b8' : 'linear-gradient(135deg,#0f766e,#14b8a6)', color: 'white', border: 'none', borderRadius: 10, fontWeight: 900, cursor: creatingSupplier ? 'not-allowed' : 'pointer', opacity: creatingSupplier ? .7 : 1 }}>
+                    <button type="button" onClick={handleCreateSupplier} disabled={creatingSupplier} style={{ padding: 14, background: creatingSupplier ? '#94a3b8' : 'linear-gradient(135deg,#0f766e,#14b8a6)', color: 'white', border: 'none', borderRadius: 10, fontWeight: 900, cursor: creatingSupplier ? 'not-allowed' : 'pointer', opacity: creatingSupplier ? .7 : 1 }}>
                       {creatingSupplier ? `⏳ ${t.saving}` : `✅ ${t.saveSupplier}`}
                     </button>
                   </div>
@@ -1937,7 +2141,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                 ) : supplierListFiltered.map((sup) => {
                   const isS = form.expenseBySupplierId === sup.id;
                   return (
-                    <button key={sup.id} onClick={() => handleSelectSupplier(sup)} style={{ width: '100%', padding: '12px 14px', borderRadius: 12, border: `1px solid ${isS ? '#14b8a6' : '#e2e8f0'}`, background: isS ? '#f0fdfa' : 'white', display: 'flex', justifyContent: 'space-between', alignItems: 'center', textAlign: 'left', cursor: 'pointer', marginBottom: 8 }}>
+                    <button key={sup.id} type="button" onClick={() => handleSelectSupplier(sup)} style={{ width: '100%', padding: '12px 14px', borderRadius: 12, border: `1px solid ${isS ? '#14b8a6' : '#e2e8f0'}`, background: isS ? '#f0fdfa' : 'white', display: 'flex', justifyContent: 'space-between', alignItems: 'center', textAlign: 'left', cursor: 'pointer', marginBottom: 8 }}>
                       <div>
                         <div style={{ fontWeight: 700, fontSize: 14 }}>{String(sup.name || '')}</div>
                         {sup.companyName && <div style={{ fontSize: 12, color: '#64748b' }}>{String(sup.companyName)}</div>}
@@ -1953,7 +2157,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
         </div>
       )}
 
-      {/* CATEGORY MODAL */}
+      {/* CATEGORY MANAGEMENT MODAL */}
       {showCategoryModal && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)', backdropFilter: 'blur(4px)', zIndex: 10001, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
           <div style={{ background: 'white', borderRadius: 18, width: '100%', maxWidth: 420, maxHeight: '94vh', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
@@ -1964,7 +2168,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
             <div style={{ padding: 22, overflowY: 'auto', flex: 1 }}>
               <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
                 <input value={newCatName} onChange={(e) => setNewCatName(e.target.value)} placeholder={t.newCategoryName} onKeyDown={(e) => e.key === 'Enter' && handleAddCategory()} style={{ flex: 1, padding: 12, borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 14, boxSizing: 'border-box' }} />
-                <button onClick={handleAddCategory} style={{ padding: '12px 16px', background: '#3b82f6', color: 'white', border: 'none', borderRadius: 8, fontWeight: 700, cursor: 'pointer' }}>➕</button>
+                <button type="button" onClick={handleAddCategory} style={{ padding: '12px 16px', background: '#3b82f6', color: 'white', border: 'none', borderRadius: 8, fontWeight: 700, cursor: 'pointer' }}>➕</button>
               </div>
               <div style={{ maxHeight: '50vh', overflowY: 'auto' }}>
                 {categories.map((cat, idx) => (
@@ -1975,7 +2179,7 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <div style={{ width: 12, height: 12, borderRadius: '50%', background: cat.color }} />
-                      {cat.isCustom && <button onClick={() => handleDeleteCategory(cat.id)} style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: 6, padding: '4px 8px', fontSize: 12, cursor: 'pointer', fontWeight: 700 }}>🗑️</button>}
+                      {cat.isCustom && <button type="button" onClick={() => handleDeleteCategory(cat.id)} style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: 6, padding: '4px 8px', fontSize: 12, cursor: 'pointer', fontWeight: 700 }}>🗑️</button>}
                     </div>
                   </div>
                 ))}
@@ -1985,12 +2189,12 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
         </div>
       )}
 
-      {/* RECEIPT VIEWER */}
+      {/* RECEIPT VIEWER LIGHTBOX */}
       {viewReceipt && (
         <div onClick={() => setViewReceipt(null)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.92)', zIndex: 10002, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
           <div onClick={(e) => e.stopPropagation()} style={{ position: 'relative' }}>
             <img src={viewReceipt} alt="Receipt" style={{ maxWidth: '92vw', maxHeight: '85vh', objectFit: 'contain', borderRadius: 12 }} />
-            <button onClick={() => setViewReceipt(null)} style={{ position: 'absolute', top: -14, right: -14, background: '#ef4444', color: 'white', border: '3px solid white', borderRadius: '50%', width: 38, height: 38, fontSize: 18, cursor: 'pointer', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✕</button>
+            <button type="button" onClick={() => setViewReceipt(null)} style={{ position: 'absolute', top: -14, right: -14, background: '#ef4444', color: 'white', border: '3px solid white', borderRadius: '50%', width: 38, height: 38, fontSize: 18, cursor: 'pointer', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✕</button>
           </div>
         </div>
       )}

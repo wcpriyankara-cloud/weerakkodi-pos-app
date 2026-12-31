@@ -10,7 +10,7 @@ import {
   onSnapshot,
 } from 'firebase/firestore';
 import { db, auth } from '../../firebaseConfig';
-import localDb from '@/lib/dexieDb';
+import rawDexieDb from '@/lib/dexieDb';
 import { T } from './translations';
 import { S } from './styles';
 import {
@@ -26,12 +26,19 @@ import {
 } from './utils';
 import ContactPickerModal from './ContactPickerModal';
 
+const SUPER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
+
+// Resilient Dexie instance selector
+const localDb = rawDexieDb?.db || rawDexieDb;
+
+// Helper: Safe Dexie table selector
 const getDexieTable = (dbInstance, tableName) => {
-  if (!dbInstance) return null;
+  const target = dbInstance?.db || dbInstance || localDb;
+  if (!target) return null;
   try {
-    if (dbInstance[tableName]) return dbInstance[tableName];
-    if (typeof dbInstance.table === 'function') {
-      return dbInstance.table(tableName);
+    if (target[tableName]) return target[tableName];
+    if (typeof target.table === 'function') {
+      return target.table(tableName);
     }
   } catch {
     return null;
@@ -39,6 +46,7 @@ const getDexieTable = (dbInstance, tableName) => {
   return null;
 };
 
+// Helper: Real-time mutation notifier for Google Drive / Master JSON mirror
 const notifyDexieMutated = (tableName, detail = {}) => {
   if (typeof window !== 'undefined') {
     try {
@@ -54,7 +62,7 @@ const notifyDexieMutated = (tableName, detail = {}) => {
 };
 
 export default function CustomerPicker({
-  lang,
+  lang = 'si',
   value,
   onChange,
   uid,
@@ -63,18 +71,35 @@ export default function CustomerPicker({
   user: propUser,
   userProfile: propUserProfile,
 }) {
-  const t = T[lang] || T.si;
+  const t = T?.[lang] || T?.si || {
+    searchCustomer: 'පාරිභෝගිකයා සොයන්න...',
+    addNewCustomer: 'නව පාරිභෝගිකයෙකු එක් කරන්න',
+    newCustomerName: 'පාරිභෝගික නම',
+    newCustomerPhone: 'දුරකථන අංකය',
+    newCustomerAddress: 'ලිපිනය',
+    addCustomer: 'එක් කරන්න',
+    importContacts: 'Contacts',
+    importVCF: 'VCF ගොනුව',
+    customerAdded: 'පාරිභෝගිකයා සාර්ථකව එක් කරන ලදී!',
+    existingCustomerFound: 'පවතින පාරිභෝගිකයෙකු හමු විය!',
+    contactNotSupported: 'මෙම උපකරණය Contacts API සඳහා සහය නොදක්වයි',
+    noResults: 'ප්‍රතිඵල හමු නොවීය',
+    balance: 'ශේෂය',
+    viewAccount: 'ගිණුම බලන්න',
+  };
 
   const activeUser = propUser || auth?.currentUser || null;
   const activeProfile = propUserProfile || null;
 
+  // Pro & Super Admin Resolution (Guarantees 0% Firebase Quota on Free Tier)
   const checkIsProUser = (u, p) => {
     if (propIsPro !== undefined && propIsPro !== null) return Boolean(propIsPro);
     const email = (u?.email || p?.email || '').toLowerCase().trim();
-    if (email === 'wcpriyankara@gmail.com') return true;
+    if (email === SUPER_ADMIN_EMAIL.toLowerCase()) return true;
     if (p?.role === 'super_admin' || u?.role === 'super_admin') return true;
     if (p?.isPro === true || u?.isPro === true) return true;
-    if (p?.subscriptionPlan === 'pro' || u?.subscriptionPlan === 'pro') return true;
+    const plan = (p?.subscriptionPlan || u?.subscriptionPlan || p?.plan || '').toLowerCase();
+    if (plan === 'pro' || plan === 'premium' || plan === 'lifetime') return true;
     return false;
   };
 
@@ -97,18 +122,22 @@ export default function CustomerPicker({
 
   const ref = useRef(null);
   const vcfRef = useRef(null);
-  const supportsNative = useMemo(() => hasNativeContacts(), []);
+  const supportsNative = useMemo(() => hasNativeContacts?.() ?? false, []);
 
+  // 1. Fetch Customers from Local Dexie DB (0% Cloud Quota)
   const loadLocalCustomers = useCallback(async () => {
     if (!cleanUid) return;
     try {
-      const custTable = getDexieTable(localDb, 'customers');
+      const custTable =
+        getDexieTable(localDb, 'customers') || getDexieTable(localDb, 'contacts');
       if (!custTable) return;
+
       const all = await custTable.toArray();
       const filtered = all.filter((c) => {
-        const itemUid = c.uid || c.userId || '';
+        const itemUid = c.uid || c.userId || c.tenantId || '';
         return !itemUid || itemUid === cleanUid;
       });
+
       filtered.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
       setCustomers(filtered);
     } catch (err) {
@@ -116,11 +145,13 @@ export default function CustomerPicker({
     }
   }, [cleanUid]);
 
+  // 2. Initial Load & Pro Real-Time Firestore Sync
   useEffect(() => {
     if (!cleanUid) return;
 
     loadLocalCustomers();
 
+    // Free users strictly skip Firestore listeners to ensure 0% Quota consumption
     if (!isPro) return;
 
     let unsubscribe = () => {};
@@ -155,9 +186,11 @@ export default function CustomerPicker({
     return () => unsubscribe();
   }, [cleanUid, isPro, loadLocalCustomers]);
 
+  // 3. Auto-refresh on Cross-Device / Local Data Mutation
   useEffect(() => {
     const handleDexieMutated = (e) => {
-      if (e.detail?.table === 'customers') {
+      const mutatedTable = e.detail?.table;
+      if (mutatedTable === 'customers' || mutatedTable === 'contacts') {
         loadLocalCustomers();
       }
     };
@@ -167,61 +200,77 @@ export default function CustomerPicker({
     }
   }, [loadLocalCustomers]);
 
+  // 4. Click outside dropdown handler
   useEffect(() => {
-    const h = (e) => {
+    const handleClickOutside = (e) => {
       if (ref.current && !ref.current.contains(e.target)) {
         setOpen(false);
         setShowAdd(false);
       }
     };
-    document.addEventListener('mousedown', h);
-    return () => document.removeEventListener('mousedown', h);
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  // 5. Sync selected customer with external value prop
   useEffect(() => {
     if (value && customers.length) {
-      const f = customers.find((c) => (c.name || '').toLowerCase() === String(value).toLowerCase());
-      if (f) setSel(f);
-    } else {
+      const found = customers.find(
+        (c) =>
+          (c.name || '').toLowerCase().trim() === String(value).toLowerCase().trim() ||
+          c.id === value
+      );
+      if (found) setSel(found);
+    } else if (!value) {
       setSel(null);
     }
   }, [value, customers]);
 
+  // Filtered dropdown customer items
   const filtered = useMemo(() => {
-    if (!sc.trim()) return customers.slice(0, 20);
+    if (!sc.trim()) return customers.slice(0, 25);
     const s = sc.toLowerCase().trim();
-    const sn = normalizePhone(s);
+    const sn = normalizePhone ? normalizePhone(s) : s;
     return customers
       .filter((c) => {
         const name = (c.name || '').toLowerCase();
         const phone = c.phone || '';
-        const pn = normalizePhone(phone);
-        return name.includes(s) || phone.includes(s) || (sn && pn.includes(sn));
+        const pn = normalizePhone ? normalizePhone(phone) : phone;
+        const address = (c.address || '').toLowerCase();
+        const vehicle = (c.vehicleNumber || c.vehicleNo || '').toLowerCase();
+        return (
+          name.includes(s) ||
+          phone.includes(s) ||
+          address.includes(s) ||
+          vehicle.includes(s) ||
+          (sn && pn.includes(sn))
+        );
       })
-      .slice(0, 20);
+      .slice(0, 25);
   }, [customers, sc]);
 
+  // Apply contact details from Native picker or VCF file
   const applyContact = useCallback(
     (name, phone, photo) => {
-      const np2 = normalizePhone(phone);
+      const np2 = normalizePhone ? normalizePhone(phone) : phone;
       const existing = customers.find(
         (c) =>
-          (np2 && normalizePhone(c.phone) === np2) ||
-          (name.trim() && (c.name || '').toLowerCase() === name.toLowerCase().trim())
+          (np2 && (normalizePhone ? normalizePhone(c.phone) : c.phone) === np2) ||
+          (name.trim() && (c.name || '').toLowerCase().trim() === name.toLowerCase().trim())
       );
       if (existing) {
         setSel(existing);
-        onChange(existing.name);
+        onChange?.(existing.name);
         onCustomerData?.(existing);
         setOpen(false);
         setShowAdd(false);
         setVcfContacts(null);
-        alert(t.existingCustomerFound);
+        alert(t.existingCustomerFound || 'පවතින පාරිභෝගිකයෙකු හමු විය!');
         return;
       }
       setNewName(name);
       setNewPhone(np2);
-      setNewPhoto(photo);
+      setNewPhoto(photo || '');
       setShowAdd(true);
       setOpen(false);
       setVcfContacts(null);
@@ -230,9 +279,10 @@ export default function CustomerPicker({
     [customers, onChange, onCustomerData, t]
   );
 
+  // Native Contacts API Handler
   const handleNative = async () => {
     if (!supportsNative) {
-      alert(t.contactNotSupported);
+      alert(t.contactNotSupported || 'Contact Picker is not supported on this browser/device');
       return;
     }
     setImporting(true);
@@ -248,7 +298,7 @@ export default function CustomerPicker({
       const phone = Array.isArray(c.tel) ? c.tel[0] || '' : c.tel || '';
       let photo = '';
       const icon = Array.isArray(c.icon) ? c.icon[0] : c.icon;
-      if (icon instanceof Blob) {
+      if (icon instanceof Blob && typeof blobToDataURL === 'function') {
         try {
           photo = await blobToDataURL(icon);
         } catch {}
@@ -257,27 +307,36 @@ export default function CustomerPicker({
       }
       applyContact(name, phone, photo);
     } catch (err) {
-      if (err?.name !== 'AbortError') alert(t.contactNotSupported);
+      if (err?.name !== 'AbortError') {
+        alert(t.contactNotSupported || 'Contacts could not be imported');
+      }
     } finally {
       setImporting(false);
     }
   };
 
+  // VCF File Handler
   const handleVCF = async (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || typeof readVCFFile !== 'function') return;
     setImporting(true);
     try {
-      const contacts = await readVCFFile(file);
-      if (!contacts.length) {
-        alert('No contacts');
+      const importedList = await readVCFFile(file);
+      if (!importedList || !importedList.length) {
+        alert('VCF ගොනුව තුළ සබඳතා හමු නොවීය');
         return;
       }
-      if (contacts.length === 1)
-        applyContact(contacts[0].name, contacts[0].phone, contacts[0].photoDataUrl);
-      else setVcfContacts(contacts);
+      if (importedList.length === 1) {
+        applyContact(
+          importedList[0].name,
+          importedList[0].phone,
+          importedList[0].photoDataUrl
+        );
+      } else {
+        setVcfContacts(importedList);
+      }
     } catch {
-      alert('VCF error');
+      alert('VCF ගොනුව කියවීමේ දෝෂයක් පවතී');
     } finally {
       setImporting(false);
       e.target.value = '';
@@ -289,20 +348,24 @@ export default function CustomerPicker({
     [applyContact]
   );
 
+  // Add New Customer
   const handleAdd = async () => {
-    if (!newName.trim() || !cleanUid) return;
+    const trimmedName = newName.trim();
+    if (!trimmedName || !cleanUid) return;
     setAdding(true);
     try {
-      const pk = makePortalKey(newName.trim());
+      const pk = typeof makePortalKey === 'function' ? makePortalKey(trimmedName) : `pk_${Date.now()}`;
       const nowIso = new Date().toISOString();
       const localId = `cust_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const cleanPhone = normalizePhone ? normalizePhone(newPhone) : newPhone.trim();
 
       let createdCustomer = {
         id: localId,
         uid: cleanUid,
         userId: cleanUid,
-        name: newName.trim(),
-        phone: normalizePhone(newPhone),
+        tenantId: cleanUid,
+        name: trimmedName,
+        phone: cleanPhone,
         address: newAddress.trim(),
         currentBalance: 0,
         portalAccessKey: pk,
@@ -312,19 +375,22 @@ export default function CustomerPicker({
         updatedAt: nowIso,
       };
 
+      // 1. Save to local Dexie IndexedDB (0% Firebase Quota on Free Tier)
       const custTable = getDexieTable(localDb, 'customers');
       if (custTable) {
         await custTable.put(createdCustomer);
-        notifyDexieMutated('customers', { action: 'create', id: localId });
+        notifyDexieMutated('customers', { action: 'put', id: localId, data: createdCustomer });
       }
 
+      // 2. Pro Tier Cloud Firestore Sync
       if (isPro) {
         try {
           const docRef = await addDoc(collection(db, 'customers'), {
             uid: cleanUid,
             userId: cleanUid,
-            name: newName.trim(),
-            phone: normalizePhone(newPhone),
+            tenantId: cleanUid,
+            name: trimmedName,
+            phone: cleanPhone,
             address: newAddress.trim(),
             currentBalance: 0,
             profilePicture: newPhoto || '',
@@ -353,10 +419,10 @@ export default function CustomerPicker({
         createdCustomer,
       ]);
       setSel(createdCustomer);
-      onChange(createdCustomer.name);
+      onChange?.(createdCustomer.name);
       onCustomerData?.(createdCustomer);
-      setAddMsg(t.customerAdded);
-      setTimeout(() => setAddMsg(''), 2000);
+      setAddMsg(t.customerAdded || 'පාරිභෝගිකයා සාර්ථකව එක් කරන ලදී!');
+      setTimeout(() => setAddMsg(''), 2500);
 
       setNewName('');
       setNewPhone('');
@@ -366,7 +432,7 @@ export default function CustomerPicker({
       setOpen(false);
       setSc('');
     } catch (e) {
-      alert(e.message || 'Error adding customer');
+      alert(e.message || 'පාරිභෝගිකයා එක් කිරීමේදී දෝෂයක් සිදු විය');
     } finally {
       setAdding(false);
     }
@@ -374,7 +440,7 @@ export default function CustomerPicker({
 
   const select = (c) => {
     setSel(c);
-    onChange(c.name);
+    onChange?.(c.name);
     onCustomerData?.(c);
     setOpen(false);
     setSc('');
@@ -383,13 +449,13 @@ export default function CustomerPicker({
 
   const clear = () => {
     setSel(null);
-    onChange('');
+    onChange?.('');
     onCustomerData?.(null);
     setSc('');
   };
 
   const openAdd = () => {
-    const isP = /^[\d\+]/.test(sc.trim());
+    const isP = /^[\d+]/.test(sc.trim());
     if (isP) {
       setNewPhone(sc.trim());
       setNewName('');
@@ -411,8 +477,8 @@ export default function CustomerPicker({
         borderRadius: '0 0 12px 12px',
       }}
     >
-      <div style={{ fontWeight: 800, fontSize: 14, color: '#1d4ed8', marginBottom: 12 }}>
-        ➕ {t.addNewCustomer} {!isPro && <span style={{ fontSize: 11, color: '#64748b' }}>(PC Offline)</span>}
+      <div style={{ fontWeight: 800, fontSize: 13, color: '#1d4ed8', marginBottom: 10 }}>
+        ➕ {t.addNewCustomer} {!isPro && <span style={{ fontSize: 11, color: '#64748b' }}>(PC Offline / Drive Mirror)</span>}
       </div>
 
       {newPhoto && (
@@ -422,8 +488,8 @@ export default function CustomerPicker({
               src={newPhoto}
               alt=""
               style={{
-                width: 60,
-                height: 60,
+                width: 56,
+                height: 56,
                 borderRadius: '50%',
                 objectFit: 'cover',
                 border: '3px solid #3b82f6',
@@ -433,6 +499,7 @@ export default function CustomerPicker({
               }}
             />
             <button
+              type="button"
               onClick={() => setNewPhoto('')}
               style={{
                 position: 'absolute',
@@ -459,7 +526,7 @@ export default function CustomerPicker({
           value={newName}
           onChange={(e) => setNewName(e.target.value)}
           placeholder={`${t.newCustomerName} *`}
-          style={{ ...S.inp, fontWeight: 600 }}
+          style={{ ...S?.inp, fontWeight: 600 }}
           autoFocus
         />
         <input
@@ -468,18 +535,18 @@ export default function CustomerPicker({
           placeholder={t.newCustomerPhone}
           type="tel"
           inputMode="tel"
-          style={S.inp}
+          style={S?.inp}
         />
         {newPhone && (
           <div style={{ fontSize: 11, color: '#2563eb', fontWeight: 600 }}>
-            📱 {displayPhone(newPhone)}
+            📱 {typeof displayPhone === 'function' ? displayPhone(newPhone) : newPhone}
           </div>
         )}
         <input
           value={newAddress}
           onChange={(e) => setNewAddress(e.target.value)}
           placeholder={t.newCustomerAddress}
-          style={S.inp}
+          style={S?.inp}
         />
 
         <div style={{ display: 'flex', gap: 6 }}>
@@ -490,7 +557,7 @@ export default function CustomerPicker({
               disabled={importing}
               style={{
                 flex: 1,
-                padding: 10,
+                padding: '9px 12px',
                 borderRadius: 8,
                 border: '1px solid #c4b5fd',
                 background: '#ede9fe',
@@ -500,7 +567,7 @@ export default function CustomerPicker({
                 fontSize: 12,
               }}
             >
-              {importing ? '⏳' : '📇'}
+              {importing ? '⏳' : '📇'} {t.importContacts}
             </button>
           )}
           <button
@@ -509,7 +576,7 @@ export default function CustomerPicker({
             disabled={importing}
             style={{
               flex: 1,
-              padding: 10,
+              padding: '9px 12px',
               borderRadius: 8,
               border: '1px solid #c4b5fd',
               background: '#ede9fe',
@@ -519,29 +586,31 @@ export default function CustomerPicker({
               fontSize: 12,
             }}
           >
-            {importing ? '⏳' : '📁'}
+            {importing ? '⏳' : '📁'} {t.importVCF}
           </button>
         </div>
 
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
           <button
+            type="button"
             onClick={handleAdd}
             disabled={adding || !newName.trim()}
             style={{
               flex: 1,
-              padding: 12,
+              padding: 11,
               borderRadius: 10,
               background: adding ? '#86efac' : '#16a34a',
               color: 'white',
               border: 'none',
               fontWeight: 900,
               cursor: adding || !newName.trim() ? 'not-allowed' : 'pointer',
-              fontSize: 14,
+              fontSize: 13,
             }}
           >
             {adding ? '⏳...' : `✅ ${t.addCustomer}`}
           </button>
           <button
+            type="button"
             onClick={() => {
               setShowAdd(false);
               setNewName('');
@@ -550,7 +619,7 @@ export default function CustomerPicker({
               setNewPhoto('');
             }}
             style={{
-              padding: '12px 16px',
+              padding: '11px 16px',
               borderRadius: 10,
               background: '#f1f5f9',
               border: 'none',
@@ -594,13 +663,13 @@ export default function CustomerPicker({
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              {sel.profilePicture ? (
+              {sel.profilePicture || sel.photoURL ? (
                 <img
-                  src={sel.profilePicture}
+                  src={sel.profilePicture || sel.photoURL}
                   alt=""
                   style={{
-                    width: 48,
-                    height: 48,
+                    width: 44,
+                    height: 44,
                     borderRadius: '50%',
                     objectFit: 'cover',
                     border: '2px solid #10b981',
@@ -612,8 +681,8 @@ export default function CustomerPicker({
               ) : (
                 <div
                   style={{
-                    width: 48,
-                    height: 48,
+                    width: 44,
+                    height: 44,
                     borderRadius: '50%',
                     background: 'linear-gradient(135deg,#10b981,#059669)',
                     color: 'white',
@@ -621,30 +690,30 @@ export default function CustomerPicker({
                     alignItems: 'center',
                     justifyContent: 'center',
                     fontWeight: 900,
-                    fontSize: 20,
+                    fontSize: 18,
                   }}
                 >
                   {(sel.name || '?')[0]?.toUpperCase()}
                 </div>
               )}
               <div>
-                <div style={{ fontWeight: 800, fontSize: 15, color: '#166534' }}>
+                <div style={{ fontWeight: 800, fontSize: 14, color: '#166534' }}>
                   👤 {sel.name}
                 </div>
                 {sel.phone && (
-                  <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
-                    📱 {displayPhone(sel.phone)}
+                  <div style={{ fontSize: 11, color: '#64748b', marginTop: 1 }}>
+                    📱 {typeof displayPhone === 'function' ? displayPhone(sel.phone) : sel.phone}
                   </div>
                 )}
-                {sel.portalAccessKey && (
+                {sel.portalAccessKey && typeof getPortalLink === 'function' && (
                   <a
                     href={getPortalLink(sel.portalAccessKey)}
                     target="_blank"
                     rel="noopener noreferrer"
                     style={{
                       display: 'inline-block',
-                      marginTop: 4,
-                      fontSize: 11,
+                      marginTop: 3,
+                      fontSize: 10,
                       fontWeight: 700,
                       color: '#2563eb',
                       background: '#eff6ff',
@@ -659,14 +728,15 @@ export default function CustomerPicker({
                 )}
               </div>
             </div>
+
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <div
                 style={{
-                  background: nn(sel.currentBalance) > 0 ? '#fef2f2' : '#f0fdf4',
-                  padding: '6px 12px',
+                  background: (nn ? nn(sel.currentBalance) : Number(sel.currentBalance) || 0) > 0 ? '#fef2f2' : '#f0fdf4',
+                  padding: '5px 10px',
                   borderRadius: 8,
                   border: `1px solid ${
-                    nn(sel.currentBalance) > 0 ? '#fecaca' : '#bbf7d0'
+                    (nn ? nn(sel.currentBalance) : Number(sel.currentBalance) || 0) > 0 ? '#fecaca' : '#bbf7d0'
                   }`,
                   textAlign: 'center',
                 }}
@@ -674,7 +744,7 @@ export default function CustomerPicker({
                 <div
                   style={{
                     fontSize: 9,
-                    color: nn(sel.currentBalance) > 0 ? '#dc2626' : '#16a34a',
+                    color: (nn ? nn(sel.currentBalance) : Number(sel.currentBalance) || 0) > 0 ? '#dc2626' : '#16a34a',
                     fontWeight: 600,
                   }}
                 >
@@ -683,23 +753,27 @@ export default function CustomerPicker({
                 <div
                   style={{
                     fontWeight: 900,
-                    color: nn(sel.currentBalance) > 0 ? '#dc2626' : '#16a34a',
-                    fontSize: 14,
+                    color: (nn ? nn(sel.currentBalance) : Number(sel.currentBalance) || 0) > 0 ? '#dc2626' : '#16a34a',
+                    fontSize: 13,
                   }}
                 >
-                  {nn(sel.currentBalance) > 0 ? `Rs.${fmt(sel.currentBalance)}` : '✅ 0.00'}
+                  {(nn ? nn(sel.currentBalance) : Number(sel.currentBalance) || 0) > 0
+                    ? `Rs.${fmt ? fmt(sel.currentBalance) : sel.currentBalance}`
+                    : '✅ 0.00'}
                 </div>
               </div>
               <button
+                type="button"
                 onClick={clear}
                 style={{
                   background: '#fef2f2',
                   border: '1px solid #fecaca',
                   color: '#dc2626',
                   cursor: 'pointer',
-                  fontSize: 16,
+                  fontSize: 14,
                   borderRadius: 8,
                   padding: '6px 10px',
+                  fontWeight: 700,
                 }}
               >
                 ✕
@@ -719,15 +793,17 @@ export default function CustomerPicker({
             alignItems: 'center',
           }}
         >
-          <strong>👤 {value}</strong>
+          <strong style={{ fontSize: 13 }}>👤 {value}</strong>
           <button
+            type="button"
             onClick={clear}
             style={{
               background: 'none',
               border: 'none',
               color: '#dc2626',
               cursor: 'pointer',
-              fontSize: 18,
+              fontSize: 16,
+              fontWeight: 700,
             }}
           >
             ✕
@@ -748,12 +824,13 @@ export default function CustomerPicker({
                 placeholder={t.searchCustomer}
                 style={{
                   width: '100%',
-                  padding: '12px 14px 12px 38px',
+                  padding: '11px 14px 11px 36px',
                   borderRadius: 12,
                   border: '2px solid #3b82f6',
                   background: '#eff6ff',
                   boxSizing: 'border-box',
-                  fontSize: 14,
+                  fontSize: 13,
+                  fontWeight: 500,
                 }}
               />
               <span
@@ -762,7 +839,8 @@ export default function CustomerPicker({
                   left: 12,
                   top: '50%',
                   transform: 'translateY(-50%)',
-                  fontSize: 16,
+                  fontSize: 14,
+                  color: '#3b82f6',
                 }}
               >
                 🔍
@@ -774,7 +852,7 @@ export default function CustomerPicker({
                 onClick={handleNative}
                 disabled={importing}
                 style={{
-                  padding: '10px 12px',
+                  padding: '9px 12px',
                   background: importing
                     ? '#cbd5e1'
                     : 'linear-gradient(135deg,#6d28d9,#7c3aed)',
@@ -783,7 +861,7 @@ export default function CustomerPicker({
                   borderRadius: 10,
                   cursor: importing ? 'not-allowed' : 'pointer',
                   fontWeight: 700,
-                  fontSize: 13,
+                  fontSize: 12,
                   whiteSpace: 'nowrap',
                 }}
               >
@@ -795,14 +873,14 @@ export default function CustomerPicker({
               onClick={() => vcfRef.current?.click()}
               disabled={importing}
               style={{
-                padding: '10px 12px',
+                padding: '9px 12px',
                 background: importing ? '#cbd5e1' : '#ede9fe',
                 color: importing ? '#64748b' : '#6d28d9',
                 border: '1px solid #ddd6fe',
                 borderRadius: 10,
                 cursor: importing ? 'not-allowed' : 'pointer',
                 fontWeight: 700,
-                fontSize: 13,
+                fontSize: 12,
                 whiteSpace: 'nowrap',
               }}
             >
@@ -817,7 +895,7 @@ export default function CustomerPicker({
                 borderRadius: 8,
                 color: '#16a34a',
                 fontWeight: 700,
-                fontSize: 13,
+                fontSize: 12,
                 textAlign: 'center',
                 marginTop: 6,
               }}
@@ -845,93 +923,100 @@ export default function CustomerPicker({
             marginTop: 4,
           }}
         >
-          {filtered.map((c) => (
-            <div
-              key={c.id}
-              onClick={() => select(c)}
-              style={{
-                padding: '12px 14px',
-                borderBottom: '1px solid #f1f5f9',
-                cursor: 'pointer',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-              }}
-              onMouseEnter={(e) => (e.currentTarget.style.background = '#f0f9ff')}
-              onMouseLeave={(e) => (e.currentTarget.style.background = 'white')}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                {c.profilePicture ? (
-                  <img
-                    src={c.profilePicture}
-                    alt=""
+          {filtered.map((c) => {
+            const bal = nn ? nn(c.currentBalance) : Number(c.currentBalance) || 0;
+            return (
+              <div
+                key={c.id}
+                onClick={() => select(c)}
+                style={{
+                  padding: '10px 14px',
+                  borderBottom: '1px solid #f1f5f9',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                }}
+                onMouseEnter={(e) => (e.currentTarget.style.background = '#f0f9ff')}
+                onMouseLeave={(e) => (e.currentTarget.style.background = 'white')}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  {c.profilePicture || c.photoURL ? (
+                    <img
+                      src={c.profilePicture || c.photoURL}
+                      alt=""
+                      style={{
+                        width: 34,
+                        height: 34,
+                        borderRadius: '50%',
+                        objectFit: 'cover',
+                        border: '2px solid #10b981',
+                      }}
+                      onError={(e) => {
+                        e.target.style.display = 'none';
+                      }}
+                    />
+                  ) : (
+                    <div
+                      style={{
+                        width: 34,
+                        height: 34,
+                        borderRadius: '50%',
+                        background: '#667eea',
+                        color: 'white',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontWeight: 800,
+                        fontSize: 13,
+                      }}
+                    >
+                      {(c.name || '?')[0]?.toUpperCase()}
+                    </div>
+                  )}
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 13, color: '#1e293b' }}>
+                      👤 {c.name}
+                    </div>
+                    {c.phone && (
+                      <div style={{ fontSize: 11, color: '#64748b', marginTop: 1 }}>
+                        📱 {typeof displayPhone === 'function' ? displayPhone(c.phone) : c.phone}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {bal > 0 ? (
+                  <div
                     style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: '50%',
-                      objectFit: 'cover',
-                      border: '2px solid #10b981',
+                      background: '#fef2f2',
+                      padding: '3px 8px',
+                      borderRadius: 6,
+                      fontWeight: 800,
+                      color: '#dc2626',
+                      fontSize: 11,
+                      border: '1px solid #fecaca',
                     }}
-                    onError={(e) => {
-                      e.target.style.display = 'none';
-                    }}
-                  />
+                  >
+                    Rs.{fmt ? fmt(bal) : bal}
+                  </div>
                 ) : (
                   <div
                     style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: '50%',
-                      background: '#667eea',
-                      color: 'white',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      fontWeight: 800,
+                      background: '#f0fdf4',
+                      padding: '3px 6px',
+                      borderRadius: 6,
+                      fontWeight: 700,
+                      color: '#16a34a',
+                      fontSize: 10,
                     }}
                   >
-                    {(c.name || '?')[0]}
+                    ✅ 0.00
                   </div>
                 )}
-                <div>
-                  <div style={{ fontWeight: 700, fontSize: 14 }}>👤 {c.name}</div>
-                  {c.phone && (
-                    <div style={{ fontSize: 12, color: '#64748b', marginTop: 1 }}>
-                      📱 {displayPhone(c.phone)}
-                    </div>
-                  )}
-                </div>
               </div>
-              {nn(c.currentBalance) > 0 ? (
-                <div
-                  style={{
-                    background: '#fef2f2',
-                    padding: '4px 10px',
-                    borderRadius: 6,
-                    fontWeight: 800,
-                    color: '#dc2626',
-                    fontSize: 12,
-                    border: '1px solid #fecaca',
-                  }}
-                >
-                  Rs.{fmt(c.currentBalance)}
-                </div>
-              ) : (
-                <div
-                  style={{
-                    background: '#f0fdf4',
-                    padding: '4px 8px',
-                    borderRadius: 6,
-                    fontWeight: 700,
-                    color: '#16a34a',
-                    fontSize: 11,
-                  }}
-                >
-                  ✅
-                </div>
-              )}
-            </div>
-          ))}
+            );
+          })}
 
           {!filtered.length && sc.trim() && (
             <div
@@ -939,7 +1024,7 @@ export default function CustomerPicker({
                 padding: 16,
                 textAlign: 'center',
                 color: '#94a3b8',
-                fontSize: 13,
+                fontSize: 12,
               }}
             >
               😕 {t.noResults}
@@ -950,18 +1035,18 @@ export default function CustomerPicker({
             <div
               onClick={openAdd}
               style={{
-                padding: 14,
+                padding: 12,
                 textAlign: 'center',
                 cursor: 'pointer',
                 background: '#f0f9ff',
                 color: '#2563eb',
                 fontWeight: 800,
-                fontSize: 14,
+                fontSize: 13,
                 borderTop: '2px dashed #bfdbfe',
                 borderRadius: '0 0 12px 12px',
               }}
             >
-              {t.addNewCustomer}
+              ➕ {t.addNewCustomer}
             </div>
           )}
           {showAdd && <AddForm />}

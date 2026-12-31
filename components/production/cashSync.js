@@ -9,17 +9,23 @@ import {
   Timestamp,
 } from 'firebase/firestore';
 import { db, auth } from '../../firebaseConfig';
-import localDb from '@/lib/dexieDb';
+import rawDexieDb from '@/lib/dexieDb';
 import { nn, fmt, todayStr, expLineAmount } from './utils';
 import { PAY_TO_CASH, EXP_TO_CASH, EXP_CAT_SI } from './constants';
 
-// Helper: Safe Dexie table selector
+const SUPER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
+
+// Resilient Dexie DB instance selector (supports both default and named exports)
+const localDb = rawDexieDb?.db || rawDexieDb;
+
+// Helper: Safe Dexie table selector with fallback support
 const getDexieTable = (dbInstance, tableName) => {
-  if (!dbInstance) return null;
+  const targetDb = dbInstance?.db || dbInstance || localDb;
+  if (!targetDb) return null;
   try {
-    if (dbInstance[tableName]) return dbInstance[tableName];
-    if (typeof dbInstance.table === 'function') {
-      return dbInstance.table(tableName);
+    if (targetDb[tableName]) return targetDb[tableName];
+    if (typeof targetDb.table === 'function') {
+      return targetDb.table(tableName);
     }
   } catch {
     return null;
@@ -27,13 +33,17 @@ const getDexieTable = (dbInstance, tableName) => {
   return null;
 };
 
-// Helper: Hard Disk Master JSON auto-mirroring notifier
+// Helper: Master JSON auto-mirroring notifier (Dispatches real-time cross-device mutation event)
 const notifyDexieMutated = (tableName, detail = {}) => {
   if (typeof window !== 'undefined') {
     try {
       window.dispatchEvent(
         new CustomEvent('dexie-data-mutated', {
-          detail: { table: tableName, timestamp: Date.now(), ...detail },
+          detail: {
+            table: tableName,
+            timestamp: Date.now(),
+            ...detail,
+          },
         })
       );
     } catch (err) {
@@ -42,68 +52,104 @@ const notifyDexieMutated = (tableName, detail = {}) => {
   }
 };
 
-// Helper: Check whether the user has Pro permissions or is Super Admin
-const resolveIsPro = async (explicitIsPro, uid) => {
+// Safe number parser fallback
+const safeNn = (val) => {
+  if (typeof nn === 'function') return nn(val);
+  const parsed = Number(val);
+  return isNaN(parsed) ? 0 : parsed;
+};
+
+// Safe date string fallback
+const safeTodayStr = () => {
+  if (typeof todayStr === 'function') return todayStr();
+  return new Date().toISOString().split('T')[0];
+};
+
+// Safe expense line amount calculation
+const safeExpLineAmount = (exp) => {
+  if (typeof expLineAmount === 'function') return expLineAmount(exp);
+  const qty = safeNn(exp?.qty) || 1;
+  const unitPrice = safeNn(exp?.unitPrice || exp?.unitCost || exp?.price);
+  const total = safeNn(exp?.total || exp?.amount);
+  return total > 0 ? total : qty * unitPrice;
+};
+
+/**
+ * Helper: Check whether the user has Pro permissions or is Super Admin.
+ * Free tier users strictly consume 0% Firestore quota.
+ */
+export const resolveIsPro = async (explicitIsPro, uid) => {
   if (explicitIsPro !== undefined && explicitIsPro !== null) {
     return Boolean(explicitIsPro);
   }
 
-  // Super Admin bypass
+  // 1. Super Admin bypass (Always Pro)
   const currentEmail = (auth?.currentUser?.email || '').toLowerCase().trim();
-  if (currentEmail === 'wcpriyankara@gmail.com') return true;
+  if (currentEmail === SUPER_ADMIN_EMAIL.toLowerCase()) return true;
 
-  // Check Dexie user profile cache
+  // 2. Check local Dexie user profile cache (0% Cloud Quota)
   try {
     const profileTable =
-      getDexieTable(localDb, 'userProfile') || getDexieTable(localDb, 'users');
+      getDexieTable(localDb, 'userProfile') ||
+      getDexieTable(localDb, 'users') ||
+      getDexieTable(localDb, 'settings');
+
     if (profileTable && uid) {
       const profile = await profileTable.get(uid);
       if (profile) {
         const email = (profile.email || '').toLowerCase().trim();
-        if (email === 'wcpriyankara@gmail.com') return true;
+        if (email === SUPER_ADMIN_EMAIL.toLowerCase()) return true;
         if (
           profile.role === 'super_admin' ||
+          profile.role === 'superadmin' ||
+          profile.role === 'admin' ||
           profile.isPro === true ||
-          profile.subscriptionPlan === 'pro'
+          profile.subscriptionPlan === 'pro' ||
+          profile.subscriptionPlan === 'premium' ||
+          profile.subscriptionPlan === 'lifetime' ||
+          profile.plan === 'pro'
         ) {
           return true;
         }
       }
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    console.warn('[cashSync] Local profile resolution skipped:', err);
   }
 
   return false;
 };
 
 /**
- * Add a cash transaction record
- * Free Tier -> 100% Dexie IndexedDB + Master JSON (0% Firebase Quota)
+ * Add a cash or bank transaction record.
+ * Free Tier -> 100% Dexie IndexedDB + Drive Master JSON (0% Firebase Quota)
  * Pro Tier  -> Dexie IndexedDB + Firestore Cloud Sync
  */
 export const addCashTx = async (uid, p, isProArg) => {
   const cleanUid = (uid || '').trim();
-  if (!cleanUid || nn(p?.amount) <= 0) return;
+  const amount = safeNn(p?.amount);
+  if (!cleanUid || amount <= 0) return;
 
   const isPro = await resolveIsPro(isProArg ?? p?.isPro, cleanUid);
   const nowIso = new Date().toISOString();
   const txId = p.id || `cash_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  const paymentMethod = PAY_TO_CASH?.[p.paymentMethod] || p.paymentMethod || 'cash';
 
   const txRecord = {
     id: txId,
     uid: cleanUid,
     userId: cleanUid,
-    type: p.type || 'out',
+    tenantId: cleanUid,
+    type: p.type || 'out', // 'in' | 'out'
     category: p.category || 'other',
     source: 'production',
-    subSource: p.subSource || p.businessType || '',
+    subSource: p.subSource || p.businessType || 'Production Ledger',
     description: p.description || '',
-    amount: nn(p.amount),
-    paymentMethod: PAY_TO_CASH[p.paymentMethod] || p.paymentMethod || 'cash',
-    reference: p.reference || '',
+    amount,
+    paymentMethod,
+    reference: p.reference || p.invoiceNo || p.batchNumber || '',
     isAutomatic: true,
-    date: p.date || todayStr(),
+    date: p.date || safeTodayStr(),
     time: p.time || new Date().toLocaleTimeString(),
     timestamp: nowIso,
     createdAt: nowIso,
@@ -121,21 +167,49 @@ export const addCashTx = async (uid, p, isProArg) => {
     expenseType: p.expenseType || '',
     expenseCatSi: p.expenseCatSi || '',
     shift: p.shift || '',
+    bankAccountId: p.bankAccountId || '',
+    bankAccountName: p.bankAccountName || '',
     createdBy: cleanUid,
   };
 
-  // 1. Local Dexie Storage & Hard Disk JSON sync (Free & Pro)
+  // 1. Local Dexie Storage & Master JSON notification (Free & Pro)
   try {
     const cashTable = getDexieTable(localDb, 'cashTransactions');
     if (cashTable) {
       await cashTable.put(txRecord);
-      notifyDexieMutated('cashTransactions', { action: 'put', id: txId });
+      notifyDexieMutated('cashTransactions', {
+        action: 'put',
+        id: txId,
+        data: txRecord,
+      });
+    }
+
+    // Double entry: Adjust bank account balance if payment was routed to/from bank
+    if (p.bankAccountId && ['bank', 'transfer', 'cheque', 'card'].includes(paymentMethod)) {
+      const bankTable = getDexieTable(localDb, 'bankAccounts');
+      if (bankTable) {
+        const bankAcc = await bankTable.get(p.bankAccountId);
+        if (bankAcc) {
+          const currentBal = safeNn(bankAcc.currentBalance || bankAcc.balance);
+          const newBal = txRecord.type === 'in' ? currentBal + amount : currentBal - amount;
+          await bankTable.update(p.bankAccountId, {
+            currentBalance: newBal,
+            balance: newBal,
+            updatedAt: nowIso,
+          });
+          notifyDexieMutated('bankAccounts', {
+            action: 'update',
+            id: p.bankAccountId,
+            balance: newBal,
+          });
+        }
+      }
     }
   } catch (dexieErr) {
     console.warn('[cashSync] Dexie write error:', dexieErr);
   }
 
-  // 2. Pro Tier Cloud Sync (0% quota drain for Free users)
+  // 2. Pro Tier Cloud Sync (Zero Firestore quota consumed for Free tier users)
   if (isPro) {
     try {
       const docRef = await addDoc(
@@ -149,13 +223,13 @@ export const addCashTx = async (uid, p, isProArg) => {
         }
       );
 
-      // Link cloud ID to local record
+      // Link cloud Firestore ID to local IndexedDB record
       const cashTable = getDexieTable(localDb, 'cashTransactions');
       if (cashTable && docRef?.id) {
         await cashTable.update(txId, { firestoreId: docRef.id });
       }
-    } catch (e) {
-      console.error('[cashSync] Pro Firestore addCashTx error:', e);
+    } catch (cloudErr) {
+      console.error('[cashSync] Pro Firestore addCashTx error:', cloudErr);
     }
   }
 };
@@ -165,21 +239,25 @@ export const addCashTx = async (uid, p, isProArg) => {
  */
 export const syncIncome = async (uid, p, isProArg) => {
   const cleanUid = (uid || '').trim();
-  if (!cleanUid || !p?.payments?.length) return;
+  if (!cleanUid || !p?.payments || !Array.isArray(p.payments)) return;
 
   for (const pay of p.payments) {
-    if (nn(pay.amount) <= 0 || pay.method === 'credit') continue;
+    const payAmt = safeNn(pay.amount);
+    if (payAmt <= 0 || pay.method === 'credit') continue;
+
     await addCashTx(
       cleanUid,
       {
         type: 'in',
         category: 'productionSales',
-        subSource: p.businessType,
-        description: `${p.businessIcon || '🏭'} ${p.businessName || ''}: ${
+        subSource: p.businessType || 'Production Sales',
+        description: `${p.businessIcon || '🏭'} ${p.businessName || 'Plant'}: ${
           p.vehicleNumber || p.customerName || 'Cash Sale'
         }${p.invoiceNo ? ` — ${p.invoiceNo}` : ''}`,
-        amount: nn(pay.amount),
-        paymentMethod: pay.method,
+        amount: payAmt,
+        paymentMethod: pay.method || 'cash',
+        bankAccountId: pay.bankAccountId || '',
+        bankAccountName: pay.bankAccountName || '',
         reference: p.invoiceNo || p.batchNumber || '',
         date: p.date,
         entryId: p.entryId,
@@ -204,7 +282,7 @@ export const syncIncome = async (uid, p, isProArg) => {
  */
 export const syncExpenses = async (uid, params, isProArg) => {
   const cleanUid = (uid || '').trim();
-  if (!cleanUid || !params?.expenseItems?.length) return;
+  if (!cleanUid || !params?.expenseItems || !Array.isArray(params.expenseItems)) return;
 
   const {
     entryId,
@@ -218,32 +296,34 @@ export const syncExpenses = async (uid, params, isProArg) => {
   } = params;
 
   for (const exp of expenseItems) {
-    const amt = expLineAmount(exp);
+    const amt = safeExpLineAmount(exp);
     if (amt <= 0) continue;
+
+    const catNameSi = EXP_CAT_SI?.[exp.category] || exp.category || 'වියදම';
+    const catCash = EXP_TO_CASH?.[exp.category] || 'production_expense';
+
     await addCashTx(
       cleanUid,
       {
         type: 'out',
-        category: EXP_TO_CASH[exp.category] || 'other',
-        subSource: businessType,
-        description: `📉 ${businessName || ''}: ${
-          exp.description ||
-          exp.itemName ||
-          EXP_CAT_SI[exp.category] ||
-          exp.category ||
-          'Expense'
-        }${nn(exp.qty) > 0 ? ` (${nn(exp.qty)}×Rs.${fmt(exp.unitPrice)})` : ''}`,
+        category: catCash,
+        subSource: businessType || 'Production Expense',
+        description: `📉 ${businessName || 'Plant'}: ${
+          exp.description || exp.itemName || catNameSi
+        }${safeNn(exp.qty) > 0 ? ` (${safeNn(exp.qty)} × Rs.${fmt ? fmt(exp.unitPrice) : exp.unitPrice})` : ''}`,
         amount: amt,
-        paymentMethod: 'cash',
+        paymentMethod: exp.paymentMethod || 'cash',
+        bankAccountId: exp.bankAccountId || '',
+        bankAccountName: exp.bankAccountName || '',
         reference: batchNumber || '',
-        date,
+        date: date || safeTodayStr(),
         entryId,
-        batchNumber,
+        batchNumber: batchNumber || '',
         businessType,
         businessName: businessName || '',
         businessIcon: businessIcon || '🏭',
         expenseType: exp.category || '',
-        expenseCatSi: EXP_CAT_SI[exp.category] || exp.category || '',
+        expenseCatSi: catNameSi,
         shift: shift || '',
       },
       isProArg ?? params.isPro
@@ -252,11 +332,11 @@ export const syncExpenses = async (uid, params, isProArg) => {
 };
 
 /**
- * Synchronize Harvest Sales to Cash Ledger
+ * Synchronize Agricultural / Harvest Sales to Cash Ledger
  */
 export const syncHarvest = async (uid, params, isProArg) => {
   const cleanUid = (uid || '').trim();
-  if (!cleanUid || !params?.harvests?.length) return;
+  if (!cleanUid || !params?.harvests || !Array.isArray(params.harvests)) return;
 
   const {
     entryId,
@@ -270,23 +350,25 @@ export const syncHarvest = async (uid, params, isProArg) => {
   } = params;
 
   for (const h of harvests) {
-    const inc = nn(h.qty) * nn(h.pricePerUnit);
+    const inc = safeNn(h.qty) * safeNn(h.pricePerUnit);
     if (inc <= 0) continue;
+
     await addCashTx(
       cleanUid,
       {
         type: 'in',
         category: 'productionSales',
-        subSource: businessType,
-        description: `🌿 ${businessName || ''}: ${h.crop || 'Harvest'} — ${nn(h.qty)} ${
+        subSource: businessType || 'Agri Harvest',
+        description: `🌿 ${businessName || 'Farm'}: ${h.crop || 'Harvest'} — ${safeNn(h.qty)} ${
           h.unit || 'kg'
-        } × Rs.${fmt(h.pricePerUnit)}`,
+        } × Rs.${fmt ? fmt(h.pricePerUnit) : h.pricePerUnit}`,
         amount: inc,
-        paymentMethod: 'cash',
+        paymentMethod: h.paymentMethod || 'cash',
+        bankAccountId: h.bankAccountId || '',
         reference: batchNumber || '',
-        date,
+        date: date || safeTodayStr(),
         entryId,
-        batchNumber,
+        batchNumber: batchNumber || '',
         businessType,
         businessName: businessName || '',
         businessIcon: businessIcon || '🌿',
@@ -298,7 +380,7 @@ export const syncHarvest = async (uid, params, isProArg) => {
 };
 
 /**
- * Delete Cash Ledger records associated with a Production Entry
+ * Delete Cash Ledger records associated with a Production Entry.
  * Free Tier -> Deletes from Dexie + mirrors deletion to master JSON (0% Firestore Quota)
  * Pro Tier  -> Deletes from Dexie + deletes from Firestore
  */
@@ -308,17 +390,26 @@ export const deleteCashSync = async (uid, entryId, isProArg) => {
 
   const isPro = await resolveIsPro(isProArg, cleanUid);
 
-  // 1. Delete from Dexie IndexedDB (Local & Multi-tenant safe)
+  // 1. Delete from local Dexie IndexedDB
   try {
     const cashTable = getDexieTable(localDb, 'cashTransactions');
     if (cashTable) {
       const matches = await cashTable
-        .filter(
-          (tx) =>
-            (tx.uid === cleanUid || tx.userId === cleanUid) &&
-            (tx.productionEntryId === entryId || tx.referenceId === entryId) &&
-            (tx.source === 'production' || tx.source === 'production_bill')
-        )
+        .filter((tx) => {
+          const userMatches =
+            tx.uid === cleanUid || tx.userId === cleanUid || tx.tenantId === cleanUid;
+          const entryMatches =
+            tx.productionEntryId === entryId ||
+            tx.referenceId === entryId ||
+            tx.reference === entryId ||
+            tx.entryId === entryId;
+          const sourceMatches =
+            tx.source === 'production' ||
+            tx.source === 'production_bill' ||
+            tx.category === 'productionSales';
+
+          return userMatches && entryMatches && sourceMatches;
+        })
         .toArray();
 
       if (matches.length > 0) {
@@ -344,13 +435,38 @@ export const deleteCashSync = async (uid, entryId, isProArg) => {
           where('source', '==', 'production')
         )
       );
-      await Promise.all(
-        snap.docs.map((d) =>
-          deleteDoc(doc(db, `users/${cleanUid}/cashTransactions`, d.id))
-        )
-      );
+      if (!snap.empty) {
+        await Promise.all(
+          snap.docs.map((d) =>
+            deleteDoc(doc(db, `users/${cleanUid}/cashTransactions`, d.id))
+          )
+        );
+      }
     } catch (e) {
       console.error('[cashSync] Pro deleteCashSync error:', e);
     }
+  }
+};
+
+/**
+ * Re-synchronize production entry cash records atomically (Clean Old -> Re-add).
+ * Prevents duplicated income and expense transactions when editing an existing batch.
+ */
+export const resyncProductionCash = async (uid, params, isProArg) => {
+  const cleanUid = (uid || '').trim();
+  if (!cleanUid || !params?.entryId) return;
+
+  // 1. Purge old transactions
+  await deleteCashSync(cleanUid, params.entryId, isProArg);
+
+  // 2. Sync updated income, expenses & harvests
+  if (params.payments && params.payments.length > 0) {
+    await syncIncome(cleanUid, params, isProArg);
+  }
+  if (params.expenseItems && params.expenseItems.length > 0) {
+    await syncExpenses(cleanUid, params, isProArg);
+  }
+  if (params.harvests && params.harvests.length > 0) {
+    await syncHarvest(cleanUid, params, isProArg);
   }
 };

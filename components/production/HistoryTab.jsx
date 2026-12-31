@@ -1,16 +1,43 @@
 'use client';
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
+import {
+  Search,
+  Calendar,
+  Filter,
+  X,
+  Printer,
+  Trash2,
+  FileText,
+  DollarSign,
+  TrendingUp,
+  TrendingDown,
+  Layers,
+  ChevronDown,
+  ChevronUp,
+  CreditCard,
+  User,
+  Truck,
+  Package,
+  Wrench,
+  CheckCircle,
+  Clock,
+  AlertCircle,
+  Share2,
+} from 'lucide-react';
 import { auth } from '../../firebaseConfig';
 import { nn, fmt, todayStr, getWeekStart, getMonthStart } from './utils';
 import { PAY_OPTIONS } from './constants';
 import ShareActions from './ShareActions';
+import BillModal from './BillModal';
+
+const SUPER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
 
 export default function HistoryTab({
   entries = [],
   onDelete,
-  t,
-  lang,
+  t: propT,
+  lang = 'si',
   invSettings,
   uid,
   user: propUser,
@@ -20,19 +47,51 @@ export default function HistoryTab({
   const activeUser = propUser || auth?.currentUser || null;
   const activeProfile = propUserProfile || null;
 
+  // Language Dictionary Fallback
+  const t = propT || {
+    searchHistory: 'ඉතිහාසය සොයන්න (Batch #, පාරිභෝගිකයා, වාහනය)...',
+    today: 'අද',
+    thisWeek: 'මෙම සතිය',
+    thisMonth: 'මෙම මාසය',
+    allTime: 'සියල්ල',
+    fromDate: 'සිට',
+    toDate: 'දක්වා',
+    allCustomers: 'සියලුම පාරිභෝගිකයන්',
+    all: 'සියලු වර්ග',
+    incomeOnly: 'ආදායම් පමණක්',
+    expenseOnly: 'වියදම් පමණක්',
+    clearFilters: 'පෙරහන් මකන්න',
+    totalEntries: 'මුළු සටහන්',
+    income: 'මුළු ආදායම',
+    expense: 'මුළු වියදම',
+    profit: 'ශුද්ධ ලාභය',
+    noData: 'දත්ත කිසිවක් හමු නොවීය',
+    outputProducts: 'නිෂ්පාදිත භාණ්ඩ (Outputs)',
+    services: 'සේවාවන් (Services)',
+    parts: 'අමතර කොටස් (Parts)',
+    paymentMethod: 'ගෙවීම් ක්‍රමය',
+    balanceDue: 'ඉතිරි ශේෂය',
+    remark: 'සටහන් / Remarks',
+    deleteConfirm: 'මෙම නිෂ්පාදන සටහන ස්ථිරවම මකා දැමීමට අවශ්‍යද?',
+    printBill: 'බිල්පත මුද්‍රණය',
+  };
+
+  // Super Admin & Pro Tier Resolution
   const checkIsProUser = (u, p) => {
     if (propIsPro !== undefined && propIsPro !== null) return Boolean(propIsPro);
     const email = (u?.email || p?.email || '').toLowerCase().trim();
-    if (email === 'wcpriyankara@gmail.com') return true;
+    if (email === SUPER_ADMIN_EMAIL.toLowerCase()) return true;
     if (p?.role === 'super_admin' || u?.role === 'super_admin') return true;
     if (p?.isPro === true || u?.isPro === true) return true;
-    if (p?.subscriptionPlan === 'pro' || u?.subscriptionPlan === 'pro') return true;
+    const plan = (p?.subscriptionPlan || u?.subscriptionPlan || p?.plan || '').toLowerCase();
+    if (plan === 'pro' || plan === 'premium' || plan === 'lifetime') return true;
     return false;
   };
 
   const isPro = checkIsProUser(activeUser, activeProfile);
   const cleanUid = (uid || activeUser?.uid || '').trim();
 
+  // Filter States
   const [search, setSearch] = useState('');
   const [dateRange, setDateRange] = useState('allTime');
   const [fromDate, setFromDate] = useState('');
@@ -41,70 +100,88 @@ export default function HistoryTab({
   const [filterType, setFilterType] = useState('all');
   const [expanded, setExpanded] = useState(null);
 
+  // Bill Modal Print Engine State (Routed to InvoiceOutputManager)
+  const [billModalOpen, setBillModalOpen] = useState(false);
+  const [selectedEntryForBill, setSelectedEntryForBill] = useState(null);
+
+  // Quick Date Preset Handler
   const preset = (p) => {
     setDateRange(p);
     if (p === 'today') {
-      setFromDate(todayStr());
-      setToDate(todayStr());
+      const td = typeof todayStr === 'function' ? todayStr() : new Date().toISOString().split('T')[0];
+      setFromDate(td);
+      setToDate(td);
     } else if (p === 'thisWeek') {
-      setFromDate(getWeekStart());
-      setToDate(todayStr());
+      const ws = typeof getWeekStart === 'function' ? getWeekStart() : new Date().toISOString().split('T')[0];
+      const td = typeof todayStr === 'function' ? todayStr() : new Date().toISOString().split('T')[0];
+      setFromDate(ws);
+      setToDate(td);
     } else if (p === 'thisMonth') {
-      setFromDate(getMonthStart());
-      setToDate(todayStr());
+      const ms = typeof getMonthStart === 'function' ? getMonthStart() : new Date().toISOString().split('T')[0];
+      const td = typeof todayStr === 'function' ? todayStr() : new Date().toISOString().split('T')[0];
+      setFromDate(ms);
+      setToDate(td);
     } else {
       setFromDate('');
       setToDate('');
     }
   };
 
+  // Filter user tenant entries
   const userEntries = useMemo(() => {
     if (!cleanUid) return entries;
     return entries.filter((e) => {
-      const itemUid = e.uid || e.userId || '';
+      const itemUid = e.uid || e.userId || e.tenantId || '';
       return !itemUid || itemUid === cleanUid;
     });
   }, [entries, cleanUid]);
 
+  // Unique customers for dropdown filter
   const custs = useMemo(() => {
     const n = new Set();
     userEntries.forEach((e) => {
-      if (e.customerName) n.add(e.customerName.trim());
+      if (e.customerName && typeof e.customerName === 'string' && e.customerName.trim()) {
+        n.add(e.customerName.trim());
+      }
     });
     return Array.from(n).sort((a, b) => a.localeCompare(b));
   }, [userEntries]);
 
-  const filtered = useMemo(
-    () =>
-      userEntries.filter((e) => {
-        if (fromDate && e.date < fromDate) return false;
-        if (toDate && e.date > toDate) return false;
-        if (filterCust && (e.customerName || '').trim() !== filterCust) return false;
-        if (filterType === 'incomeOnly' && nn(e.totalIncome) <= 0) return false;
-        if (filterType === 'expenseOnly' && nn(e.totalCost) <= 0 && !e.isStandaloneExpense)
-          return false;
-        if (search.trim()) {
-          const s = search.toLowerCase();
-          const targetStr = `${e.customerName || ''} ${e.vehicleNumber || ''} ${
-            e.batchNumber || ''
-          } ${e.invoiceNumber || ''} ${e.date || ''}`.toLowerCase();
-          if (!targetStr.includes(s)) return false;
-        }
-        return true;
-      }),
-    [userEntries, fromDate, toDate, filterCust, filterType, search]
-  );
+  // Main filtered entries list
+  const filtered = useMemo(() => {
+    return userEntries.filter((e) => {
+      if (fromDate && e.date < fromDate) return false;
+      if (toDate && e.date > toDate) return false;
+      if (filterCust && (e.customerName || '').trim() !== filterCust) return false;
+      if (filterType === 'incomeOnly' && nn(e.totalIncome) <= 0) return false;
+      if (filterType === 'expenseOnly' && nn(e.totalCost) <= 0 && !e.isStandaloneExpense)
+        return false;
 
-  const tI = useMemo(
-    () => filtered.reduce((s, e) => s + nn(e.totalIncome), 0),
+      if (search.trim()) {
+        const s = search.toLowerCase();
+        const targetStr = `${e.customerName || ''} ${e.vehicleNumber || ''} ${
+          e.batchNumber || ''
+        } ${e.invoiceNumber || ''} ${e.id || ''} ${e.date || ''} ${e.shift || ''} ${
+          e.supervisor || ''
+        } ${e.machineName || ''}`.toLowerCase();
+        if (!targetStr.includes(s)) return false;
+      }
+      return true;
+    });
+  }, [userEntries, fromDate, toDate, filterCust, filterType, search]);
+
+  // Financial totals
+  const totalIncome = useMemo(
+    () => filtered.reduce((sum, e) => sum + (nn(e.totalIncome) || 0), 0),
     [filtered]
   );
-  const tE = useMemo(
-    () => filtered.reduce((s, e) => s + nn(e.totalCost), 0),
+  const totalCost = useMemo(
+    () => filtered.reduce((sum, e) => sum + (nn(e.totalCost) || 0), 0),
     [filtered]
   );
+  const netProfit = totalIncome - totalCost;
 
-  const clear = () => {
+  const clearFilters = () => {
     setSearch('');
     setDateRange('allTime');
     setFromDate('');
@@ -113,84 +190,75 @@ export default function HistoryTab({
     setFilterType('all');
   };
 
-  const hasFilter = search || fromDate || toDate || filterCust || filterType !== 'all';
+  const hasFilter = Boolean(search || fromDate || toDate || filterCust || filterType !== 'all');
+
   const pmIcon = (m) => {
-    const f = PAY_OPTIONS.find((p) => p.key === m);
-    return f ? `${f.icon} ${f.label}` : m;
+    const f = PAY_OPTIONS?.find((p) => p.key === m);
+    return f ? `${f.icon} ${f.label}` : m || 'Cash';
   };
 
-  const inpStyle = {
-    width: '100%',
-    padding: 8,
-    borderRadius: 8,
-    border: '1px solid #ddd',
-    fontSize: 13,
-    boxSizing: 'border-box',
-  };
+  // Open Bill Modal (InvoiceOutputManager)
+  const handleOpenBill = useCallback((e, entry) => {
+    e?.stopPropagation?.();
+    setSelectedEntryForBill(entry);
+    setBillModalOpen(true);
+  }, []);
 
   return (
-    <div>
+    <div className="space-y-4">
+      {/* Bill Output Modal Engine */}
+      {billModalOpen && selectedEntryForBill && (
+        <BillModal
+          isOpen={billModalOpen}
+          onClose={() => {
+            setBillModalOpen(false);
+            setSelectedEntryForBill(null);
+          }}
+          entry={selectedEntryForBill}
+        />
+      )}
+
+      {/* Storage Tier Banner */}
       <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          padding: '8px 14px',
-          background: isPro ? '#f0fdf4' : '#f8fafc',
-          border: `1px solid ${isPro ? '#bbf7d0' : '#e2e8f0'}`,
-          borderRadius: 12,
-          marginBottom: 12,
-          fontSize: 12,
-          color: isPro ? '#166534' : '#475569',
-          fontWeight: 700,
-        }}
+        className={`flex items-center justify-between px-4 py-2.5 rounded-xl border text-xs font-bold transition ${
+          isPro
+            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            : 'bg-slate-50 border-slate-200 text-slate-700'
+        }`}
       >
-        <span>
+        <span className="flex items-center gap-1.5">
           {isPro ? '☁️ Cloud Sync Active (Pro Plan)' : '💻 PC Offline Storage (Free Tier - 0% Firebase Quota)'}
         </span>
-        <span style={{ fontSize: 11, color: '#64748b' }}>
+        <span className="text-[11px] text-slate-500 font-semibold">
           👤 User Records: {userEntries.length}
         </span>
       </div>
 
-      <div
-        style={{
-          background: 'white',
-          padding: 16,
-          borderRadius: 16,
-          border: '1px solid #e2e8f0',
-          marginBottom: 14,
-          boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
-        }}
-      >
-        <div style={{ position: 'relative', marginBottom: 12 }}>
+      {/* Filter Card */}
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+        {/* Search Input */}
+        <div className="relative">
+          <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
+            type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder={t.searchHistory}
-            style={{
-              width: '100%',
-              padding: '11px 14px 11px 38px',
-              borderRadius: 10,
-              border: '1px solid #ddd',
-              fontSize: 14,
-              boxSizing: 'border-box',
-            }}
+            className="w-full pl-10 pr-9 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 transition"
           />
-          <span
-            style={{
-              position: 'absolute',
-              left: 12,
-              top: '50%',
-              transform: 'translateY(-50%)',
-              fontSize: 15,
-            }}
-          >
-            🔍
-          </span>
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
-        <div style={{ display: 'flex', gap: 6, marginBottom: 12, flexWrap: 'wrap' }}>
+        {/* Date Presets */}
+        <div className="flex gap-1.5 flex-wrap">
           {[
             ['today', t.today],
             ['thisWeek', t.thisWeek],
@@ -199,37 +267,23 @@ export default function HistoryTab({
           ].map(([k, l]) => (
             <button
               key={k}
+              type="button"
               onClick={() => preset(k)}
-              style={{
-                flex: 1,
-                padding: '8px 4px',
-                borderRadius: 8,
-                fontSize: 12,
-                fontWeight: 700,
-                cursor: 'pointer',
-                border: dateRange === k ? '2px solid #3b82f6' : '1px solid #e2e8f0',
-                background: dateRange === k ? '#eff6ff' : 'white',
-                color: dateRange === k ? '#2563eb' : '#64748b',
-                minWidth: 60,
-              }}
+              className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold border transition ${
+                dateRange === k
+                  ? 'bg-blue-50 border-blue-500 text-blue-700'
+                  : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+              }`}
             >
               {l}
             </button>
           ))}
         </div>
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: '1fr 1fr',
-            gap: 10,
-            marginBottom: 12,
-          }}
-        >
+        {/* Custom Date Range */}
+        <div className="grid grid-cols-2 gap-2.5 text-xs">
           <div>
-            <label style={{ fontSize: 11, fontWeight: 700, color: '#94a3b8' }}>
-              {t.fromDate}
-            </label>
+            <label className="block text-[11px] font-bold text-slate-400 mb-1">{t.fromDate}</label>
             <input
               type="date"
               value={fromDate}
@@ -237,13 +291,11 @@ export default function HistoryTab({
                 setFromDate(e.target.value);
                 setDateRange('');
               }}
-              style={inpStyle}
+              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500 font-medium"
             />
           </div>
           <div>
-            <label style={{ fontSize: 11, fontWeight: 700, color: '#94a3b8' }}>
-              {t.toDate}
-            </label>
+            <label className="block text-[11px] font-bold text-slate-400 mb-1">{t.toDate}</label>
             <input
               type="date"
               value={toDate}
@@ -251,28 +303,30 @@ export default function HistoryTab({
                 setToDate(e.target.value);
                 setDateRange('');
               }}
-              style={inpStyle}
+              className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500 font-medium"
             />
           </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+        {/* Customer & Type Dropdowns */}
+        <div className="grid grid-cols-2 gap-2.5 text-xs">
           <select
             value={filterCust}
             onChange={(e) => setFilterCust(e.target.value)}
-            style={{ padding: 9, borderRadius: 8, border: '1px solid #ddd', fontSize: 13 }}
+            className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-700 focus:bg-white focus:outline-none"
           >
             <option value="">{t.allCustomers}</option>
             {custs.map((c) => (
               <option key={c} value={c}>
-                {c}
+                👤 {c}
               </option>
             ))}
           </select>
+
           <select
             value={filterType}
             onChange={(e) => setFilterType(e.target.value)}
-            style={{ padding: 9, borderRadius: 8, border: '1px solid #ddd', fontSize: 13 }}
+            className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-700 focus:bg-white focus:outline-none"
           >
             <option value="all">{t.all}</option>
             <option value="incomeOnly">⬇️ {t.incomeOnly}</option>
@@ -280,584 +334,357 @@ export default function HistoryTab({
           </select>
         </div>
 
+        {/* Clear Filters Button */}
         {hasFilter && (
           <button
-            onClick={clear}
-            style={{
-              marginTop: 10,
-              padding: '8px 14px',
-              borderRadius: 8,
-              border: '1px solid #fecaca',
-              background: '#fef2f2',
-              color: '#dc2626',
-              cursor: 'pointer',
-              fontWeight: 700,
-              fontSize: 12,
-              width: '100%',
-            }}
+            type="button"
+            onClick={clearFilters}
+            className="w-full py-1.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5"
           >
-            ✕ {t.clearFilters}
+            <X className="w-3.5 h-3.5" />
+            <span>{t.clearFilters}</span>
           </button>
         )}
       </div>
 
-      <div
-        className="prod-summary-grid"
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(4,1fr)',
-          gap: 8,
-          marginBottom: 16,
-        }}
-      >
-        {[
-          { label: t.totalEntries, val: filtered.length, color: '#1e293b', bg: '#f8fafc' },
-          { label: t.income, val: `Rs.${fmt(tI)}`, color: '#16a34a', bg: '#f0fdf4' },
-          { label: t.expense, val: `Rs.${fmt(tE)}`, color: '#dc2626', bg: '#fef2f2' },
-          {
-            label: t.profit,
-            val: `Rs.${fmt(tI - tE)}`,
-            color: tI - tE >= 0 ? '#0369a1' : '#dc2626',
-            bg: '#f0f9ff',
-          },
-        ].map((item) => (
-          <div
-            key={item.label}
-            style={{
-              background: item.bg,
-              borderRadius: 10,
-              padding: 12,
-              textAlign: 'center',
-            }}
-          >
-            <div style={{ fontSize: 10, color: '#94a3b8' }}>{item.label}</div>
-            <div style={{ fontWeight: 900, fontSize: 16, color: item.color }}>
-              {item.val}
-            </div>
-          </div>
-        ))}
+      {/* Financial Summary Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-center">
+          <span className="text-[10px] font-bold text-slate-400 block">{t.totalEntries}</span>
+          <span className="text-base font-black text-slate-800">{filtered.length}</span>
+        </div>
+
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-center">
+          <span className="text-[10px] font-bold text-emerald-600 block">{t.income}</span>
+          <span className="text-base font-black text-emerald-700">Rs.{fmt ? fmt(totalIncome) : totalIncome.toFixed(2)}</span>
+        </div>
+
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-center">
+          <span className="text-[10px] font-bold text-rose-600 block">{t.expense}</span>
+          <span className="text-base font-black text-rose-700">Rs.{fmt ? fmt(totalCost) : totalCost.toFixed(2)}</span>
+        </div>
+
+        <div className={`rounded-xl p-3 text-center border ${netProfit >= 0 ? 'bg-blue-50 border-blue-200' : 'bg-amber-50 border-amber-200'}`}>
+          <span className="text-[10px] font-bold text-slate-500 block">{t.profit}</span>
+          <span className={`text-base font-black ${netProfit >= 0 ? 'text-blue-700' : 'text-amber-700'}`}>
+            Rs.{fmt ? fmt(netProfit) : netProfit.toFixed(2)}
+          </span>
+        </div>
       </div>
 
+      {/* Records List */}
       {!filtered.length ? (
-        <div style={{ textAlign: 'center', padding: 50, color: '#94a3b8' }}>
+        <div className="bg-white border border-slate-200 rounded-2xl py-12 px-4 text-center text-slate-400 text-xs">
           📭 {t.noData}
         </div>
       ) : (
-        filtered.map((e) => {
-          const isO = expanded === e.id;
-          return (
-            <div
-              key={e.id}
-              style={{
-                background: 'white',
-                borderRadius: 14,
-                border: isO ? '2px solid #3b82f6' : '1px solid #eee',
-                marginBottom: 10,
-                overflow: 'hidden',
-              }}
-            >
+        <div className="space-y-2.5">
+          {filtered.map((e) => {
+            const isO = expanded === e.id;
+            return (
               <div
-                onClick={() => setExpanded(isO ? null : e.id)}
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  padding: '14px 16px',
-                  cursor: 'pointer',
-                }}
+                key={e.id}
+                className={`bg-white rounded-2xl border transition-all overflow-hidden shadow-sm ${
+                  isO ? 'border-blue-500 ring-2 ring-blue-100' : 'border-slate-200 hover:border-slate-300'
+                }`}
               >
-                <div style={{ flex: 1 }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <span style={{ fontWeight: 800, fontSize: 14 }}>📅 {e.date}</span>
-                    {e.shift && (
-                      <span
-                        style={{
-                          fontSize: 11,
-                          background: '#f1f5f9',
-                          padding: '2px 8px',
-                          borderRadius: 6,
-                          color: '#64748b',
-                        }}
-                      >
-                        {t[e.shift] || e.shift}
-                      </span>
-                    )}
-                    {e.paymentStatus === 'paid' && (
-                      <span
-                        style={{
-                          fontSize: 11,
-                          background: '#dcfce7',
-                          color: '#16a34a',
-                          padding: '2px 8px',
-                          borderRadius: 6,
-                          fontWeight: 700,
-                        }}
-                      >
-                        ✅
-                      </span>
-                    )}
-                    {e.paymentStatus === 'partial' && (
-                      <span
-                        style={{
-                          fontSize: 11,
-                          background: '#fef3c7',
-                          color: '#d97706',
-                          padding: '2px 8px',
-                          borderRadius: 6,
-                          fontWeight: 700,
-                        }}
-                      >
-                        ⏳
-                      </span>
-                    )}
-                    {e.paymentStatus === 'pending' && (
-                      <span
-                        style={{
-                          fontSize: 11,
-                          background: '#fef2f2',
-                          color: '#dc2626',
-                          padding: '2px 8px',
-                          borderRadius: 6,
-                          fontWeight: 700,
-                        }}
-                      >
-                        📌
-                      </span>
-                    )}
-                    {e.isStandaloneExpense && (
-                      <span
-                        style={{
-                          fontSize: 11,
-                          background: '#fef2f2',
-                          color: '#dc2626',
-                          padding: '2px 8px',
-                          borderRadius: 6,
-                          fontWeight: 700,
-                        }}
-                      >
-                        💸
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 4 }}>
-                    {e.customerName && `👤 ${e.customerName} `}
-                    {e.vehicleNumber && `🚗 ${e.vehicleNumber} `}
-                    {e.batchNumber && `📋 ${e.batchNumber}`}
-                  </div>
-                </div>
+                {/* Header Row */}
                 <div
-                  style={{
-                    textAlign: 'right',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 10,
-                  }}
+                  onClick={() => setExpanded(isO ? null : e.id)}
+                  className="flex items-center justify-between p-4 cursor-pointer select-none gap-3"
                 >
-                  <div>
-                    {nn(e.totalIncome) > 0 && (
-                      <div
-                        style={{
-                          fontWeight: 900,
-                          color: '#16a34a',
-                          fontSize: 15,
-                        }}
-                      >
-                        ⬇️ Rs.{fmt(e.totalIncome)}
-                      </div>
-                    )}
-                    {nn(e.totalCost) > 0 && (
-                      <div
-                        style={{
-                          fontWeight: 700,
-                          color: '#dc2626',
-                          fontSize: 13,
-                        }}
-                      >
-                        ⬆️ Rs.{fmt(e.totalCost)}
-                      </div>
-                    )}
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-extrabold text-xs text-slate-800 flex items-center gap-1">
+                        <Calendar className="w-3.5 h-3.5 text-blue-600" />
+                        {e.date}
+                      </span>
+
+                      {e.shift && (
+                        <span className="px-2 py-0.5 bg-slate-100 text-slate-600 text-[10px] font-bold rounded-md">
+                          {t[e.shift] || e.shift}
+                        </span>
+                      )}
+
+                      {e.paymentStatus === 'paid' && (
+                        <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-extrabold rounded-md flex items-center gap-1">
+                          <CheckCircle className="w-3 h-3 text-emerald-600" /> Paid
+                        </span>
+                      )}
+                      {e.paymentStatus === 'partial' && (
+                        <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-[10px] font-extrabold rounded-md flex items-center gap-1">
+                          <Clock className="w-3 h-3 text-amber-600" /> Partial
+                        </span>
+                      )}
+                      {e.paymentStatus === 'pending' && (
+                        <span className="px-2 py-0.5 bg-rose-100 text-rose-800 text-[10px] font-extrabold rounded-md flex items-center gap-1">
+                          <AlertCircle className="w-3 h-3 text-rose-600" /> Pending
+                        </span>
+                      )}
+                      {e.isStandaloneExpense && (
+                        <span className="px-2 py-0.5 bg-rose-50 text-rose-700 text-[10px] font-bold rounded-md">
+                          💸 Expense
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-500 truncate">
+                      {e.customerName && <span className="truncate">👤 {e.customerName}</span>}
+                      {e.vehicleNumber && <span>🚗 {e.vehicleNumber}</span>}
+                      {e.batchNumber && <span className="font-mono">📋 #{e.batchNumber}</span>}
+                    </div>
                   </div>
-                  <span
-                    style={{
-                      fontSize: 18,
-                      color: '#94a3b8',
-                      transform: isO ? 'rotate(180deg)' : 'none',
-                      transition: 'transform 0.2s',
-                    }}
-                  >
-                    ▼
-                  </span>
-                </div>
-              </div>
 
-              {isO && (
-                <div
-                  style={{
-                    borderTop: '1px solid #e2e8f0',
-                    padding: 16,
-                    background: '#fafbfc',
-                  }}
-                >
-                  {e.invoiceNumber && (
-                    <div
-                      style={{
-                        display: 'flex',
-                        gap: 12,
-                        marginBottom: 12,
-                        flexWrap: 'wrap',
-                      }}
-                    >
-                      <div
-                        style={{
-                          background: '#eff6ff',
-                          padding: '6px 12px',
-                          borderRadius: 8,
-                          fontSize: 12,
-                        }}
-                      >
-                        🧾 {e.invoiceNumber}
-                      </div>
-                      <div
-                        style={{
-                          background: '#f8fafc',
-                          padding: '6px 12px',
-                          borderRadius: 8,
-                          fontSize: 12,
-                        }}
-                      >
-                        📋 {e.batchNumber}
-                      </div>
-                    </div>
-                  )}
-
-                  {e.outputs?.length > 0 && (
-                    <div style={{ marginBottom: 14 }}>
-                      <div
-                        style={{
-                          fontWeight: 800,
-                          fontSize: 13,
-                          color: '#f59e0b',
-                          marginBottom: 8,
-                        }}
-                      >
-                        🪨 {t.outputProducts}
-                      </div>
-                      {e.outputs.map((o, i) => {
-                        const lt = nn(o.qty) * nn(o.unitPrice);
-                        return (
-                          <div
-                            key={i}
-                            style={{
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              padding: '4px 0',
-                              fontSize: 13,
-                              borderBottom: '1px solid #f1f5f9',
-                            }}
-                          >
-                            <span>
-                              {o.product}: {nn(o.qty)} {o.unit}
-                              {nn(o.unitPrice) > 0 ? ` × Rs.${fmt(o.unitPrice)}` : ''}
-                            </span>
-                            {lt > 0 && (
-                              <span style={{ fontWeight: 700, color: '#16a34a' }}>
-                                Rs.{fmt(lt)}
-                              </span>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {e.serviceItems?.length > 0 && (
-                    <div style={{ marginBottom: 14 }}>
-                      <div style={{ fontWeight: 800, fontSize: 13, marginBottom: 8 }}>
-                        🔧 {t.services}
-                      </div>
-                      <table
-                        style={{
-                          width: '100%',
-                          fontSize: 13,
-                          borderCollapse: 'collapse',
-                        }}
-                      >
-                        <thead>
-                          <tr style={{ background: '#f1f5f9' }}>
-                            <th style={{ textAlign: 'left', padding: '6px 10px' }}>
-                              Service
-                            </th>
-                            <th style={{ textAlign: 'right', padding: '6px 10px' }}>
-                              Rate
-                            </th>
-                            <th style={{ textAlign: 'right', padding: '6px 10px' }}>
-                              Total
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {e.serviceItems.map((si, i) => (
-                            <tr key={i} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                              <td style={{ padding: '6px 10px' }}>{si.name || '-'}</td>
-                              <td style={{ padding: '6px 10px', textAlign: 'right' }}>
-                                Rs.{fmt(si.rate)}
-                              </td>
-                              <td
-                                style={{
-                                  padding: '6px 10px',
-                                  textAlign: 'right',
-                                  fontWeight: 700,
-                                }}
-                              >
-                                Rs.{fmt(nn(si.qty) * nn(si.rate))}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-
-                  {e.partsUsed?.length > 0 && (
-                    <div style={{ marginBottom: 14 }}>
-                      <div style={{ fontWeight: 800, fontSize: 13, marginBottom: 8 }}>
-                        🔩 {t.parts}
-                      </div>
-                      <table
-                        style={{
-                          width: '100%',
-                          fontSize: 13,
-                          borderCollapse: 'collapse',
-                        }}
-                      >
-                        <thead>
-                          <tr style={{ background: '#f1f5f9' }}>
-                            <th style={{ textAlign: 'left', padding: '6px 10px' }}>
-                              Part
-                            </th>
-                            <th style={{ textAlign: 'right', padding: '6px 10px' }}>
-                              Price
-                            </th>
-                            <th style={{ textAlign: 'right', padding: '6px 10px' }}>
-                              Net
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {e.partsUsed.map((p, i) => (
-                            <tr key={i} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                              <td style={{ padding: '6px 10px' }}>{p.name || '-'}</td>
-                              <td style={{ padding: '6px 10px', textAlign: 'right' }}>
-                                Rs.{fmt(p.sellPrice)}
-                              </td>
-                              <td
-                                style={{
-                                  padding: '6px 10px',
-                                  textAlign: 'right',
-                                  fontWeight: 700,
-                                  color: '#16a34a',
-                                }}
-                              >
-                                Rs.
-                                {fmt(
-                                  nn(p.qty) *
-                                    nn(p.sellPrice) *
-                                    (1 - nn(p.discount) / 100)
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-
-                  {e.expenseItems?.length > 0 && (
-                    <div style={{ marginBottom: 14 }}>
-                      <div
-                        style={{
-                          fontWeight: 800,
-                          fontSize: 13,
-                          color: '#dc2626',
-                          marginBottom: 8,
-                        }}
-                      >
-                        💸
-                      </div>
-                      {e.expenseItems.map((ex, i) => (
-                        <div
-                          key={i}
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            padding: '6px 0',
-                            borderBottom: '1px solid #f1f5f9',
-                            fontSize: 13,
-                          }}
-                        >
-                          <span>
-                            {t[ex.category] || ex.category} —{' '}
-                            {ex.description || ex.itemName || ''}
-                            {nn(ex.qty) > 0
-                              ? ` (${nn(ex.qty)}×Rs.${fmt(ex.unitPrice)})`
-                              : ''}
-                          </span>
-                          <span style={{ fontWeight: 700, color: '#dc2626' }}>
-                            Rs.
-                            {fmt(
-                              nn(ex.qty) > 0 && nn(ex.unitPrice) > 0
-                                ? nn(ex.qty) * nn(ex.unitPrice)
-                                : nn(ex.amount)
-                            )}
-                          </span>
+                  {/* Financials & Quick Print Button */}
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="text-right">
+                      {nn(e.totalIncome) > 0 && (
+                        <div className="font-black text-xs text-emerald-600">
+                          ⬇️ Rs.{fmt ? fmt(e.totalIncome) : e.totalIncome}
                         </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {e.harvests?.length > 0 && (
-                    <div style={{ marginBottom: 14 }}>
-                      <div
-                        style={{
-                          fontWeight: 800,
-                          fontSize: 13,
-                          color: '#16a34a',
-                          marginBottom: 8,
-                        }}
-                      >
-                        🌿
-                      </div>
-                      {e.harvests.map((h, i) => (
-                        <div key={i} style={{ fontSize: 13, padding: '4px 0' }}>
-                          {h.crop}: {nn(h.qty)} {h.unit || 'kg'} × Rs.
-                          {fmt(h.pricePerUnit)} ={' '}
-                          <strong style={{ color: '#16a34a' }}>
-                            Rs.{fmt(nn(h.qty) * nn(h.pricePerUnit))}
-                          </strong>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {e.payments?.length > 0 && (
-                    <div style={{ marginBottom: 14 }}>
-                      <div
-                        style={{
-                          fontWeight: 800,
-                          fontSize: 13,
-                          color: '#0369a1',
-                          marginBottom: 8,
-                        }}
-                      >
-                        💳 {t.paymentMethod}
-                      </div>
-                      {e.payments.map((p, i) => (
-                        <div
-                          key={i}
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            padding: '5px 0',
-                            fontSize: 13,
-                          }}
-                        >
-                          <span>{pmIcon(p.method)}</span>
-                          <span style={{ fontWeight: 700 }}>Rs.{fmt(p.amount)}</span>
-                        </div>
-                      ))}
-                      {nn(e.balanceDue) > 0 && (
-                        <div
-                          style={{
-                            fontSize: 13,
-                            fontWeight: 800,
-                            color: '#dc2626',
-                            marginTop: 6,
-                          }}
-                        >
-                          📌 {t.balanceDue}: Rs.{fmt(e.balanceDue)}
+                      )}
+                      {nn(e.totalCost) > 0 && (
+                        <div className="font-bold text-[11px] text-rose-600">
+                          ⬆️ Rs.{fmt ? fmt(e.totalCost) : e.totalCost}
                         </div>
                       )}
                     </div>
-                  )}
 
-                  {e.remark && (
-                    <div
-                      style={{
-                        marginBottom: 14,
-                        padding: 12,
-                        background: '#fffbeb',
-                        border: '1px solid #fde68a',
-                        borderRadius: 10,
-                      }}
-                    >
-                      <div
-                        style={{
-                          fontWeight: 800,
-                          fontSize: 12,
-                          color: '#92400e',
-                          marginBottom: 4,
-                        }}
-                      >
-                        📝 {t.remark}
-                      </div>
-                      <div style={{ fontSize: 13, color: '#78350f' }}>{e.remark}</div>
-                    </div>
-                  )}
-
-                  <div
-                    style={{
-                      marginBottom: 14,
-                      paddingTop: 12,
-                      borderTop: '1px solid #e2e8f0',
-                    }}
-                  >
-                    <ShareActions
-                      entry={e}
-                      invSettings={invSettings}
-                      lang={lang}
-                      phone={e.customerPhone || ''}
-                    />
-                  </div>
-
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'flex-end',
-                      paddingTop: 10,
-                      borderTop: '2px solid #e2e8f0',
-                    }}
-                  >
+                    {/* Direct Print Bill Button */}
                     <button
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        if (window.confirm(t.deleteConfirm)) onDelete(e.id);
-                      }}
-                      style={{
-                        padding: '10px 16px',
-                        borderRadius: 10,
-                        background: '#fef2f2',
-                        border: '1px solid #fecaca',
-                        color: '#dc2626',
-                        cursor: 'pointer',
-                        fontWeight: 800,
-                        fontSize: 14,
-                      }}
+                      type="button"
+                      onClick={(ev) => handleOpenBill(ev, e)}
+                      className="p-2 bg-blue-50 hover:bg-blue-600 hover:text-white text-blue-600 rounded-xl transition shadow-sm"
+                      title="බිල්පත මුද්‍රණය කරන්න (Print Bill / Voucher)"
                     >
-                      🗑️
+                      <Printer className="w-4 h-4" />
                     </button>
+
+                    <div className="text-slate-400">
+                      {isO ? <ChevronUp className="w-4 h-4 text-blue-600" /> : <ChevronDown className="w-4 h-4" />}
+                    </div>
                   </div>
                 </div>
-              )}
-            </div>
-          );
-        })
+
+                {/* Expanded Details Section */}
+                {isO && (
+                  <div className="border-t border-slate-100 p-4 bg-slate-50/60 text-xs space-y-4 animate-in fade-in duration-100">
+                    {/* Invoice & Batch Tags */}
+                    {(e.invoiceNumber || e.batchNumber) && (
+                      <div className="flex gap-2 flex-wrap">
+                        {e.invoiceNumber && (
+                          <div className="bg-blue-50 border border-blue-200 px-2.5 py-1 rounded-lg text-blue-800 font-bold text-[11px]">
+                            🧾 Invoice #{e.invoiceNumber}
+                          </div>
+                        )}
+                        {e.batchNumber && (
+                          <div className="bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-lg text-slate-700 font-bold text-[11px]">
+                            📋 Batch #{e.batchNumber}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Output Finished Goods */}
+                    {e.outputs?.length > 0 && (
+                      <div className="bg-white p-3 rounded-xl border border-slate-200">
+                        <div className="font-extrabold text-xs text-amber-700 mb-2 flex items-center gap-1.5">
+                          <Layers className="w-3.5 h-3.5" />
+                          <span>{t.outputProducts}</span>
+                        </div>
+                        <div className="divide-y divide-slate-100">
+                          {e.outputs.map((o, i) => {
+                            const lineTotal = nn(o.qty) * (nn(o.unitPrice) || nn(o.unitCost) || 0);
+                            return (
+                              <div key={i} className="py-1.5 flex justify-between items-center text-[11px]">
+                                <span className="font-medium text-slate-800">
+                                  {o.product || o.name || o.itemName}: {nn(o.qty)} {o.unit || 'units'}
+                                  {nn(o.unitPrice) > 0 ? ` × Rs.${fmt ? fmt(o.unitPrice) : o.unitPrice}` : ''}
+                                </span>
+                                {lineTotal > 0 && (
+                                  <span className="font-bold text-emerald-600">
+                                    Rs.{fmt ? fmt(lineTotal) : lineTotal}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Raw Material Inputs */}
+                    {e.inputs?.length > 0 && (
+                      <div className="bg-white p-3 rounded-xl border border-slate-200">
+                        <div className="font-extrabold text-xs text-slate-700 mb-2 flex items-center gap-1.5">
+                          <Package className="w-3.5 h-3.5 text-slate-500" />
+                          <span>යොදාගත් අමුද්‍රව්‍ය (Raw Material Inputs)</span>
+                        </div>
+                        <div className="divide-y divide-slate-100 text-[11px]">
+                          {e.inputs.map((inp, i) => (
+                            <div key={i} className="py-1.5 flex justify-between items-center">
+                              <span className="text-slate-700 font-medium">
+                                {inp.name || inp.itemName}: {nn(inp.qty)} {inp.unit || 'units'}
+                              </span>
+                              <span className="font-bold text-slate-800">
+                                Rs.{fmt ? fmt(inp.totalCost || nn(inp.qty) * nn(inp.unitCost)) : inp.totalCost}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Services Items */}
+                    {e.serviceItems?.length > 0 && (
+                      <div className="bg-white p-3 rounded-xl border border-slate-200">
+                        <div className="font-extrabold text-xs text-slate-800 mb-2 flex items-center gap-1.5">
+                          <Wrench className="w-3.5 h-3.5 text-blue-600" />
+                          <span>{t.services}</span>
+                        </div>
+                        <table className="w-full text-[11px]">
+                          <thead>
+                            <tr className="border-b border-slate-100 text-slate-400 text-left">
+                              <th className="py-1 font-semibold">Service</th>
+                              <th className="py-1 text-right font-semibold">Rate</th>
+                              <th className="py-1 text-right font-semibold">Total</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {e.serviceItems.map((si, i) => (
+                              <tr key={i}>
+                                <td className="py-1 text-slate-800 font-medium">{si.name || '-'}</td>
+                                <td className="py-1 text-right text-slate-600">Rs.{fmt ? fmt(si.rate) : si.rate}</td>
+                                <td className="py-1 text-right font-bold text-slate-900">
+                                  Rs.{fmt ? fmt(nn(si.qty || 1) * nn(si.rate)) : nn(si.rate)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    {/* Expense Breakdown */}
+                    {e.expenseItems?.length > 0 && (
+                      <div className="bg-white p-3 rounded-xl border border-slate-200">
+                        <div className="font-extrabold text-xs text-rose-700 mb-2 flex items-center gap-1.5">
+                          <TrendingDown className="w-3.5 h-3.5" />
+                          <span>වියදම් විස්තරය (Expenses)</span>
+                        </div>
+                        <div className="divide-y divide-slate-100 text-[11px]">
+                          {e.expenseItems.map((ex, i) => {
+                            const expAmt =
+                              nn(ex.qty) > 0 && nn(ex.unitPrice) > 0
+                                ? nn(ex.qty) * nn(ex.unitPrice)
+                                : nn(ex.amount || ex.total);
+                            return (
+                              <div key={i} className="py-1.5 flex justify-between items-center">
+                                <span className="text-slate-700">
+                                  {t[ex.category] || ex.category} — {ex.description || ex.itemName || 'Expense'}
+                                  {nn(ex.qty) > 0 ? ` (${nn(ex.qty)} × Rs.${fmt ? fmt(ex.unitPrice) : ex.unitPrice})` : ''}
+                                </span>
+                                <span className="font-bold text-rose-600">Rs.{fmt ? fmt(expAmt) : expAmt}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Harvest Items */}
+                    {e.harvests?.length > 0 && (
+                      <div className="bg-white p-3 rounded-xl border border-slate-200">
+                        <div className="font-extrabold text-xs text-emerald-700 mb-2 flex items-center gap-1.5">
+                          <span>🌿 අස්වනු විකිණුම් (Harvest)</span>
+                        </div>
+                        <div className="divide-y divide-slate-100 text-[11px]">
+                          {e.harvests.map((h, i) => (
+                            <div key={i} className="py-1.5 flex justify-between items-center">
+                              <span className="text-slate-700">
+                                {h.crop}: {nn(h.qty)} {h.unit || 'kg'} × Rs.{fmt ? fmt(h.pricePerUnit) : h.pricePerUnit}
+                              </span>
+                              <span className="font-bold text-emerald-700">
+                                Rs.{fmt ? fmt(nn(h.qty) * nn(h.pricePerUnit)) : ''}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Payment Transactions */}
+                    {e.payments?.length > 0 && (
+                      <div className="bg-white p-3 rounded-xl border border-slate-200">
+                        <div className="font-extrabold text-xs text-blue-700 mb-2 flex items-center gap-1.5">
+                          <CreditCard className="w-3.5 h-3.5" />
+                          <span>{t.paymentMethod}</span>
+                        </div>
+                        <div className="divide-y divide-slate-100 text-[11px]">
+                          {e.payments.map((p, i) => (
+                            <div key={i} className="py-1.5 flex justify-between items-center">
+                              <span className="text-slate-700 font-medium">{pmIcon(p.method)}</span>
+                              <span className="font-bold text-slate-900">Rs.{fmt ? fmt(p.amount) : p.amount}</span>
+                            </div>
+                          ))}
+                        </div>
+                        {nn(e.balanceDue) > 0 && (
+                          <div className="mt-2 pt-2 border-t border-dashed border-rose-200 text-right font-extrabold text-xs text-rose-600">
+                            📌 {t.balanceDue}: Rs.{fmt ? fmt(e.balanceDue) : e.balanceDue}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Remarks / Notes */}
+                    {e.remark && (
+                      <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-[11px]">
+                        <span className="font-bold text-amber-800 block mb-1">📝 {t.remark}</span>
+                        <p className="text-amber-900 whitespace-pre-wrap">{e.remark}</p>
+                      </div>
+                    )}
+
+                    {/* Share Actions */}
+                    <div className="pt-2">
+                      <ShareActions
+                        entry={e}
+                        invSettings={invSettings}
+                        lang={lang}
+                        phone={e.customerPhone || ''}
+                      />
+                    </div>
+
+                    {/* Footer Actions: Print Bill & Delete */}
+                    <div className="flex items-center justify-between pt-3 border-t border-slate-200">
+                      <button
+                        type="button"
+                        onClick={(ev) => handleOpenBill(ev, e)}
+                        className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm transition flex items-center gap-1.5"
+                      >
+                        <Printer className="w-4 h-4" />
+                        <span>{t.printBill || 'බිල්පත මුද්‍රණය'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          if (window.confirm(t.deleteConfirm)) {
+                            onDelete?.(e.id);
+                          }
+                        }}
+                        className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition flex items-center gap-1.5"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        <span>මකන්න</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
       )}
     </div>
   );
