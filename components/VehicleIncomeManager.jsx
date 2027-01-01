@@ -1,45 +1,58 @@
 'use client';
-
 // ═══════════════════════════════════════════════════════════════════════════════
 // components/VehicleIncomeManager.jsx
-// v36.0 — Dual-Tier Architecture: Free (0% Firebase Quota) vs Pro Cloud Sync
+// v39.0 — Dual-Tier Architecture: Free (0% Firebase Quota) vs Pro Cloud Sync
 //        + Strict Multi-Tenant Data Isolation (Filtered by uid / userId)
 //        + Super Admin Bypass (wcpriyankara@gmail.com)
-//        + Local Dexie IndexedDB + Hard Disk JSON Auto-Mirroring (dexie-data-mutated)
-//        + POS-Style Searchable Vehicle Types + Quick Stock Refill + Cargo Picker
+//        + Local Dexie IndexedDB (Schema v18) + Synchronous LocalStorage Mirroring
+//        + Zero Data Loss on F5 Refresh
+//        + Full Vehicle & Trip Lifecycle (Cargo Picker, Stock Refill, Meters, Damage)
+//        + Isolated Hidden Iframe Printing (A4 & 80mm POS Thermal)
 // ═══════════════════════════════════════════════════════════════════════════════
-
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
-  collection, addDoc, updateDoc, doc, setDoc,
+  collection, addDoc, updateDoc, doc, setDoc, deleteDoc,
   onSnapshot, query, where, orderBy, getDoc,
   Timestamp, serverTimestamp, increment, writeBatch
 } from 'firebase/firestore';
 import { db, auth } from '@/firebaseConfig';
 import { getAuth, onAuthStateChanged } from 'firebase/auth';
-import { db as dexieDb } from '@/lib/dexieDb';
+import {
+  localDb,
+  db as dexieDb,
+  getDexieTableSafe,
+  getLocalRecords,
+  saveLocalRecord,
+  deleteLocalRecord
+} from '@/lib/localDb';
 import VehicleExpenseTab from './VehicleExpenseTab';
 import InvoiceOutputManager from './InvoiceOutputManager';
 
-// Safe Dexie Local DB instance getter with table fallback mapping
-const localDb = dexieDb;
+// ─────────────────────────────────────────────────────────────────────────────
+// Safe Dexie Local DB Table Lookup with Fallback
+// ─────────────────────────────────────────────────────────────────────────────
 const getTable = (tableName) => {
   try {
-    if (localDb?.table) {
-      const registeredTables = localDb.tables?.map((t) => t.name) || [];
-      if (registeredTables.includes(tableName)) return localDb.table(tableName);
-      if (tableName === 'vehicleTrips' && registeredTables.includes('vehicleIncome')) return localDb.table('vehicleIncome');
-      if (tableName === 'vehicleIncome' && registeredTables.includes('vehicleTrips')) return localDb.table('vehicleTrips');
-      return localDb.table(tableName);
+    if (typeof getDexieTableSafe === 'function') {
+      const safe = getDexieTableSafe(tableName);
+      if (safe) return safe;
     }
-    if (localDb?.[tableName]) return localDb[tableName];
+    const dbInst = dexieDb || localDb;
+    if (dbInst?.table) {
+      const registeredTables = dbInst.tables?.map((t) => t.name) || [];
+      if (registeredTables.includes(tableName)) return dbInst.table(tableName);
+      if (tableName === 'vehicleTrips' && registeredTables.includes('vehicleIncome')) return dbInst.table('vehicleIncome');
+      if (tableName === 'vehicleIncome' && registeredTables.includes('vehicleTrips')) return dbInst.table('vehicleTrips');
+      return dbInst.table(tableName);
+    }
+    if (dbInst?.[tableName]) return dbInst[tableName];
   } catch (e) {
     console.warn(`[Dexie] Table '${tableName}' lookup error:`, e);
   }
   return null;
 };
 
-// Dispatch mutation event for Hard Disk Master JSON auto-mirroring
+// Dispatch mutation event for Cross-Device / Hard Disk JSON sync
 const notifyDataMutation = (table, action, data) => {
   try {
     if (typeof window !== 'undefined') {
@@ -64,8 +77,8 @@ const notifyDataMutation = (table, action, data) => {
 const generateLocalId = (prefix = 'id') =>
   `${prefix}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 
-// Strictly defined Super Admin & Pro checker
 const SUPER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
+
 const checkIsProUser = (user, userProfile, planStatus) => {
   if (!user) return false;
   if (user.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) return true;
@@ -73,6 +86,13 @@ const checkIsProUser = (user, userProfile, planStatus) => {
   if (userProfile?.isPro === true || userProfile?.subscriptionPlan === 'pro' || userProfile?.tier === 'pro') return true;
   if (planStatus?.isCloudEnabled) return true;
   return false;
+};
+
+const isMatchingTenant = (record, targetUid) => {
+  if (!record) return false;
+  const rUid = String(record.uid || record.userId || record.tenantId || '').trim();
+  if (!rUid || rUid === 'default_tenant' || !targetUid || targetUid === 'default_tenant') return true;
+  return rUid === targetUid;
 };
 
 /* ═══════════════════════════════════════
@@ -86,7 +106,8 @@ const TRANSLATIONS = {
     vehicles: 'වාහන', trips: 'ගමන්', incomeTab: 'ආදායම්',
     expenses: 'වියදම්', reports: 'වාර්තා',
     addVehicle: 'වාහනයක් එකතු කරන්න', editVehicle: 'වාහන විස්තර සංස්කරණය',
-    addTrip: 'ගමනක් එකතු කරන්න', edit: 'සංස්කරණය',
+    addTrip: 'ගමනක් එකතු කරන්න', editTrip: 'ගමන් විස්තර සංස්කරණය',
+    edit: 'සංස්කරණය', delete: 'මකන්න',
     vehicleNo: 'වාහන අංකය', vehicleType: 'වාහන වර්ගය',
     driverName: 'රියදුරු නම', driverPhone: 'දුරකථනය',
     status: 'තත්ත්වය', active: 'සක්‍රීය', inactive: 'නිෂ්ක්‍රීය',
@@ -110,7 +131,7 @@ const TRANSLATIONS = {
     fromLocation: 'ආරම්භ ස්ථානය', toLocation: 'ගමනාන්තය',
     notes: 'සටහන්', vehicle: 'වාහනය', capacity: 'ධාරිතාව',
     noVehicles: 'වාහන නොමැත', tripCount: 'ගමන් ගණන',
-    income: 'ආදායම', actions: 'ක්‍රියා', share: 'බෙදා ගන්න',
+    income: 'ආදායම', actions: 'ක්‍රියා', share: 'බෙදා ගන්න (WhatsApp)',
     fullyPaid: 'ගෙවා ඇත', cargo: 'භාණ්ඩ', search: 'සොයන්න...',
     filter: 'පෙරහන', headerSubtitle: 'වාහන', tripCountLabel: 'ගමන්',
     totalTrips: 'මුළු ගමන්', totalBilled: 'මුළු බිල්',
@@ -211,13 +232,16 @@ const TRANSLATIONS = {
     payFullLbl: 'Pay Full',
     driverInfo: 'රියදුරු',
     weightCap: 'ධාරිතාව',
+    confirmDelete: 'මෙම වාර්තාව මැකීමට ඔබට විශ්වාසද?',
+    actionCannotBeUndone: 'මෙය ආපසු හැරවිය නොහැක.',
   },
   en: {
     title: 'Vehicle Income Manager',
     vehicles: 'Vehicles', trips: 'Trips', incomeTab: 'Income',
     expenses: 'Expenses', reports: 'Reports',
     addVehicle: 'Add Vehicle', editVehicle: 'Edit Vehicle Details',
-    addTrip: 'Add Trip', edit: 'Edit',
+    addTrip: 'Add Trip', editTrip: 'Edit Trip Details',
+    edit: 'Edit', delete: 'Delete',
     vehicleNo: 'Vehicle No', vehicleType: 'Vehicle Type',
     driverName: 'Driver Name', driverPhone: 'Phone',
     status: 'Status', active: 'Active', inactive: 'Inactive',
@@ -342,6 +366,8 @@ const TRANSLATIONS = {
     payFullLbl: 'Pay Full',
     driverInfo: 'Driver',
     weightCap: 'Capacity',
+    confirmDelete: 'Are you sure you want to delete this record?',
+    actionCannotBeUndone: 'This action cannot be undone.',
   },
 };
 
@@ -383,19 +409,19 @@ function useLanguage() {
    ═══════════════════════════════════════ */
 const S = {
   container: { maxWidth: 1400, margin: '0 auto', padding: 20, minHeight: '100vh', fontFamily: 'inherit' },
-  header: { background: 'linear-gradient(135deg,#667eea 0%,#764ba2 100%)', padding: 30, borderRadius: 20, marginBottom: 30, color: 'white', textAlign: 'center' },
+  header: { background: 'linear-gradient(135deg,#1e293b 0%,#334155 100%)', padding: 30, borderRadius: 20, marginBottom: 25, color: 'white', textAlign: 'center', boxShadow: '0 10px 25px rgba(0,0,0,0.1)' },
   tabs: { display: 'flex', gap: 12, background: 'white', borderRadius: 16, padding: 10, marginBottom: 25, overflowX: 'auto' },
-  card: { background: 'white', borderRadius: 20, padding: 30, boxShadow: '0 10px 40px rgba(0,0,0,0.1)', marginBottom: 25 },
-  th: { padding: '14px 16px', textAlign: 'left', background: '#f8fafc', borderBottom: '2px solid #e2e8f0', fontWeight: 700, fontSize: 13, whiteSpace: 'nowrap' },
-  td: { padding: '14px 16px', borderBottom: '1px solid #f1f5f9', fontSize: 14 },
-  input: { width: '100%', padding: '12px 14px', border: '2px solid #e2e8f0', borderRadius: 10, fontSize: 14, boxSizing: 'border-box', outline: 'none' },
-  searchInput: { width: '100%', padding: '12px 16px', border: '2px solid #667eea', borderRadius: 10, fontSize: 14, boxSizing: 'border-box', outline: 'none', background: '#f8f9ff' },
+  card: { background: 'white', borderRadius: 20, padding: 26, boxShadow: '0 10px 40px rgba(0,0,0,0.06)', border: '1px solid #e2e8f0', marginBottom: 25 },
+  th: { padding: '14px 16px', textAlign: 'left', background: '#f8fafc', borderBottom: '2px solid #e2e8f0', fontWeight: 700, fontSize: 13, color: '#475569', whiteSpace: 'nowrap' },
+  td: { padding: '14px 16px', borderBottom: '1px solid #f1f5f9', fontSize: 14, color: '#1e293b' },
+  input: { width: '100%', padding: '12px 14px', border: '1.5px solid #cbd5e1', borderRadius: 10, fontSize: 14, boxSizing: 'border-box', outline: 'none' },
+  searchInput: { width: '100%', padding: '12px 16px', border: '2px solid #2563eb', borderRadius: 10, fontSize: 14, boxSizing: 'border-box', outline: 'none', background: '#f8f9ff' },
   label: { display: 'block', fontSize: 12, fontWeight: 700, color: '#374151', marginBottom: 5 },
-  btn: (bg = '#3b82f6', c = 'white') => ({ padding: '10px 20px', background: bg, color: c, border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 14 }),
-  overlay: { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 },
-  modal: { background: 'white', borderRadius: 20, width: '95%', maxWidth: 720, maxHeight: '92vh', overflowY: 'auto', boxShadow: '0 25px 60px rgba(0,0,0,0.3)' },
-  modalHdr: (bg = '#667eea') => ({ background: `linear-gradient(135deg,${bg},${bg}cc)`, padding: '20px 24px', borderRadius: '20px 20px 0 0', color: 'white', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }),
-  grid2: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 },
+  btn: (bg = '#2563eb', c = 'white') => ({ padding: '10px 20px', background: bg, color: c, border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 13, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }),
+  overlay: { position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.65)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 16 },
+  modal: { background: 'white', borderRadius: 20, width: '100%', maxWidth: 740, maxHeight: '92vh', overflowY: 'auto', boxShadow: '0 25px 60px rgba(0,0,0,0.3)', display: 'flex', flexDirection: 'column' },
+  modalHdr: (bg = '#2563eb') => ({ background: bg, padding: '20px 24px', borderRadius: '20px 20px 0 0', color: 'white', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }),
+  grid2: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 },
   badge: (bg, c) => ({ padding: '3px 10px', borderRadius: 20, fontSize: 11, fontWeight: 700, background: bg, color: c, display: 'inline-block' }),
 };
 
@@ -403,6 +429,7 @@ const S = {
    4. HELPER UTILITIES
    ═══════════════════════════════════════ */
 const todayStr = () => new Date().toISOString().split('T')[0];
+
 const toMs = (src) => {
   if (!src) return 0;
   if (typeof src?.toDate === 'function') return src.toDate().getTime();
@@ -412,6 +439,7 @@ const toMs = (src) => {
   const d = new Date(src);
   return isNaN(d.getTime()) ? 0 : d.getTime();
 };
+
 const formatDate = (src, lang = 'si') => {
   if (!src) return '-';
   const ms = toMs(src);
@@ -423,15 +451,18 @@ const formatDate = (src, lang = 'si') => {
   }
   return '-';
 };
+
 const formatCurrency = (v) =>
   'Rs. ' + (Number(v) || 0).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+
 const R2 = (v) => {
   const n = parseFloat(String(v ?? 0).replace(/,/g, ''));
   return isNaN(n) || !isFinite(n) ? 0 : Math.round(n * 100) / 100;
 };
+
 const normalizePhone = (raw) => {
   if (!raw) return '';
   let p = String(raw).replace(/[\s\-\(\)]/g, '');
@@ -440,10 +471,9 @@ const normalizePhone = (raw) => {
   else if (/^\d{9}$/.test(p)) p = '0' + p;
   return p;
 };
-const getCustomerPicture = (c) =>
-  c?.profilePicture || c?.picture || c?.photoURL || c?.photo || '';
-const getCustomerBalance = (c) =>
-  R2(c?.currentBalance ?? c?.balance ?? 0);
+
+const getCustomerPicture = (c) => c?.profilePicture || c?.picture || c?.photoURL || c?.photo || '';
+const getCustomerBalance = (c) => R2(c?.currentBalance ?? c?.balance ?? 0);
 const getItemImg = (i) => {
   if (!i) return DP;
   const u = i.picture || i.images?.[0] || i.photoURL || i.imageUrl || '';
@@ -451,6 +481,7 @@ const getItemImg = (i) => {
 };
 const getSinhala = (i) => i?.sinhalaName || i?.nameSi || '';
 const getRack = (i) => i?.rackName || i?.rack || i?.rackNo || i?.location || '';
+
 const getDocStock = (item) => {
   if (!item) return 0;
   if (item.stocks && typeof item.stocks === 'object') {
@@ -464,12 +495,15 @@ const getDocStock = (item) => {
   if (item.stock != null && item.stock !== '') return R2(item.stock);
   return 0;
 };
+
 const getOriginalPrice = (item) => {
   if (!item) return 0;
   return R2(item.sellingPriceRetail || item.retailPrice || item.sellingPrice || item.price || item.mrp || 0);
 };
+
 const getItemSearchStr = (i) =>
   [i?.name, i?.sinhalaName, i?.nameSi, i?.itemCode, i?.barcode, getRack(i)].filter(Boolean).join(' ');
+
 const fuzzyMatch = (target, searchText) => {
   if (!searchText || !searchText.trim()) return true;
   if (!target) return false;
@@ -477,11 +511,13 @@ const fuzzyMatch = (target, searchText) => {
   const tokens = String(searchText).toLowerCase().trim().split(/\s+/).filter(Boolean);
   return tokens.every((tok) => hay.includes(tok));
 };
+
 const customerSearchStr = (c) =>
   [c?.name, c?.customerName, c?.displayName, c?.phone, c?.mobile, c?.address, c?.email, c?.nic]
     .filter(Boolean).join(' ');
+
 const tripSearchStr = (tr) =>
-  [tr?.customerName, tr?.customerPhone, tr?.vehicleName, tr?.fromLocation, tr?.toLocation, tr?.notes, tr?.paymentMethod]
+  [tr?.customerName, tr?.customerPhone, tr?.vehicleName, tr?.vehicleNo, tr?.fromLocation, tr?.toLocation, tr?.notes, tr?.paymentMethod]
     .filter(Boolean).join(' ');
 
 const StockBadge = ({ stock, uom }) => {
@@ -506,94 +542,207 @@ const buildTripInvoice = (trip, vehicles = [], t = TRANSLATIONS.si) => {
   if (!trip) return null;
   const tripId = trip.id || trip.receiptId || Date.now().toString(36);
   const invoiceNo = `TRP-${String(tripId).slice(-6).toUpperCase()}`;
-  const vehicleNo = trip.vehicleName || vehicles.find((v) => v.id === trip.vehicleId)?.vehicleNo || '';
-  const totalBill = R2(trip.totalBillAmount || 0);
+  const vehicle = vehicles.find((v) => v.id === trip.vehicleId);
+  const vehicleNo = trip.vehicleName || trip.vehicleNo || vehicle?.vehicleNo || '';
+  const totalBill = R2(trip.totalBillAmount || trip.amount || 0);
   const paidAmt = R2(trip.paidAmount || 0);
   const balDue = R2(totalBill - paidAmt);
   const methodMap = { cash: 'cash', bank: 'etransfer', card: 'card', credit: 'credit' };
   const payMethod = methodMap[trip.paymentMethod] || 'cash';
   const items = [];
+
   if (R2(trip.fare) > 0) {
-    items.push({ name: `${t.baseFare}${vehicleNo ? ` (${vehicleNo})` : ''}`, nameSi: t.baseFare, qty: 1, sellingPrice: R2(trip.fare), yourPrice: R2(trip.fare), lineTotal: R2(trip.fare), uom: 'unit', warrantyCode: '' });
+    items.push({
+      name: `${t.baseFare}${vehicleNo ? ` (${vehicleNo})` : ''}`,
+      nameSi: t.baseFare,
+      qty: 1,
+      sellingPrice: R2(trip.fare),
+      yourPrice: R2(trip.fare),
+      lineTotal: R2(trip.fare),
+      uom: 'trip',
+      warrantyCode: ''
+    });
   }
   if (R2(trip.meterKmTotal) > 0) {
     const units = R2(trip.meterUnits) || 0;
     const rate = R2(trip.meterRate) || 0;
-    items.push({ name: `${t.meterKm}${units > 0 ? ` (${units} km)` : ''}`, nameSi: t.meterKm, qty: units > 0 ? units : 1, sellingPrice: rate > 0 ? rate : R2(trip.meterKmTotal), yourPrice: rate > 0 ? rate : R2(trip.meterKmTotal), lineTotal: R2(trip.meterKmTotal), uom: 'km', warrantyCode: '' });
+    items.push({
+      name: `${t.meterKm}${units > 0 ? ` (${units} km)` : ''}`,
+      nameSi: t.meterKm,
+      qty: units > 0 ? units : 1,
+      sellingPrice: rate > 0 ? rate : R2(trip.meterKmTotal),
+      yourPrice: rate > 0 ? rate : R2(trip.meterKmTotal),
+      lineTotal: R2(trip.meterKmTotal),
+      uom: 'km',
+      warrantyCode: ''
+    });
   }
   if (R2(trip.meterHoursTotal) > 0) {
     const hrs = R2(trip.meterHours) || 0;
     const rate = R2(trip.hourlyRate) || 0;
-    items.push({ name: `${t.meterHours}${hrs > 0 ? ` (${hrs} hrs)` : ''}`, nameSi: t.meterHours, qty: hrs > 0 ? hrs : 1, sellingPrice: rate > 0 ? rate : R2(trip.meterHoursTotal), yourPrice: rate > 0 ? rate : R2(trip.meterHoursTotal), lineTotal: R2(trip.meterHoursTotal), uom: 'hrs', warrantyCode: '' });
+    items.push({
+      name: `${t.meterHours}${hrs > 0 ? ` (${hrs} hrs)` : ''}`,
+      nameSi: t.meterHours,
+      qty: hrs > 0 ? hrs : 1,
+      sellingPrice: rate > 0 ? rate : R2(trip.meterHoursTotal),
+      yourPrice: rate > 0 ? rate : R2(trip.meterHoursTotal),
+      lineTotal: R2(trip.meterHoursTotal),
+      uom: 'hrs',
+      warrantyCode: ''
+    });
   }
   if (R2(trip.meterDaysTotal) > 0) {
     const days = R2(trip.meterDays) || 0;
     const rate = R2(trip.dailyRate) || 0;
-    items.push({ name: `${t.meterDays}${days > 0 ? ` (${days} days)` : ''}`, nameSi: t.meterDays, qty: days > 0 ? days : 1, sellingPrice: rate > 0 ? rate : R2(trip.meterDaysTotal), yourPrice: rate > 0 ? rate : R2(trip.meterDaysTotal), lineTotal: R2(trip.meterDaysTotal), uom: 'days', warrantyCode: '' });
+    items.push({
+      name: `${t.meterDays}${days > 0 ? ` (${days} days)` : ''}`,
+      nameSi: t.meterDays,
+      qty: days > 0 ? days : 1,
+      sellingPrice: rate > 0 ? rate : R2(trip.meterDaysTotal),
+      yourPrice: rate > 0 ? rate : R2(trip.meterDaysTotal),
+      lineTotal: R2(trip.meterDaysTotal),
+      uom: 'days',
+      warrantyCode: ''
+    });
   }
   if (R2(trip.meterMonthsTotal) > 0) {
     const months = R2(trip.meterMonths) || 0;
     const rate = R2(trip.monthlyRate) || 0;
-    items.push({ name: `${t.meterMonths}${months > 0 ? ` (${months} months)` : ''}`, nameSi: t.meterMonths, qty: months > 0 ? months : 1, sellingPrice: rate > 0 ? rate : R2(trip.meterMonthsTotal), yourPrice: rate > 0 ? rate : R2(trip.meterMonthsTotal), lineTotal: R2(trip.meterMonthsTotal), uom: 'months', warrantyCode: '' });
+    items.push({
+      name: `${t.meterMonths}${months > 0 ? ` (${months} months)` : ''}`,
+      nameSi: t.meterMonths,
+      qty: months > 0 ? months : 1,
+      sellingPrice: rate > 0 ? rate : R2(trip.meterMonthsTotal),
+      yourPrice: rate > 0 ? rate : R2(trip.meterMonthsTotal),
+      lineTotal: R2(trip.meterMonthsTotal),
+      uom: 'months',
+      warrantyCode: ''
+    });
   }
   (trip.cargoItems || []).forEach((ci, idx) => {
     if (!ci.goodsName && !ci.goodsId) return;
     const up = R2(ci.unitPrice || 0);
     const lt = R2(ci.total || R2(ci.qty) * up);
-    items.push({ name: ci.goodsName || `Cargo ${idx + 1}`, nameSi: ci.goodsName || '', qty: R2(ci.qty) || 1, sellingPrice: R2(ci.originalPrice || up), yourPrice: up, lineTotal: lt, uom: 'unit', warrantyCode: '' });
+    items.push({
+      name: ci.goodsName || `Cargo ${idx + 1}`,
+      nameSi: ci.goodsNameSi || '',
+      qty: R2(ci.qty) || 1,
+      sellingPrice: R2(ci.originalPrice || up),
+      yourPrice: up,
+      lineTotal: lt,
+      uom: 'unit',
+      warrantyCode: ''
+    });
   });
   if (R2(trip.damageAmount) > 0) {
-    items.push({ name: `${t.damage}${trip.damageNote ? ` — ${trip.damageNote}` : ''}`, nameSi: t.damage, qty: 1, sellingPrice: R2(trip.damageAmount), yourPrice: R2(trip.damageAmount), lineTotal: R2(trip.damageAmount), uom: 'unit', warrantyCode: '' });
+    items.push({
+      name: `${t.damage}${trip.damageNote ? ` — ${trip.damageNote}` : ''}`,
+      nameSi: t.damage,
+      qty: 1,
+      sellingPrice: R2(trip.damageAmount),
+      yourPrice: R2(trip.damageAmount),
+      lineTotal: R2(trip.damageAmount),
+      uom: 'charge',
+      warrantyCode: ''
+    });
   }
+
   const route = [trip.fromLocation, trip.toLocation].filter(Boolean).join(' → ');
   const remarks = [route, trip.notes, vehicleNo ? `${t.vehicle}: ${vehicleNo}` : ''].filter(Boolean).join(' | ');
+
   return {
-    id: `trip-${tripId}`, invoiceNo, invoiceCode: invoiceNo,
-    customerId: trip.customerId || '', customerName: trip.customerName || t.guestCustomer,
-    customerPhone: trip.customerPhone || '', customerAddress: '',
-    items, grossTotal: totalBill, invoiceValue: totalBill, totalDiscount: 0,
-    billDiscount: 0, billDiscountPercent: 0, exchangeAmount: 0, returnAmount: 0,
-    netAmount: totalBill, payAmount: paidAmt, balance: balDue > 0 ? balDue : 0,
-    paymentMethod: payMethod, remarks, invoiceRemark: remarks,
+    id: `trip-${tripId}`,
+    invoiceNo,
+    invoiceCode: invoiceNo,
+    customerId: trip.customerId || '',
+    customerName: trip.customerName || t.guestCustomer,
+    customerPhone: trip.customerPhone || '',
+    customerAddress: trip.customerAddress || '',
+    items,
+    grossTotal: totalBill,
+    invoiceValue: totalBill,
+    totalDiscount: 0,
+    billDiscount: 0,
+    billDiscountPercent: 0,
+    exchangeAmount: 0,
+    returnAmount: 0,
+    netAmount: totalBill,
+    payAmount: paidAmt,
+    balance: balDue > 0 ? balDue : 0,
+    paymentMethod: payMethod,
+    remarks,
+    invoiceRemark: remarks,
     createdAt: trip.tripDate || trip.createdAt || new Date().toISOString(),
     date: trip.tripDate
       ? (typeof trip.tripDate.toDate === 'function'
           ? trip.tripDate.toDate().toISOString().split('T')[0]
           : String(trip.tripDate).slice(0, 10))
       : new Date().toISOString().split('T')[0],
-    status: balDue <= 0.01 ? 'paid' : 'partial', type: 'invoice',
+    status: balDue <= 0.01 ? 'paid' : 'partial',
+    type: 'invoice',
   };
 };
 
 /* ═══════════════════════════════════════
    6. METER ROW (STANDALONE)
    ═══════════════════════════════════════ */
-function MeterRow({ icon, label, useKey, unitsKey, rateKey, unitsLabel, rateLabel, unitSuffix, total, presets, form, setForm, S }) {
-  const isUsed = form[useKey];
+function MeterRow({ icon, label, useKey, unitsKey, rateKey, unitsLabel, rateLabel, unitSuffix, total, presets, form, setForm }) {
+  const isUsed = !!form[useKey];
   return (
-    <div style={{ background: isUsed ? '#f0f9ff' : '#f8fafc', borderRadius: 12, padding: 14, border: `2px solid ${isUsed ? '#bfdbfe' : '#e2e8f0'}` }}>
+    <div style={{ background: isUsed ? '#f0f9ff' : '#f8fafc', borderRadius: 12, padding: 14, border: `2px solid ${isUsed ? '#bfdbfe' : '#e2e8f0'}`, marginBottom: 10 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: isUsed ? 12 : 0 }}>
-        <button type="button" onClick={() => setForm((p) => ({ ...p, [useKey]: !p[useKey] }))} style={{ width: 44, height: 24, borderRadius: 12, border: 'none', cursor: 'pointer', background: isUsed ? '#3b82f6' : '#d1d5db', position: 'relative', padding: 0, flexShrink: 0, transition: 'background 0.2s' }}>
+        <button
+          type="button"
+          onClick={() => setForm((p) => ({ ...p, [useKey]: !p[useKey] }))}
+          style={{ width: 44, height: 24, borderRadius: 12, border: 'none', cursor: 'pointer', background: isUsed ? '#2563eb' : '#cbd5e1', position: 'relative', padding: 0, flexShrink: 0, transition: 'background 0.2s' }}
+        >
           <span style={{ position: 'absolute', top: 2, left: isUsed ? 22 : 2, width: 20, height: 20, borderRadius: '50%', background: 'white', transition: 'left 0.2s', boxShadow: '0 1px 3px rgba(0,0,0,0.2)' }} />
         </button>
-        <span style={{ fontSize: 14, fontWeight: 700, color: isUsed ? '#1d4ed8' : '#64748b' }}>{icon} {label}</span>
-        {isUsed && total > 0 && (<span style={{ marginLeft: 'auto', fontWeight: 900, color: '#1d4ed8', fontSize: 16 }}>{formatCurrency(total)}</span>)}
+        <span style={{ fontSize: 13, fontWeight: 800, color: isUsed ? '#1d4ed8' : '#64748b' }}>{icon} {label}</span>
+        {isUsed && total > 0 && (<span style={{ marginLeft: 'auto', fontWeight: 900, color: '#1d4ed8', fontSize: 15 }}>{formatCurrency(total)}</span>)}
       </div>
       {isUsed && (
         <div>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 8 }}>
             <div>
               <label style={S.label}>{unitsLabel}</label>
-              <input type="number" inputMode="decimal" min="0" step="any" value={form[unitsKey]} onChange={(e) => setForm((p) => ({ ...p, [unitsKey]: e.target.value }))} style={{ ...S.input, color: '#1d4ed8', fontWeight: 800, fontSize: 18, textAlign: 'center' }} placeholder={`0 ${unitSuffix}`} />
+              <input
+                type="number" inputMode="decimal" min="0" step="any"
+                value={form[unitsKey]}
+                onChange={(e) => setForm((p) => ({ ...p, [unitsKey]: e.target.value }))}
+                style={{ ...S.input, color: '#1d4ed8', fontWeight: 800, fontSize: 16, textAlign: 'center' }}
+                placeholder={`0 ${unitSuffix}`}
+              />
             </div>
             <div>
               <label style={S.label}>{rateLabel}</label>
-              <input type="number" inputMode="decimal" min="0" step="any" value={form[rateKey]} onChange={(e) => setForm((p) => ({ ...p, [rateKey]: e.target.value }))} style={{ ...S.input, color: '#16a34a', fontWeight: 800, fontSize: 18, textAlign: 'center' }} placeholder="0.00" />
+              <input
+                type="number" inputMode="decimal" min="0" step="any"
+                value={form[rateKey]}
+                onChange={(e) => setForm((p) => ({ ...p, [rateKey]: e.target.value }))}
+                style={{ ...S.input, color: '#16a34a', fontWeight: 800, fontSize: 16, textAlign: 'center' }}
+                placeholder="0.00"
+              />
             </div>
           </div>
           {presets && presets.length > 0 && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
-              {presets.map((p) => (<button key={p.v} type="button" onClick={() => setForm((prev) => ({ ...prev, [unitsKey]: String(p.v) }))} style={{ padding: '5px 10px', borderRadius: 8, border: String(form[unitsKey]) === String(p.v) ? '2px solid #3b82f6' : '1px solid #cbd5e1', background: String(form[unitsKey]) === String(p.v) ? '#dbeafe' : '#ffffff', color: String(form[unitsKey]) === String(p.v) ? '#1d4ed8' : '#475569', fontWeight: 700, fontSize: 11, cursor: 'pointer' }}>{p.l}</button>))}
+              {presets.map((p) => (
+                <button
+                  key={p.v}
+                  type="button"
+                  onClick={() => setForm((prev) => ({ ...prev, [unitsKey]: String(p.v) }))}
+                  style={{
+                    padding: '4px 10px', borderRadius: 8,
+                    border: String(form[unitsKey]) === String(p.v) ? '2px solid #2563eb' : '1px solid #cbd5e1',
+                    background: String(form[unitsKey]) === String(p.v) ? '#dbeafe' : '#ffffff',
+                    color: String(form[unitsKey]) === String(p.v) ? '#1d4ed8' : '#475569',
+                    fontWeight: 700, fontSize: 11, cursor: 'pointer'
+                  }}
+                >
+                  {p.l}
+                </button>
+              ))}
             </div>
           )}
         </div>
@@ -610,6 +759,7 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
   const [showDropdown, setShowDropdown] = useState(false);
   const [isManual, setIsManual] = useState(!item.goodsId);
   const containerRef = useRef(null);
+
   useEffect(() => {
     const h = (e) => {
       if (containerRef.current && !containerRef.current.contains(e.target)) setShowDropdown(false);
@@ -617,10 +767,12 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
     document.addEventListener('mousedown', h);
     return () => document.removeEventListener('mousedown', h);
   }, []);
+
   const filtered = useMemo(() => {
     if (!searchQ.trim()) return [];
     return allItems.filter((i) => fuzzyMatch(getItemSearchStr(i), searchQ)).slice(0, 8);
   }, [allItems, searchQ]);
+
   const handleSelectItem = (catalogItem) => {
     const price = getOriginalPrice(catalogItem);
     onChange(idx, {
@@ -637,6 +789,7 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
     setShowDropdown(false);
     setIsManual(false);
   };
+
   const handleFieldChange = (field, val) => {
     const updated = { ...item, [field]: val };
     if (field === 'qty' || field === 'unitPrice') {
@@ -644,35 +797,37 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
     }
     onChange(idx, updated);
   };
+
   const selectedItem = item.goodsId ? allItems.find((i) => i.id === item.goodsId) : null;
   const stockCount = selectedItem ? getDocStock(selectedItem) : 0;
   const isOutOfStock = stockCount <= 0;
   const isStockInsufficient = stockCount < R2(item.qty);
+
   return (
     <div ref={containerRef} style={{
-      padding: 14, borderRadius: 12, border: '2px solid #e2e8f0', marginBottom: 10,
+      padding: 12, borderRadius: 12, border: '1.5px solid #e2e8f0', marginBottom: 10,
       background: item.goodsId ? '#f0fdf4' : '#fafafa',
       position: 'relative',
     }}>
-      <div style={{ marginBottom: 10 }}>
+      <div style={{ marginBottom: 8 }}>
         {item.goodsId && !isManual ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <img
               src={item.goodsImage || getItemImg(selectedItem) || DP}
               alt=""
               onError={(e) => { e.currentTarget.onerror = null; e.currentTarget.src = DP; }}
-              style={{ width: 48, height: 48, borderRadius: 8, objectFit: 'cover', border: '1px solid #e2e8f0' }}
+              style={{ width: 44, height: 44, borderRadius: 8, objectFit: 'cover', border: '1px solid #e2e8f0' }}
             />
             <div style={{ flex: 1, minWidth: 150 }}>
-              <div style={{ fontWeight: 800, fontSize: 14, color: '#166534' }}>{item.goodsName}</div>
-              {item.goodsNameSi && <div style={{ fontSize: 12, color: '#15803d' }}>{item.goodsNameSi}</div>}
-              <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+              <div style={{ fontWeight: 800, fontSize: 13, color: '#166534' }}>{item.goodsName}</div>
+              {item.goodsNameSi && <div style={{ fontSize: 11, color: '#15803d' }}>{item.goodsNameSi}</div>}
+              <div style={{ display: 'flex', gap: 8, marginTop: 3, flexWrap: 'wrap', alignItems: 'center' }}>
                 <StockBadge stock={stockCount} />
                 {stockControlEnabled && isOutOfStock && (
-                  <span style={{ fontSize: 11, color: '#dc2626', fontWeight: 'bold' }}>{t.outOfStock}</span>
+                  <span style={{ fontSize: 11, color: '#dc2626', fontWeight: 800 }}>{t.outOfStock}</span>
                 )}
                 {stockControlEnabled && !isOutOfStock && isStockInsufficient && (
-                  <span style={{ fontSize: 11, color: '#ea580c', fontWeight: 'bold' }}>{t.insufficientStock}</span>
+                  <span style={{ fontSize: 11, color: '#ea580c', fontWeight: 800 }}>{t.insufficientStock}</span>
                 )}
               </div>
             </div>
@@ -681,9 +836,8 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                 type="button"
                 onClick={() => onQuickPurchase(selectedItem)}
                 style={{
-                  padding: '6px 12px', background: '#3b82f6', color: 'white', border: 'none',
-                  borderRadius: 8, fontSize: 11, fontWeight: 'bold', cursor: 'pointer',
-                  boxShadow: '0 2px 6px rgba(59,130,246,0.3)',
+                  padding: '5px 10px', background: '#2563eb', color: 'white', border: 'none',
+                  borderRadius: 6, fontSize: 11, fontWeight: 800, cursor: 'pointer',
                 }}
               >
                 {t.quickPurchase}
@@ -696,7 +850,7 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                 setIsManual(false);
                 setSearchQ('');
               }}
-              style={{ background: '#fee2e2', border: 'none', borderRadius: 6, width: 30, height: 30, cursor: 'pointer', color: '#dc2626', fontSize: 14, fontWeight: 900 }}
+              style={{ background: '#fee2e2', border: 'none', borderRadius: 6, width: 28, height: 28, cursor: 'pointer', color: '#dc2626', fontSize: 13, fontWeight: 900 }}
             >✕</button>
           </div>
         ) : (
@@ -706,10 +860,10 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                 type="button"
                 onClick={() => setIsManual(false)}
                 style={{
-                  flex: 1, padding: '6px 10px', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer',
-                  border: !isManual ? '2px solid #3b82f6' : '1px solid #cbd5e1',
+                  flex: 1, padding: '5px 8px', borderRadius: 8, fontSize: 11, fontWeight: 700, cursor: 'pointer',
+                  border: !isManual ? '2px solid #2563eb' : '1px solid #cbd5e1',
                   background: !isManual ? '#eff6ff' : 'white',
-                  color: !isManual ? '#2563eb' : '#64748b',
+                  color: !isManual ? '#1d4ed8' : '#64748b',
                 }}
               >
                 🔍 {t.orSearchCatalog}
@@ -718,7 +872,7 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                 type="button"
                 onClick={() => { setIsManual(true); setShowDropdown(false); }}
                 style={{
-                  flex: 1, padding: '6px 10px', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer',
+                  flex: 1, padding: '5px 8px', borderRadius: 8, fontSize: 11, fontWeight: 700, cursor: 'pointer',
                   border: isManual ? '2px solid #f59e0b' : '1px solid #cbd5e1',
                   background: isManual ? '#fffbeb' : 'white',
                   color: isManual ? '#b45309' : '#64748b',
@@ -734,27 +888,22 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                   onChange={(e) => { setSearchQ(e.target.value); setShowDropdown(true); }}
                   onFocus={() => { if (searchQ) setShowDropdown(true); }}
                   placeholder={t.searchGoods}
-                  style={{
-                    width: '100%', padding: '10px 14px', border: '2px solid #3b82f6',
-                    borderRadius: 10, fontSize: 14, boxSizing: 'border-box', outline: 'none',
-                    background: '#f8f9ff',
-                  }}
+                  style={S.searchInput}
                 />
                 {showDropdown && searchQ.trim() && (
                   <div style={{
                     position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 200,
                     background: 'white', border: '1px solid #cbd5e1', borderRadius: 10,
-                    boxShadow: '0 10px 30px rgba(0,0,0,0.15)', maxHeight: 300, overflowY: 'auto',
+                    boxShadow: '0 10px 30px rgba(0,0,0,0.15)', maxHeight: 250, overflowY: 'auto',
                     marginTop: 4,
                   }}>
                     {filtered.length === 0 ? (
-                      <div style={{ padding: 20, textAlign: 'center', color: '#94a3b8' }}>
-                        <div style={{ fontSize: 30, marginBottom: 6 }}>🔍</div>
-                        <div style={{ fontSize: 13, fontWeight: 700 }}>{t.noItemResults}</div>
+                      <div style={{ padding: 16, textAlign: 'center', color: '#94a3b8' }}>
+                        <div style={{ fontSize: 12, fontWeight: 700 }}>{t.noItemResults}</div>
                         <button
                           type="button"
                           onClick={() => { setIsManual(true); setShowDropdown(false); handleFieldChange('goodsName', searchQ); }}
-                          style={{ marginTop: 8, ...S.btn('#f59e0b'), fontSize: 12, padding: '6px 14px' }}
+                          style={{ marginTop: 6, ...S.btn('#f59e0b'), fontSize: 11, padding: '4px 10px' }}
                         >
                           ✏️ &quot;{searchQ}&quot; {t.manualEntry}
                         </button>
@@ -768,7 +917,7 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                             key={catItem.id}
                             onClick={() => handleSelectItem(catItem)}
                             style={{
-                              padding: '10px 12px', borderBottom: '1px solid #f1f5f9',
+                              padding: '8px 12px', borderBottom: '1px solid #f1f5f9',
                               cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 10,
                             }}
                             onMouseEnter={(e) => e.currentTarget.style.background = '#f0f9ff'}
@@ -778,26 +927,18 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
                               src={getItemImg(catItem)}
                               alt=""
                               onError={(e) => { e.currentTarget.onerror = null; e.currentTarget.src = DP; }}
-                              style={{ width: 46, height: 46, borderRadius: 8, objectFit: 'cover', border: '1px solid #e2e8f0', flexShrink: 0 }}
+                              style={{ width: 36, height: 36, borderRadius: 6, objectFit: 'cover', border: '1px solid #e2e8f0', flexShrink: 0 }}
                             />
                             <div style={{ flex: 1, minWidth: 0 }}>
-                              <div style={{ fontWeight: 700, fontSize: 14, color: '#1e293b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              <div style={{ fontWeight: 700, fontSize: 13, color: '#1e293b', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                 {catItem.name}
                               </div>
-                              {getSinhala(catItem) && (
-                                <div style={{ fontSize: 12, color: '#1e40af', fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                  {getSinhala(catItem)}
-                                </div>
-                              )}
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, marginTop: 2, flexWrap: 'wrap' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, marginTop: 2 }}>
                                 <StockBadge stock={stock} uom={catItem.packSize || catItem.uomName} />
-                                <span style={{ fontWeight: 'bold', color: '#0369a1' }}>Rs.{(Number(price) || 0).toFixed(2)}</span>
-                                {getRack(catItem) && (
-                                  <span style={{ fontSize: 11, color: '#e11d48', fontWeight: 'bold' }}>📍 {getRack(catItem)}</span>
-                                )}
+                                <span style={{ fontWeight: 800, color: '#0369a1' }}>Rs.{(Number(price) || 0).toFixed(2)}</span>
                               </div>
                             </div>
-                            <span style={{ fontSize: 20, color: '#3b82f6', flexShrink: 0 }}>＋</span>
+                            <span style={{ fontSize: 18, color: '#2563eb', flexShrink: 0 }}>＋</span>
                           </div>
                         );
                       })
@@ -809,39 +950,39 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
               <input
                 value={item.goodsName}
                 onChange={(e) => handleFieldChange('goodsName', e.target.value)}
-                style={{ ...S.input, border: '2px solid #f59e0b', background: '#fffbeb' }}
+                style={{ ...S.input, border: '1.5px solid #f59e0b', background: '#fffbeb' }}
                 placeholder={t.goodsName}
               />
             )}
           </div>
         )}
       </div>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr auto', gap: 8, alignItems: 'end' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr 1fr auto', gap: 8, alignItems: 'end' }}>
         <div>
-          <label style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>{t.qty}</label>
+          <label style={{ fontSize: 10, color: '#64748b', fontWeight: 800 }}>{t.qty}</label>
           <input
             type="number" inputMode="decimal" min="0" step="any"
             value={item.qty}
             onChange={(e) => handleFieldChange('qty', e.target.value)}
-            style={{ ...S.input, padding: '8px 10px', fontSize: 15, fontWeight: 800, textAlign: 'center' }}
+            style={{ ...S.input, padding: '7px 8px', fontSize: 14, fontWeight: 800, textAlign: 'center' }}
             placeholder="1"
           />
         </div>
         <div>
-          <label style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>{t.unitPrice}</label>
+          <label style={{ fontSize: 10, color: '#64748b', fontWeight: 800 }}>{t.unitPrice}</label>
           <input
             type="number" inputMode="decimal" min="0" step="any"
             value={item.unitPrice}
             onChange={(e) => handleFieldChange('unitPrice', e.target.value)}
-            style={{ ...S.input, padding: '8px 10px', fontSize: 15, fontWeight: 800, textAlign: 'center', color: '#0369a1' }}
+            style={{ ...S.input, padding: '7px 8px', fontSize: 14, fontWeight: 800, textAlign: 'center', color: '#0369a1' }}
             placeholder="0.00"
           />
         </div>
         <div>
-          <label style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>{t.total}</label>
+          <label style={{ fontSize: 10, color: '#64748b', fontWeight: 800 }}>{t.total}</label>
           <div style={{
-            padding: '10px', background: '#f0fdf4', borderRadius: 10,
-            textAlign: 'center', fontWeight: 800, fontSize: 14, color: '#16a34a',
+            padding: '8px 6px', background: '#f0fdf4', borderRadius: 8,
+            textAlign: 'center', fontWeight: 900, fontSize: 13, color: '#16a34a',
             border: '1px solid #bbf7d0',
           }}>
             Rs.{R2(item.total).toLocaleString()}
@@ -851,9 +992,9 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
           type="button"
           onClick={() => onRemove(idx)}
           style={{
-            background: '#fee2e2', border: 'none', borderRadius: 10,
-            width: 40, height: 44, cursor: 'pointer', color: '#dc2626',
-            fontSize: 18, fontWeight: 900,
+            background: '#fee2e2', border: 'none', borderRadius: 8,
+            width: 36, height: 36, cursor: 'pointer', color: '#dc2626',
+            fontSize: 16, fontWeight: 900,
           }}
         >✕</button>
       </div>
@@ -862,7 +1003,7 @@ function CargoItemRow({ idx, item, allItems, onChange, onRemove, onQuickPurchase
 }
 
 /* ════════════════════════════════════════
-   8. QUICK PURCHASE MODAL (Dual-Tier Free 0% vs Pro)
+   8. QUICK PURCHASE MODAL
    ════════════════════════════════════════ */
 function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
   const [qty, setQty] = useState('10');
@@ -879,59 +1020,24 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
   const supplierRef = useRef(null);
   const [paymentMethod, setPaymentMethod] = useState('cash');
   const [paidAmount, setPaidAmount] = useState('');
-  const [bankAccounts, setBankAccounts] = useState([]);
-  const [selectedBankId, setSelectedBankId] = useState('');
 
   useEffect(() => {
-    if (!isOpen || !item || !user?.uid) return;
+    if (!isOpen || !item) return;
     setUnitCost(String(item.buyingNetPrice || item.buyingPrice || ''));
-    if (!isPro) {
-      const loadDexieData = async () => {
-        const supTable = getTable('suppliers');
-        if (supTable) {
-          const list = await supTable.filter(s => s.uid === user.uid || s.userId === user.uid).toArray();
-          setSuppliers(list || []);
+    const loadDexieData = async () => {
+      const supTable = getTable('suppliers');
+      if (supTable) {
+        try {
+          const list = await supTable.toArray();
+          const filtered = list.filter(s => isMatchingTenant(s, user?.uid));
+          setSuppliers(filtered.length ? filtered : list);
+        } catch (e) {
+          console.warn('Dexie suppliers load error:', e);
         }
-        const bankTable = getTable('bankAccounts');
-        if (bankTable) {
-          const banks = await bankTable.filter(b => (b.uid === user.uid || b.userId === user.uid) && b.isActive !== false).toArray();
-          setBankAccounts(banks || []);
-          if (banks && banks.length > 0 && !selectedBankId) setSelectedBankId(banks[0].id);
-        }
-      };
-      loadDexieData();
-      const handleMutation = (e) => {
-        if (e.detail?.table === 'suppliers' || e.detail?.table === 'bankAccounts') {
-          loadDexieData();
-        }
-      };
-      window.addEventListener('dexie-data-mutated', handleMutation);
-      return () => window.removeEventListener('dexie-data-mutated', handleMutation);
-    } else {
-      const unsubSuppliers = onSnapshot(
-        query(collection(db, 'suppliers'), where('uid', '==', user.uid)),
-        (snap) => {
-          const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-          setSuppliers(list);
-          const supTable = getTable('suppliers');
-          if (supTable) list.forEach(s => supTable.put(s).catch(() => {}));
-        },
-        (error) => console.warn("Firestore suppliers error:", error?.code)
-      );
-      const unsubBanks = onSnapshot(
-        collection(db, `users/${user.uid}/bankAccounts`),
-        (snap) => {
-          const banks = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(b => b.isActive !== false);
-          setBankAccounts(banks);
-          if (banks.length > 0 && !selectedBankId) setSelectedBankId(banks[0].id);
-          const bankTable = getTable('bankAccounts');
-          if (bankTable) banks.forEach(b => bankTable.put(b).catch(() => {}));
-        },
-        (error) => console.warn("Firestore bankAccounts error:", error?.code)
-      );
-      return () => { unsubSuppliers(); unsubBanks(); };
-    }
-  }, [isOpen, item, user?.uid, selectedBankId, isPro]);
+      }
+    };
+    loadDexieData();
+  }, [isOpen, item, user?.uid]);
 
   useEffect(() => {
     if (selectedSupplierId) {
@@ -941,37 +1047,6 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
       setSelectedSupplier(null);
     }
   }, [selectedSupplierId, suppliers]);
-
-  useEffect(() => {
-    const h = (e) => {
-      if (supplierRef.current && !supplierRef.current.contains(e.target)) {
-        setShowSupplierDropdown(false);
-      }
-    };
-    document.addEventListener('mousedown', h);
-    return () => document.removeEventListener('mousedown', h);
-  }, []);
-
-  const filteredSuppliers = useMemo(() => {
-    if (!supplierSearchQ.trim()) return suppliers.slice(0, 10);
-    const q = supplierSearchQ.toLowerCase().trim();
-    return suppliers.filter(s =>
-      (s.name || '').toLowerCase().includes(q) ||
-      (s.phone || '').includes(q) ||
-      (s.company || '').toLowerCase().includes(q) ||
-      (s.email || '').toLowerCase().includes(q)
-    ).slice(0, 8);
-  }, [suppliers, supplierSearchQ]);
-
-  const getSupplierImg = (s) => s?.imageUrl || s?.photoUrl || s?.profilePicture || '';
-  const getSupplierBal = (s) => {
-    if (!s) return 0;
-    const b = parseFloat(s.balance);
-    if (!isNaN(b) && b !== 0) return b;
-    const c = parseFloat(s.currentBalance);
-    if (!isNaN(c)) return c;
-    return parseFloat(s.openingBalance) || 0;
-  };
 
   const totalCost = R2(R2(qty) * R2(unitCost));
   const paid = R2(paymentMethod === 'credit' ? 0 : (paidAmount || totalCost));
@@ -985,15 +1060,15 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
     }
   }, [paymentMethod, totalCost]);
 
-  const newSupplierBalance = R2(getSupplierBal(selectedSupplier) + balanceDue);
-
   const handleSaveNewSupplier = async () => {
     if (!newSupplierForm.name.trim()) return alert(t.supplierNameErr);
     setSavingSupplier(true);
     try {
+      const newSupId = generateLocalId('sup');
       const payload = {
-        uid: user.uid,
-        userId: user.uid,
+        id: newSupId,
+        uid: user?.uid || 'default_tenant',
+        userId: user?.uid || 'default_tenant',
         name: newSupplierForm.name.trim(),
         phone: normalizePhone(newSupplierForm.phone),
         company: newSupplierForm.company.trim(),
@@ -1001,30 +1076,20 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
         balance: 0, currentBalance: 0, openingBalance: 0,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        source: 'quick_purchase',
       };
-      let newSupId = generateLocalId('sup');
-      if (isPro && navigator.onLine) {
-        const docRef = await addDoc(collection(db, 'suppliers'), {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        newSupId = docRef.id;
-      }
-      const newSup = { id: newSupId, ...payload };
       const supTable = getTable('suppliers');
-      if (supTable) await supTable.put(newSup);
-      notifyDataMutation('suppliers', 'add', newSup);
+      if (supTable) await supTable.put(payload);
+      saveLocalRecord('suppliers', payload);
+      notifyDataMutation('suppliers', 'add', payload);
+
+      setSuppliers(prev => [payload, ...prev]);
       setSelectedSupplierId(newSupId);
-      setSelectedSupplier(newSup);
+      setSelectedSupplier(payload);
       setShowAddNewSupplier(false);
       setShowSupplierDropdown(false);
       setSupplierSearchQ('');
-      setNewSupplierForm({ name: '', phone: '', company: '', address: '' });
     } catch (e) {
-      console.error(e);
-      alert('❌ Error: ' + e.message);
+      alert('Error: ' + e.message);
     } finally {
       setSavingSupplier(false);
     }
@@ -1033,267 +1098,56 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
   const handleConfirmPurchase = async () => {
     if (R2(qty) <= 0) return alert(t.validQtyErr);
     if (!selectedSupplierId) return alert(t.supplierErr);
-    if (paymentMethod === 'bank' && !selectedBankId) return alert(t.bankAccErr);
     setSaving(true);
     try {
-      const supplier = suppliers.find(s => s.id === selectedSupplierId);
-      const selBank = bankAccounts.find(b => b.id === selectedBankId);
-      const billNo = `PUR-QP-${Date.now().toString().slice(-5).toUpperCase()}`;
       const purchaseId = generateLocalId('pur');
       const purchasePayload = {
         id: purchaseId,
-        uid: user.uid,
-        userId: user.uid,
+        uid: user?.uid || 'default_tenant',
+        userId: user?.uid || 'default_tenant',
         supplierId: selectedSupplierId,
-        supplierName: supplier?.name || 'Unknown',
-        billNo,
+        supplierName: selectedSupplier?.name || 'Unknown',
+        billNo: `PUR-QP-${Date.now().toString().slice(-5).toUpperCase()}`,
         items: [{
           itemId: item.id,
           name: item.name,
           qty: R2(qty),
           buyingPrice: R2(unitCost),
-          buyingNetPrice: R2(unitCost),
           totalCost,
         }],
-        subTotal: totalCost,
-        billDiscount: 0,
-        netAmount: totalCost,
         grandTotal: totalCost,
         paidAmount: paid,
         balance: balanceDue,
         paymentMethod,
-        paymentStatus: balanceDue <= 0.01 ? 'paid' : (paid > 0 ? 'partial' : 'credit'),
-        bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
-        bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
-        notes: `Quick purchase for: ${item.name}`,
         date: todayStr(),
         createdAt: new Date().toISOString(),
       };
 
       const purchasesTable = getTable('purchases');
       if (purchasesTable) await purchasesTable.put(purchasePayload);
-      notifyDataMutation('purchases', 'add', purchasePayload);
+      saveLocalRecord('purchases', purchasePayload);
 
       const itemsTable = getTable('items');
       if (itemsTable) {
-        const existingItem = await itemsTable.get(item.id);
-        const curStock = getDocStock(existingItem || item);
+        const curItem = await itemsTable.get(item.id);
+        const curStock = getDocStock(curItem || item);
         const updatedItem = {
-          ...(existingItem || item),
+          ...(curItem || item),
           stock: curStock + R2(qty),
           currentStock: curStock + R2(qty),
-          stocks: {
-            ...((existingItem || item).stocks || {}),
-            Main_Store: (R2((existingItem || item).stocks?.Main_Store) || 0) + R2(qty),
-          },
           buyingPrice: R2(unitCost),
-          buyingNetPrice: R2(unitCost),
           updatedAt: new Date().toISOString(),
         };
         await itemsTable.put(updatedItem);
+        saveLocalRecord('items', updatedItem);
         notifyDataMutation('items', 'update', updatedItem);
       }
 
-      if (balanceDue > 0.01) {
-        const supTable = getTable('suppliers');
-        if (supTable) {
-          const sup = await supTable.get(selectedSupplierId);
-          if (sup) {
-            const updatedSup = {
-              ...sup,
-              balance: (Number(sup.balance) || 0) + balanceDue,
-              currentBalance: (Number(sup.currentBalance) || 0) + balanceDue,
-              updatedAt: new Date().toISOString(),
-            };
-            await supTable.put(updatedSup);
-            notifyDataMutation('suppliers', 'update', updatedSup);
-          }
-        }
-      }
-
-      if (paid > 0) {
-        const payTable = getTable('payments');
-        if (payTable) {
-          const payRec = {
-            id: generateLocalId('pay'),
-            invoiceId: purchaseId,
-            supplierId: selectedSupplierId,
-            supplierName: supplier?.name || '',
-            amount: paid,
-            method: paymentMethod,
-            bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
-            bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
-            uid: user.uid,
-            userId: user.uid,
-            type: 'purchase',
-            note: 'Quick purchase payment',
-            date: todayStr(),
-            createdAt: new Date().toISOString(),
-          };
-          await payTable.put(payRec);
-          notifyDataMutation('payments', 'add', payRec);
-        }
-
-        if (paymentMethod === 'bank' && selectedBankId) {
-          const bankTable = getTable('bankAccounts');
-          if (bankTable) {
-            const b = await bankTable.get(selectedBankId);
-            if (b) {
-              const updatedBank = {
-                ...b,
-                currentBalance: (Number(b.currentBalance) || 0) - paid,
-                updatedAt: new Date().toISOString(),
-              };
-              await bankTable.put(updatedBank);
-              notifyDataMutation('bankAccounts', 'update', updatedBank);
-            }
-          }
-          const bTxnTable = getTable('bankTransactions');
-          if (bTxnTable) {
-            const bTxn = {
-              id: generateLocalId('btxn'),
-              type: 'withdrawal',
-              accountId: selectedBankId,
-              amount: paid,
-              date: new Date().toISOString(),
-              description: `Quick Purchase — ${supplier?.name || ''}`,
-              reference: billNo,
-              source: 'purchase',
-              invoiceId: purchaseId,
-              uid: user.uid,
-              userId: user.uid,
-              createdAt: new Date().toISOString(),
-            };
-            await bTxnTable.put(bTxn);
-            notifyDataMutation('bankTransactions', 'add', bTxn);
-          }
-        }
-
-        const cashTable = getTable('cashTransactions');
-        if (cashTable) {
-          const cashTxn = {
-            id: generateLocalId('ctxn'),
-            type: 'out',
-            category: 'supplierPayment',
-            source: 'purchase',
-            amount: paid,
-            supplierId: selectedSupplierId,
-            supplierName: supplier?.name || '',
-            invoiceId: purchaseId,
-            invoiceNo: billNo,
-            paymentMethod,
-            bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
-            bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
-            description: `📦 ${supplier?.name || 'Supplier'} — Rs.${(Number(paid) || 0).toFixed(2)} (Quick Purchase)`,
-            notes: purchasePayload.notes,
-            date: todayStr(),
-            time: new Date().toTimeString().slice(0, 5),
-            createdAt: new Date().toISOString(),
-            isAutomatic: true,
-            uid: user.uid,
-            userId: user.uid,
-          };
-          await cashTable.put(cashTxn);
-          notifyDataMutation('cashTransactions', 'add', cashTxn);
-        }
-      }
-
-      if (isPro && navigator.onLine) {
-        try {
-          const batch = writeBatch(db);
-          const purchaseRef = doc(collection(db, `users/${user.uid}/purchases`), purchaseId);
-          batch.set(purchaseRef, {
-            ...purchasePayload,
-            createdAt: serverTimestamp(),
-          });
-          const itemRef = doc(db, 'items', item.id);
-          batch.update(itemRef, {
-            stock: increment(R2(qty)),
-            currentStock: increment(R2(qty)),
-            'stocks.Main_Store': increment(R2(qty)),
-            buyingPrice: R2(unitCost),
-            buyingNetPrice: R2(unitCost),
-            updatedAt: serverTimestamp(),
-          });
-          if (balanceDue > 0.01) {
-            const supRef = doc(db, 'suppliers', selectedSupplierId);
-            batch.update(supRef, {
-              balance: increment(balanceDue),
-              currentBalance: increment(balanceDue),
-              updatedAt: serverTimestamp(),
-            });
-          }
-          if (paid > 0) {
-            const paymentRef = doc(collection(db, 'payments'));
-            batch.set(paymentRef, {
-              invoiceId: purchaseRef.id,
-              supplierId: selectedSupplierId,
-              supplierName: supplier?.name || '',
-              amount: paid,
-              method: paymentMethod,
-              bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
-              bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
-              uid: user.uid,
-              type: 'purchase',
-              note: 'Quick purchase payment',
-              date: todayStr(),
-              createdAt: serverTimestamp(),
-            });
-            if (paymentMethod === 'bank' && selectedBankId) {
-              const bankRef = doc(db, `users/${user.uid}/bankAccounts`, selectedBankId);
-              batch.update(bankRef, {
-                currentBalance: increment(-paid),
-                updatedAt: serverTimestamp(),
-              });
-              const bankTxnRef = doc(collection(db, `users/${user.uid}/bankTransactions`));
-              batch.set(bankTxnRef, {
-                type: 'withdrawal',
-                accountId: selectedBankId,
-                amount: paid,
-                date: Timestamp.now(),
-                description: `Quick Purchase — ${supplier?.name || ''}`,
-                reference: billNo,
-                source: 'purchase',
-                invoiceId: purchaseRef.id,
-                createdAt: serverTimestamp(),
-              });
-            }
-            const cashTxnRef = doc(collection(db, `users/${user.uid}/cashTransactions`));
-            batch.set(cashTxnRef, {
-              type: 'out',
-              category: 'supplierPayment',
-              source: 'purchase',
-              amount: paid,
-              supplierId: selectedSupplierId,
-              supplierName: supplier?.name || '',
-              invoiceId: purchaseRef.id,
-              invoiceNo: billNo,
-              paymentMethod,
-              bankAccountId: paymentMethod === 'bank' ? selectedBankId : null,
-              bankName: paymentMethod === 'bank' ? (selBank?.bankName || '') : '',
-              description: `📦 ${supplier?.name || 'Supplier'} — Rs.${(Number(paid) || 0).toFixed(2)} (Quick Purchase)`,
-              notes: purchasePayload.notes,
-              date: todayStr(),
-              time: new Date().toTimeString().slice(0, 5),
-              createdAt: serverTimestamp(),
-              isAutomatic: true,
-              uid: user.uid,
-            });
-          }
-          await batch.commit();
-        } catch (cloudErr) {
-          console.warn('Pro cloud sync deferment:', cloudErr.message);
-        }
-      }
-
-      const msg = balanceDue > 0.01
-        ? `✅ ${item.name} ${t.stockUpdatedMsg}\n💵 Rs.${paid.toLocaleString()} ${t.paidAmountText}\n🔴 ${t.creditBalText}: Rs.${balanceDue.toLocaleString()}`
-        : `✅ ${item.name} ${t.stockUpdatedMsg}\n💵 ${t.fullyPaidText} (Rs.${paid.toLocaleString()})`;
-      alert(msg);
+      notifyDataMutation('purchases', 'add', purchasePayload);
+      alert(t.stockUpdatedMsg);
       onClose();
     } catch (e) {
-      console.error(e);
-      alert('❌ Error: ' + e.message);
+      alert('Error: ' + e.message);
     } finally {
       setSaving(false);
     }
@@ -1302,394 +1156,76 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
   if (!isOpen) return null;
   return (
     <div style={{ ...S.overlay, zIndex: 1100 }}>
-      <div style={{ ...S.modal, maxWidth: 520 }}>
-        <div style={S.modalHdr('#3b82f6')}>
-          <div>
-            <h3 style={{ margin: 0, fontSize: 16 }}>⚡ {t.quickStockRefill}</h3>
-          </div>
+      <div style={{ ...S.modal, maxWidth: 480 }}>
+        <div style={S.modalHdr('#2563eb')}>
+          <h3 style={{ margin: 0, fontSize: 16 }}>⚡ {t.quickStockRefill}</h3>
           <button type="button" onClick={onClose} style={{ background: 'rgba(255,255,255,0.2)', border: 'none', color: 'white', borderRadius: '50%', width: 28, height: 28, cursor: 'pointer' }}>✕</button>
         </div>
-        <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ background: '#f0f9ff', padding: 12, borderRadius: 10, border: '1px solid #bfdbfe' }}>
-            <div style={{ fontSize: 11, color: '#0369a1', fontWeight: 'bold' }}>📦 {t.itemToPurchase}</div>
-            <div style={{ fontWeight: 'bold', fontSize: 15, color: '#0369a1', marginTop: 2 }}>{item?.name}</div>
-            {getSinhala(item) && <div style={{ fontSize: 12, color: '#0284c7', marginTop: 2 }}>{getSinhala(item)}</div>}
+            <div style={{ fontSize: 11, color: '#0369a1', fontWeight: 800 }}>📦 {t.itemToPurchase}</div>
+            <div style={{ fontWeight: 800, fontSize: 14, color: '#0369a1', marginTop: 2 }}>{item?.name}</div>
           </div>
           <div ref={supplierRef} style={{ position: 'relative' }}>
             <label style={S.label}>🏪 {t.supplier} *</label>
             {selectedSupplier ? (
-              <div style={{
-                padding: 12, borderRadius: 12, border: '2px solid #10b981',
-                background: '#f0fdf4', display: 'flex', alignItems: 'center', gap: 12,
-              }}>
-                {getSupplierImg(selectedSupplier) ? (
-                  <img
-                    src={getSupplierImg(selectedSupplier)}
-                    alt={selectedSupplier.name}
-                    onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                    style={{ width: 44, height: 44, borderRadius: '50%', objectFit: 'cover', border: '2px solid #d1fae5', flexShrink: 0 }}
-                  />
-                ) : (
-                  <div style={{
-                    width: 44, height: 44, borderRadius: '50%',
-                    background: '#dcfce7', color: '#059669',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center',
-                    fontSize: 20, fontWeight: 800, flexShrink: 0,
-                  }}>
-                    {(selectedSupplier.name || '?')[0]?.toUpperCase()}
-                  </div>
-                )}
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontWeight: 800, fontSize: 15, color: '#166534' }}>
-                    ✓ {selectedSupplier.name}
-                  </div>
-                  {selectedSupplier.phone && (
-                    <div style={{ fontSize: 12, color: '#0284c7', marginTop: 2 }}>
-                      📞 {selectedSupplier.phone}
-                    </div>
-                  )}
-                  {selectedSupplier.company && (
-                    <div style={{ fontSize: 12, color: '#7c3aed', marginTop: 1 }}>
-                      🏢 {selectedSupplier.company}
-                    </div>
-                  )}
-                  <div style={{ marginTop: 4, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <span style={{
-                      fontSize: 11, fontWeight: 800, padding: '2px 8px', borderRadius: 8,
-                      background: getSupplierBal(selectedSupplier) > 0 ? '#fef2f2' : '#f0fdf4',
-                      color: getSupplierBal(selectedSupplier) > 0 ? '#dc2626' : '#16a34a',
-                    }}>
-                      🔴 {t.prevCredit}: Rs.{Math.abs(getSupplierBal(selectedSupplier)).toLocaleString()}
-                    </span>
-                    {balanceDue > 0.01 && (
-                      <span style={{
-                        fontSize: 11, fontWeight: 800, padding: '2px 8px', borderRadius: 8,
-                        background: '#fef2f2', color: '#dc2626',
-                      }}>
-                        📈 {t.newCredit}: Rs.{newSupplierBalance.toLocaleString()}
-                      </span>
-                    )}
-                  </div>
+              <div style={{ padding: 10, borderRadius: 10, border: '1.5px solid #10b981', background: '#f0fdf4', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <div style={{ fontWeight: 800, fontSize: 13, color: '#166534' }}>✓ {selectedSupplier.name}</div>
+                  {selectedSupplier.phone && <div style={{ fontSize: 11, color: '#0284c7' }}>📞 {selectedSupplier.phone}</div>}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => { setSelectedSupplierId(''); setSelectedSupplier(null); setSupplierSearchQ(''); }}
-                  style={{ background: '#fee2e2', border: 'none', borderRadius: 6, width: 30, height: 30, cursor: 'pointer', color: '#dc2626', fontSize: 14, fontWeight: 900, flexShrink: 0 }}
-                >✕</button>
+                <button type="button" onClick={() => setSelectedSupplierId('')} style={{ background: '#fee2e2', border: 'none', borderRadius: 6, width: 26, height: 26, color: '#dc2626', cursor: 'pointer', fontWeight: 900 }}>✕</button>
               </div>
             ) : (
               <input
                 value={supplierSearchQ}
-                onChange={(e) => { setSupplierSearchQ(e.target.value); setShowSupplierDropdown(true); setShowAddNewSupplier(false); }}
+                onChange={(e) => { setSupplierSearchQ(e.target.value); setShowSupplierDropdown(true); }}
                 onFocus={() => setShowSupplierDropdown(true)}
                 placeholder={t.searchSupplier}
-                style={{ ...S.input, border: '2px solid #cbd5e1' }}
+                style={S.input}
               />
             )}
             {showSupplierDropdown && !selectedSupplier && (
-              <div style={{
-                position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 300,
-                background: 'white', border: '1px solid #cbd5e1', borderRadius: 12,
-                boxShadow: '0 10px 40px rgba(0,0,0,0.15)', marginTop: 4, overflow: 'hidden',
-              }}>
-                {!showAddNewSupplier && (
-                  <div style={{ maxHeight: 300, overflowY: 'auto' }}>
-                    {filteredSuppliers.map(s => {
-                      const bal = getSupplierBal(s);
-                      return (
-                        <div
-                          key={s.id}
-                          onClick={() => { setSelectedSupplierId(s.id); setShowSupplierDropdown(false); setSupplierSearchQ(''); }}
-                          style={{
-                            padding: '10px 14px', cursor: 'pointer',
-                            borderBottom: '1px solid #f1f5f9',
-                            display: 'flex', alignItems: 'center', gap: 10,
-                          }}
-                          onMouseEnter={(e) => e.currentTarget.style.background = '#f0f9ff'}
-                          onMouseLeave={(e) => e.currentTarget.style.background = 'white'}
-                        >
-                          {getSupplierImg(s) ? (
-                            <img
-                              src={getSupplierImg(s)}
-                              alt={s.name}
-                              onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                              style={{ width: 36, height: 36, borderRadius: '50%', objectFit: 'cover', border: '2px solid #e2e8f0', flexShrink: 0 }}
-                            />
-                          ) : (
-                            <div style={{
-                              width: 36, height: 36, borderRadius: '50%',
-                              background: '#e0e7ff', color: '#4338ca',
-                              display: 'flex', alignItems: 'center', justifyContent: 'center',
-                              fontSize: 16, fontWeight: 800, flexShrink: 0,
-                            }}>
-                              {(s.name || '?')[0]?.toUpperCase()}
-                            </div>
-                          )}
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ fontWeight: 700, fontSize: 14 }}>{s.name}</div>
-                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
-                              {s.phone && (
-                                <span style={{ fontSize: 11, color: '#3b82f6', background: '#eff6ff', padding: '1px 6px', borderRadius: 4 }}>
-                                  📞 {s.phone}
-                                </span>
-                              )}
-                              {s.company && (
-                                <span style={{ fontSize: 11, color: '#7c3aed', background: '#f5f3ff', padding: '1px 6px', borderRadius: 4 }}>
-                                  🏢 {s.company}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          {bal !== 0 && (
-                            <div style={{ textAlign: 'right' }}>
-                              <div style={{ fontSize: 9, color: '#94a3b8' }}>{t.credit}</div>
-                              <div style={{
-                                fontSize: 12, fontWeight: 800,
-                                color: bal > 0 ? '#dc2626' : '#16a34a',
-                              }}>
-                                {Math.abs(bal).toLocaleString('en-US', { minimumFractionDigits: 0 })}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                    {supplierSearchQ.trim() && filteredSuppliers.length === 0 && (
-                      <div style={{ padding: 20, textAlign: 'center' }}>
-                        <div style={{ fontSize: 30, marginBottom: 6 }}>🔍</div>
-                        <div style={{ fontSize: 13, color: '#64748b', marginBottom: 12 }}>
-                          &quot;{supplierSearchQ}&quot; {t.supplierNotFound}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setNewSupplierForm({ name: supplierSearchQ.trim(), phone: '', company: '', address: '' });
-                            setShowAddNewSupplier(true);
-                          }}
-                          style={{
-                            padding: '8px 20px', background: 'linear-gradient(135deg,#059669,#10b981)',
-                            color: 'white', border: 'none', borderRadius: 8, fontSize: 13, fontWeight: 800, cursor: 'pointer',
-                            display: 'inline-flex', alignItems: 'center', gap: 6,
-                          }}
-                        >
-                          ➕ &quot;{supplierSearchQ}&quot; {t.saveAsNewSupplier}
-                        </button>
-                      </div>
-                    )}
-                    <div
-                      onClick={() => {
-                        setNewSupplierForm({
-                          name: supplierSearchQ.trim(), phone: '', company: '', address: ''
-                        });
-                        setShowAddNewSupplier(true);
-                      }}
-                      style={{
-                        padding: '12px 14px', cursor: 'pointer',
-                        borderTop: '2px solid #e2e8f0', background: '#f0fdf4',
-                        display: 'flex', alignItems: 'center', gap: 10,
-                      }}
-                    >
-                      <span style={{
-                        width: 32, height: 32, borderRadius: '50%',
-                        background: '#10b981', color: 'white',
-                        display: 'flex', alignItems: 'center', justifyContent: 'center',
-                        fontSize: 18, fontWeight: 800,
-                      }}>+</span>
-                      <span style={{ fontWeight: 700, color: '#059669', fontSize: 13 }}>
-                        ➕ {t.addNewSupplier}
-                      </span>
-                    </div>
+              <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 300, background: 'white', border: '1px solid #cbd5e1', borderRadius: 10, boxShadow: '0 10px 30px rgba(0,0,0,0.15)', maxHeight: 200, overflowY: 'auto', marginTop: 4 }}>
+                {suppliers.filter(s => fuzzyMatch(s.name + ' ' + (s.phone || ''), supplierSearchQ)).map(s => (
+                  <div key={s.id} onClick={() => { setSelectedSupplierId(s.id); setShowSupplierDropdown(false); }} style={{ padding: '8px 12px', borderBottom: '1px solid #f1f5f9', cursor: 'pointer', fontSize: 13 }}>
+                    <b>{s.name}</b> {s.phone && <span style={{ color: '#64748b' }}>({s.phone})</span>}
                   </div>
-                )}
-                {showAddNewSupplier && (
-                  <div style={{ padding: 16, background: '#f0fdf4', borderTop: '2px solid #10b981' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-                      <span style={{ fontSize: 20 }}>➕</span>
-                      <span style={{ fontWeight: 800, color: '#059669', fontSize: 14 }}>{t.addSupplierBig}</span>
-                    </div>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <input
-                        value={newSupplierForm.name}
-                        onChange={(e) => setNewSupplierForm(p => ({ ...p, name: e.target.value }))}
-                        placeholder={t.supplierName}
-                        style={{ ...S.input, border: '2px solid #bbf7d0', fontSize: 13 }}
-                        autoFocus
-                      />
-                      <div style={S.grid2}>
-                        <input
-                          value={newSupplierForm.phone}
-                          onChange={(e) => setNewSupplierForm(p => ({ ...p, phone: e.target.value }))}
-                          placeholder={t.phone + ' (07X XXX XXXX)'}
-                          style={{ ...S.input, border: '2px solid #bbf7d0', fontSize: 13 }}
-                        />
-                        <input
-                          value={newSupplierForm.company}
-                          onChange={(e) => setNewSupplierForm(p => ({ ...p, company: e.target.value }))}
-                          placeholder={t.company}
-                          style={{ ...S.input, border: '2px solid #bbf7d0', fontSize: 13 }}
-                        />
-                      </div>
-                      <input
-                        value={newSupplierForm.address}
-                        onChange={(e) => setNewSupplierForm(p => ({ ...p, address: e.target.value }))}
-                        placeholder={t.address}
-                        style={{ ...S.input, border: '2px solid #bbf7d0', fontSize: 13 }}
-                      />
-                      <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                        <button
-                          type="button"
-                          onClick={() => { setShowAddNewSupplier(false); setNewSupplierForm({ name: '', phone: '', company: '', address: '' }); }}
-                          style={{ ...S.btn('#f1f5f9', '#64748b'), flex: 1, padding: '8px 14px', fontSize: 12 }}
-                        >
-                          {t.cancel}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleSaveNewSupplier}
-                          disabled={savingSupplier || !newSupplierForm.name.trim()}
-                          style={{
-                            ...S.btn(savingSupplier ? '#94a3b8' : '#10b981'),
-                            flex: 2, padding: '8px 14px', fontSize: 12,
-                            cursor: savingSupplier ? 'not-allowed' : 'pointer',
-                          }}
-                        >
-                          {savingSupplier ? '⏳ Saving...' : `💾 ${t.saveSelect}`}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
+                ))}
+                <div onClick={() => setShowAddNewSupplier(true)} style={{ padding: '10px 12px', background: '#f0fdf4', color: '#16a34a', fontWeight: 800, cursor: 'pointer', fontSize: 12 }}>
+                  ➕ {t.addNewSupplier}
+                </div>
               </div>
             )}
           </div>
+          {showAddNewSupplier && (
+            <div style={{ background: '#f8fafc', padding: 12, borderRadius: 10, border: '1px solid #cbd5e1' }}>
+              <input placeholder={t.supplierName} value={newSupplierForm.name} onChange={e => setNewSupplierForm(p => ({ ...p, name: e.target.value }))} style={{ ...S.input, marginBottom: 6, fontSize: 12 }} />
+              <input placeholder={t.phone} value={newSupplierForm.phone} onChange={e => setNewSupplierForm(p => ({ ...p, phone: e.target.value }))} style={{ ...S.input, marginBottom: 6, fontSize: 12 }} />
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button type="button" onClick={() => setShowAddNewSupplier(false)} style={{ ...S.btn('#e2e8f0', '#475569'), flex: 1, padding: 6, fontSize: 11 }}>{t.cancel}</button>
+                <button type="button" onClick={handleSaveNewSupplier} disabled={savingSupplier} style={{ ...S.btn('#16a34a'), flex: 1, padding: 6, fontSize: 11 }}>{t.saveSelect}</button>
+              </div>
+            </div>
+          )}
           <div style={S.grid2}>
             <div>
               <label style={S.label}>{t.qtyPurchase}</label>
-              <input
-                type="number" inputMode="decimal" min="0" step="any"
-                value={qty}
-                onChange={(e) => setQty(e.target.value)}
-                style={{ ...S.input, fontSize: 16, fontWeight: 'bold', textAlign: 'center' }}
-                placeholder="10"
-              />
+              <input type="number" min="1" value={qty} onChange={e => setQty(e.target.value)} style={{ ...S.input, fontWeight: 800, textAlign: 'center' }} />
             </div>
             <div>
               <label style={S.label}>{t.unitCost}</label>
-              <input
-                type="number" inputMode="decimal" min="0" step="any"
-                value={unitCost}
-                onChange={(e) => setUnitCost(e.target.value)}
-                style={{ ...S.input, fontSize: 16, fontWeight: 'bold', color: '#dc2626', textAlign: 'center' }}
-                placeholder="0.00"
-              />
+              <input type="number" min="0" value={unitCost} onChange={e => setUnitCost(e.target.value)} style={{ ...S.input, fontWeight: 800, textAlign: 'center', color: '#dc2626' }} />
             </div>
           </div>
-          <div style={{
-            padding: 12, background: 'linear-gradient(135deg,#eff6ff,#dbeafe)',
-            borderRadius: 10, border: '1px solid #bfdbfe',
-            display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-          }}>
-            <span style={{ fontWeight: 'bold', fontSize: 14, color: '#1e40af' }}>{t.totalBillLbl}:</span>
-            <span style={{ fontWeight: 900, fontSize: 22, color: '#1e40af' }}>Rs. {totalCost.toLocaleString()}</span>
+          <div style={{ display: 'flex', justifyContent: 'space-between', padding: 10, background: '#eff6ff', borderRadius: 10, fontWeight: 800, color: '#1e40af' }}>
+            <span>{t.totalBillLbl}:</span>
+            <span>Rs. {totalCost.toLocaleString()}</span>
           </div>
-          <div>
-            <label style={S.label}>{t.paymentMethodLbl}</label>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
-              {[
-                { v: 'cash', l: t.cashMethod, c: '#16a34a' },
-                { v: 'bank', l: t.bankMethod, c: '#2563eb' },
-                { v: 'credit', l: t.creditMethod, c: '#dc2626' },
-              ].map(m => (
-                <button
-                  key={m.v}
-                  type="button"
-                  onClick={() => setPaymentMethod(m.v)}
-                  style={{
-                    padding: '10px 8px', borderRadius: 8, cursor: 'pointer',
-                    border: paymentMethod === m.v ? `2px solid ${m.c}` : '1px solid #cbd5e1',
-                    background: paymentMethod === m.v ? `${m.c}12` : 'white',
-                    color: paymentMethod === m.v ? m.c : '#475569',
-                    fontWeight: paymentMethod === m.v ? 800 : 500,
-                    fontSize: 12,
-                  }}
-                >
-                  {m.l}
-                </button>
-              ))}
-            </div>
-          </div>
-          {paymentMethod === 'bank' && bankAccounts.length > 0 && (
-            <div>
-              <label style={S.label}>{t.selectBankAcc}</label>
-              <select
-                value={selectedBankId}
-                onChange={(e) => setSelectedBankId(e.target.value)}
-                style={S.input}
-              >
-                <option value="">{t.chooseAcc}</option>
-                {bankAccounts.map(b => (
-                  <option key={b.id} value={b.id}>
-                    🏦 {b.bankName} — {b.accountName} (Rs.{(parseFloat(b.currentBalance) || 0).toLocaleString()})
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-          {paymentMethod !== 'credit' && (
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
-                <label style={{ ...S.label, margin: 0 }}>{t.paidAmountLbl}</label>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    type="button"
-                    onClick={() => setPaidAmount(String(totalCost / 2))}
-                    style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#475569', fontSize: 10, fontWeight: 800, padding: '2px 8px', borderRadius: 4, cursor: 'pointer' }}
-                  >½</button>
-                  <button
-                    type="button"
-                    onClick={() => setPaidAmount(String(totalCost))}
-                    style={{ background: '#dcfce7', border: '1px solid #86efac', color: '#15803d', fontSize: 10, fontWeight: 800, padding: '2px 8px', borderRadius: 4, cursor: 'pointer' }}
-                  >{t.payFull}</button>
-                </div>
-              </div>
-              <input
-                type="number"
-                value={paidAmount}
-                onChange={(e) => setPaidAmount(e.target.value)}
-                style={{ ...S.input, fontSize: 18, fontWeight: 800, color: '#16a34a', textAlign: 'center' }}
-                placeholder="0.00"
-              />
-            </div>
-          )}
-          {balanceDue > 0.01 && (
-            <div style={{
-              padding: '10px 14px', borderRadius: 10, border: '2px solid #fecaca',
-              background: '#fef2f2',
-              display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-            }}>
-              <span style={{ fontWeight: 800, color: '#dc2626', fontSize: 13 }}>{t.balanceDueLbl}:</span>
-              <span style={{ fontWeight: 900, color: '#dc2626', fontSize: 18 }}>Rs. {balanceDue.toLocaleString()}</span>
-            </div>
-          )}
-          <div style={{ display: 'flex', gap: 10, marginTop: 6 }}>
-            <button
-              type="button"
-              onClick={onClose}
-              style={{ ...S.btn('#f1f5f9', '#475569'), flex: 1 }}
-            >
-              {t.cancelBtn}
-            </button>
-            <button
-              type="button"
-              onClick={handleConfirmPurchase}
-              disabled={saving || !selectedSupplierId}
-              style={{
-                ...S.btn(saving || !selectedSupplierId ? '#94a3b8' : '#16a34a'),
-                flex: 2,
-                cursor: (saving || !selectedSupplierId) ? 'not-allowed' : 'pointer',
-              }}
-            >
-              {saving ? `⏳ ${t.savingIn}` : `💾 ${t.confirmBtn} (Rs.${paid.toLocaleString()})`}
+          <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+            <button type="button" onClick={onClose} style={{ ...S.btn('#f1f5f9', '#475569'), flex: 1 }}>{t.cancel}</button>
+            <button type="button" onClick={handleConfirmPurchase} disabled={saving} style={{ ...S.btn('#16a34a'), flex: 2 }}>
+              {saving ? t.savingIn : t.confirmBtn}
             </button>
           </div>
         </div>
@@ -1704,13 +1240,16 @@ function QuickPurchaseModal({ isOpen, item, user, isPro, onClose, t }) {
 function AddNewCustomerInline({ uid, isPro, initialName, initialPhone, onSaved, onCancel, t }) {
   const [form, setForm] = useState({ name: initialName || '', phone: initialPhone || '', address: '' });
   const [saving, setSaving] = useState(false);
+
   const handleSave = async () => {
     if (!form.name.trim() && !form.phone.trim()) return;
     setSaving(true);
     try {
+      const newCustId = generateLocalId('cust');
       const customerData = {
-        uid,
-        userId: uid,
+        id: newCustId,
+        uid: uid || 'default_tenant',
+        userId: uid || 'default_tenant',
         name: form.name.trim(),
         phone: normalizePhone(form.phone),
         address: form.address.trim(),
@@ -1719,40 +1258,41 @@ function AddNewCustomerInline({ uid, isPro, initialName, initialPhone, onSaved, 
         updatedAt: new Date().toISOString(),
         source: 'vehicleTrip',
       };
-      let newCustId = generateLocalId('cust');
-      if (isPro && navigator.onLine) {
-        const docRef = await addDoc(collection(db, 'customers'), {
-          ...customerData,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        newCustId = docRef.id;
-      }
-      const savedCust = { id: newCustId, ...customerData };
+
       const custTable = getTable('customers');
-      if (custTable) await custTable.put(savedCust);
-      notifyDataMutation('customers', 'add', savedCust);
-      onSaved(savedCust);
+      if (custTable) await custTable.put(customerData);
+      saveLocalRecord('customers', customerData);
+      notifyDataMutation('customers', 'add', customerData);
+
+      if (isPro && navigator.onLine) {
+        try {
+          await setDoc(doc(db, 'customers', newCustId), {
+            ...customerData,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (e) {
+          console.warn('Pro cloud customer save warning:', e);
+        }
+      }
+      onSaved(customerData);
     } catch (e) {
-      console.error('Save customer error:', e);
       alert((t.customerSaveError || 'Error') + ': ' + e.message);
     } finally {
       setSaving(false);
     }
   };
+
   return (
-    <div style={{ padding: 16, background: '#f0fdf4', borderTop: '2px solid #10b981' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-        <span style={{ fontSize: 20 }}>➕</span>
-        <span style={{ fontWeight: 800, color: '#10b981', fontSize: 14 }}>{t.addNewCustomer}</span>
-      </div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <input value={form.name} onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))} placeholder={t.customerName + ' *'} style={{ ...S.input, border: '2px solid #bbf7d0', fontSize: 13 }} autoFocus />
-        <input value={form.phone} onChange={(e) => setForm((p) => ({ ...p, phone: e.target.value }))} placeholder={t.phone + ' (07X XXX XXXX)'} style={{ ...S.input, border: '2px solid #bbf7d0', fontSize: 13 }} />
-        <input value={form.address} onChange={(e) => setForm((p) => ({ ...p, address: e.target.value }))} placeholder={t.address} style={{ ...S.input, border: '2px solid #bbf7d0', fontSize: 13 }} />
+    <div style={{ padding: 14, background: '#f0fdf4', borderTop: '2px solid #10b981' }}>
+      <div style={{ fontWeight: 800, color: '#10b981', fontSize: 13, marginBottom: 8 }}>➕ {t.addNewCustomer}</div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <input value={form.name} onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))} placeholder={t.customerName + ' *'} style={{ ...S.input, fontSize: 13 }} autoFocus />
+        <input value={form.phone} onChange={(e) => setForm((p) => ({ ...p, phone: e.target.value }))} placeholder={t.phone + ' (07X XXX XXXX)'} style={{ ...S.input, fontSize: 13 }} />
+        <input value={form.address} onChange={(e) => setForm((p) => ({ ...p, address: e.target.value }))} placeholder={t.address} style={{ ...S.input, fontSize: 13 }} />
         <div style={{ display: 'flex', gap: 8 }}>
-          <button onClick={onCancel} style={{ ...S.btn('#f1f5f9', '#64748b'), flex: 1, padding: '8px 14px', fontSize: 12 }}>{t.cancel}</button>
-          <button onClick={handleSave} disabled={saving || (!form.name.trim() && !form.phone.trim())} style={{ ...S.btn(saving ? '#94a3b8' : '#10b981'), flex: 2, padding: '8px 14px', fontSize: 12, cursor: saving ? 'not-allowed' : 'pointer' }}>
+          <button onClick={onCancel} style={{ ...S.btn('#f1f5f9', '#64748b'), flex: 1, padding: '6px 12px', fontSize: 12 }}>{t.cancel}</button>
+          <button onClick={handleSave} disabled={saving || (!form.name.trim() && !form.phone.trim())} style={{ ...S.btn('#10b981'), flex: 2, padding: '6px 12px', fontSize: 12 }}>
             {saving ? '⏳...' : `💾 ${t.saveAsNew}`}
           </button>
         </div>
@@ -1770,109 +1310,142 @@ function CustomerSearch({ uid, isPro, value, onChange, placeholder, t }) {
   const [open, setOpen] = useState(false);
   const [showAddNew, setShowAddNew] = useState(false);
   const ref = useRef(null);
+
   useEffect(() => {
-    if (!uid) return;
-    if (!isPro) {
-      const loadDexieCustomers = async () => {
-        const table = getTable('customers');
-        if (table) {
-          const rows = await table.filter(c => c.uid === uid || c.userId === uid).toArray();
-          setCustomers(rows || []);
+    const loadDexieCustomers = async () => {
+      const table = getTable('customers');
+      if (table) {
+        try {
+          const rows = await table.toArray();
+          const filtered = rows.filter(c => isMatchingTenant(c, uid));
+          setCustomers(filtered.length ? filtered : rows);
+        } catch (e) {
+          console.warn('Customer load error:', e);
         }
-      };
-      loadDexieCustomers();
-      const handleMutation = (e) => {
-        if (e.detail?.table === 'customers') loadDexieCustomers();
-      };
-      window.addEventListener('dexie-data-mutated', handleMutation);
-      return () => window.removeEventListener('dexie-data-mutated', handleMutation);
-    } else {
-      const unsub = onSnapshot(
-        query(collection(db, 'customers'), where('uid', '==', uid)),
-        (s) => {
-          const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
-          setCustomers(list);
-          const table = getTable('customers');
-          if (table) list.forEach(c => table.put(c).catch(() => {}));
-        },
-        (error) => console.warn("Firestore customers listener error:", error?.code)
-      );
-      return unsub;
-    }
-  }, [uid, isPro]);
+      }
+      if (!customers.length) {
+        const local = getLocalRecords('customers', uid);
+        if (local?.length) setCustomers(local);
+      }
+    };
+    loadDexieCustomers();
+
+    const handleMutation = (e) => {
+      if (e.detail?.table === 'customers') loadDexieCustomers();
+    };
+    window.addEventListener('dexie-data-mutated', handleMutation);
+    return () => window.removeEventListener('dexie-data-mutated', handleMutation);
+  }, [uid]);
+
   useEffect(() => {
-    const h = (e) => { if (ref.current && !ref.current.contains(e.target)) { setOpen(false); setShowAddNew(false); } };
+    const h = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) {
+        setOpen(false);
+        setShowAddNew(false);
+      }
+    };
     document.addEventListener('mousedown', h);
     return () => document.removeEventListener('mousedown', h);
   }, []);
+
   const filtered = useMemo(() => {
-    if (!q.trim()) return customers.slice(0, 12);
+    if (!q.trim()) return customers.slice(0, 10);
     return customers.filter((c) => fuzzyMatch(customerSearchStr(c), q)).slice(0, 10);
   }, [customers, q]);
-  const isPhoneSearch = useMemo(() => {
-    const cleaned = (q || '').replace(/[\s\-\(\)]/g, '');
-    return /^\d{3,}$/.test(cleaned);
-  }, [q]);
+
   const selected = customers.find((c) => c.id === value);
-  const handleNewCustomerSaved = (newCust) => {
-    onChange(newCust.id, newCust);
-    setShowAddNew(false);
-    setOpen(false);
-    setQ('');
-  };
+
   return (
     <div ref={ref} style={{ position: 'relative' }}>
-      <div onClick={() => setOpen((o) => !o)} style={{ ...S.input, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 10, background: selected ? '#f0fdf4' : 'white', borderColor: selected ? '#10b981' : '#e2e8f0' }}>
+      <div
+        onClick={() => setOpen((o) => !o)}
+        style={{
+          ...S.input, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 10,
+          background: selected ? '#f0fdf4' : 'white', borderColor: selected ? '#10b981' : '#cbd5e1'
+        }}
+      >
         {selected ? (
           <>
-            {getCustomerPicture(selected) ? (<img src={getCustomerPicture(selected)} alt="" style={{ width: 28, height: 28, borderRadius: '50%', objectFit: 'cover' }} />) : (<div style={{ width: 28, height: 28, borderRadius: '50%', background: '#dbeafe', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 14 }}>👤</div>)}
-            <div style={{ flex: 1 }}>
-              <div style={{ fontWeight: 700, fontSize: 14 }}>{selected.name}</div>
-              {selected.phone && <div style={{ fontSize: 11, color: '#64748b' }}>{selected.phone}</div>}
+            <span style={{ fontSize: 16 }}>👤</span>
+            <div style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <span style={{ fontWeight: 800, fontSize: 13 }}>{selected.name}</span>
+              {selected.phone && <span style={{ fontSize: 11, color: '#64748b', marginLeft: 8 }}>({selected.phone})</span>}
             </div>
-            {getCustomerBalance(selected) > 0 && (<span style={S.badge('#fef2f2', '#dc2626')}>Rs.{getCustomerBalance(selected).toLocaleString()}</span>)}
-            <button onClick={(e) => { e.stopPropagation(); onChange(null, null); setQ(''); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontSize: 16 }}>✕</button>
+            {getCustomerBalance(selected) > 0 && (
+              <span style={S.badge('#fef2f2', '#dc2626')}>Due: Rs.{getCustomerBalance(selected).toLocaleString()}</span>
+            )}
+            <button
+              onClick={(e) => { e.stopPropagation(); onChange(null, null); setQ(''); }}
+              style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontSize: 14, fontWeight: 900 }}
+            >✕</button>
           </>
-        ) : (<span style={{ color: '#94a3b8' }}>{placeholder || t.searchCustomer}</span>)}
+        ) : (
+          <span style={{ color: '#94a3b8', fontSize: 13 }}>{placeholder || t.searchCustomer}</span>
+        )}
       </div>
       {open && (
-        <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 99, background: 'white', border: '2px solid #e2e8f0', borderRadius: 12, boxShadow: '0 10px 30px rgba(0,0,0,0.15)', overflow: 'hidden' }}>
-          <div style={{ padding: 10, borderBottom: '1px solid #e2e8f0' }}>
-            <input autoFocus value={q} onChange={(e) => { setQ(e.target.value); setShowAddNew(false); }} placeholder={t.searchCustomer} style={{ ...S.searchInput, fontSize: 13 }} />
-            {q && (<div style={{ fontSize: 11, color: '#64748b', marginTop: 4, paddingLeft: 2 }}>🔍 &quot;{q}&quot; — {filtered.length} {t.searchResults}</div>)}
+        <div style={{
+          position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 120,
+          background: 'white', border: '1.5px solid #cbd5e1', borderRadius: 12,
+          boxShadow: '0 10px 30px rgba(0,0,0,0.15)', overflow: 'hidden', marginTop: 4
+        }}>
+          <div style={{ padding: 8, borderBottom: '1px solid #e2e8f0' }}>
+            <input
+              autoFocus
+              value={q}
+              onChange={(e) => { setQ(e.target.value); setShowAddNew(false); }}
+              placeholder={t.searchCustomer}
+              style={S.searchInput}
+            />
           </div>
           {!showAddNew && (
-            <div style={{ maxHeight: 260, overflowY: 'auto' }}>
-              <div onClick={() => { onChange('guest', null); setOpen(false); setQ(''); }} style={{ padding: '10px 14px', cursor: 'pointer', borderBottom: '1px solid #f1f5f9', display: 'flex', alignItems: 'center', gap: 10 }} onMouseEnter={(e) => e.currentTarget.style.background = '#f8fafc'} onMouseLeave={(e) => e.currentTarget.style.background = 'white'}>
-                <span style={{ fontSize: 20 }}>👤</span><span style={{ fontWeight: 600, color: '#475569' }}>{t.guestCustomer} ({t.notRegistered})</span>
+            <div style={{ maxHeight: 220, overflowY: 'auto' }}>
+              <div
+                onClick={() => { onChange('guest', null); setOpen(false); setQ(''); }}
+                style={{ padding: '8px 12px', cursor: 'pointer', borderBottom: '1px solid #f1f5f9', display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}
+              >
+                <span>👤</span>
+                <span style={{ fontWeight: 700, color: '#475569' }}>{t.guestCustomer} ({t.notRegistered})</span>
               </div>
               {filtered.map((c) => (
-                <div key={c.id} onClick={() => { onChange(c.id, c); setOpen(false); setQ(''); }} style={{ padding: '10px 14px', cursor: 'pointer', borderBottom: '1px solid #f1f5f9', display: 'flex', alignItems: 'center', gap: 10, background: c.id === value ? '#f0fdf4' : 'white' }} onMouseEnter={(e) => e.currentTarget.style.background = '#f0f9ff'} onMouseLeave={(e) => e.currentTarget.style.background = c.id === value ? '#f0fdf4' : 'white'}>
-                  {getCustomerPicture(c) ? (<img src={getCustomerPicture(c)} alt="" style={{ width: 34, height: 34, borderRadius: '50%', objectFit: 'cover' }} />) : (<div style={{ width: 34, height: 34, borderRadius: '50%', background: '#dbeafe', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 16 }}>👤</div>)}
-                  <div style={{ flex: 1 }}>
+                <div
+                  key={c.id}
+                  onClick={() => { onChange(c.id, c); setOpen(false); setQ(''); }}
+                  style={{
+                    padding: '8px 12px', cursor: 'pointer', borderBottom: '1px solid #f1f5f9',
+                    display: 'flex', alignItems: 'center', gap: 8, fontSize: 13,
+                    background: c.id === value ? '#f0fdf4' : 'white'
+                  }}
+                >
+                  <span>👤</span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontWeight: 700 }}>{c.name}</div>
-                    {c.phone && <div style={{ fontSize: 12, color: '#64748b' }}>{c.phone}</div>}
-                    {c.address && <div style={{ fontSize: 11, color: '#94a3b8' }}>{c.address}</div>}
+                    {c.phone && <div style={{ fontSize: 11, color: '#64748b' }}>{c.phone}</div>}
                   </div>
-                  {getCustomerBalance(c) > 0 && (<span style={S.badge('#fef2f2', '#dc2626')}>Rs.{getCustomerBalance(c).toLocaleString()}</span>)}
+                  {getCustomerBalance(c) > 0 && (
+                    <span style={S.badge('#fef2f2', '#dc2626')}>Rs.{getCustomerBalance(c).toLocaleString()}</span>
+                  )}
                 </div>
               ))}
-              {q.trim() && filtered.length === 0 && (
-                <div style={{ padding: 20, textAlign: 'center' }}>
-                  <div style={{ fontSize: 36, marginBottom: 8 }}>🔍</div>
-                  <div style={{ color: '#94a3b8', marginBottom: 12, fontSize: 14 }}>{t.customerNotFound}</div>
-                  <button onClick={() => setShowAddNew(true)} style={{ ...S.btn('#10b981'), padding: '10px 24px', fontSize: 14, display: 'flex', alignItems: 'center', gap: 8, margin: '0 auto' }}>➕ {t.addNewCustomer}</button>
-                </div>
-              )}
-              {q.trim() && filtered.length > 0 && (
-                <div onClick={() => setShowAddNew(true)} style={{ padding: '12px 14px', cursor: 'pointer', borderTop: '2px solid #e2e8f0', display: 'flex', alignItems: 'center', gap: 10, background: '#f0fdf4' }} onMouseEnter={(e) => e.currentTarget.style.background = '#dcfce7'} onMouseLeave={(e) => e.currentTarget.style.background = '#f0fdf4'}>
-                  <span style={{ width: 34, height: 34, borderRadius: '50%', background: '#10b981', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18, fontWeight: 800 }}>+</span>
-                  <div><div style={{ fontWeight: 700, color: '#10b981', fontSize: 13 }}>➕ {t.addNewCustomer}</div><div style={{ fontSize: 11, color: '#64748b' }}>{t.orAddNew}</div></div>
-                </div>
-              )}
+              <div
+                onClick={() => setShowAddNew(true)}
+                style={{ padding: '10px 12px', cursor: 'pointer', borderTop: '1px solid #e2e8f0', background: '#f0fdf4', color: '#10b981', fontWeight: 800, fontSize: 12 }}
+              >
+                ➕ {t.addNewCustomer}
+              </div>
             </div>
           )}
-          {showAddNew && (<AddNewCustomerInline uid={uid} isPro={isPro} initialName={isPhoneSearch ? '' : q} initialPhone={isPhoneSearch ? q : ''} onSaved={handleNewCustomerSaved} onCancel={() => setShowAddNew(false)} t={t} />)}
+          {showAddNew && (
+            <AddNewCustomerInline
+              uid={uid}
+              isPro={isPro}
+              initialName={q}
+              initialPhone=""
+              onSaved={(newC) => { onChange(newC.id, newC); setShowAddNew(false); setOpen(false); }}
+              onCancel={() => setShowAddNew(false)}
+              t={t}
+            />
+          )}
         </div>
       )}
     </div>
@@ -1896,6 +1469,7 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
   const [typeSearchQ, setTypeSearchQ] = useState('');
   const [showTypeDropdown, setShowTypeDropdown] = useState(false);
   const typeDropdownRef = useRef(null);
+
   const baseTypes = useMemo(() => [
     { value: 'truck', label: `🚛 ${t.truck || 'Truck'}` },
     { value: 'lorry', label: `🚚 ${t.lorry || 'Lorry'}` },
@@ -1907,6 +1481,7 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
     { value: 'tractor', label: `🚜 ${t.tractor || 'Tractor'}` },
     { value: 'bike', label: `🏍️ ${t.bike || 'Motorbike'}` },
   ], [t]);
+
   const vehicleTypesOptions = useMemo(() => {
     const options = [...baseTypes];
     (vehicles || []).forEach(v => {
@@ -1919,6 +1494,7 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
     });
     return options;
   }, [vehicles, baseTypes]);
+
   useEffect(() => {
     if (vehicle) {
       setForm({
@@ -1932,6 +1508,7 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
       });
     }
   }, [vehicle]);
+
   useEffect(() => {
     const h = (e) => {
       if (typeDropdownRef.current && !typeDropdownRef.current.contains(e.target)) {
@@ -1941,6 +1518,7 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
     document.addEventListener('mousedown', h);
     return () => document.removeEventListener('mousedown', h);
   }, []);
+
   const filteredTypes = useMemo(() => {
     if (!typeSearchQ.trim()) return vehicleTypesOptions;
     const q = typeSearchQ.toLowerCase().trim();
@@ -1949,13 +1527,16 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
       opt.value.toLowerCase().includes(q)
     );
   }, [vehicleTypesOptions, typeSearchQ]);
+
   const exactMatchExists = vehicleTypesOptions.some(
     opt => opt.value.toLowerCase() === typeSearchQ.toLowerCase().trim()
   );
+
   const selectedOpt = vehicleTypesOptions.find(
     opt => opt.value.toLowerCase() === form.vehicleType.toLowerCase()
   );
   const displayTypeLabel = selectedOpt ? selectedOpt.label : `🚗 ${form.vehicleType}`;
+
   const handleSave = async () => {
     if (!form.vehicleNo.trim()) return alert(t.vehicleNo + '!');
     setSaving(true);
@@ -1963,35 +1544,46 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
       const payload = {
         ...form,
         vehicleNo: form.vehicleNo.trim().toUpperCase(),
-        uid,
-        userId: uid,
+        uid: uid || 'default_tenant',
+        userId: uid || 'default_tenant',
         updatedAt: new Date().toISOString(),
       };
       const vehTable = getTable('vehicles');
       if (vehicle?.id) {
         const updatedVeh = { ...vehicle, ...payload };
         if (vehTable) await vehTable.put(updatedVeh);
+        saveLocalRecord('vehicles', updatedVeh);
         notifyDataMutation('vehicles', 'update', updatedVeh);
-        if (isPro && navigator.onLine) {
-          await updateDoc(doc(db, `${basePath}/vehicles`, vehicle.id), {
-            ...form,
-            updatedAt: serverTimestamp(),
-          });
+
+        if (isPro && navigator.onLine && basePath) {
+          try {
+            await updateDoc(doc(db, `${basePath}/vehicles`, vehicle.id), {
+              ...form,
+              updatedAt: serverTimestamp(),
+            });
+          } catch (cloudErr) {
+            console.warn('Pro cloud vehicle update warning:', cloudErr);
+          }
         }
       } else {
         let newVehId = generateLocalId('veh');
-        if (isPro && navigator.onLine) {
-          const docRef = await addDoc(collection(db, `${basePath}/vehicles`), {
-            ...form,
-            uid,
-            userId: uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          newVehId = docRef.id;
+        if (isPro && navigator.onLine && basePath) {
+          try {
+            const docRef = await addDoc(collection(db, `${basePath}/vehicles`), {
+              ...form,
+              uid: uid || 'default_tenant',
+              userId: uid || 'default_tenant',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            newVehId = docRef.id;
+          } catch (cloudErr) {
+            console.warn('Pro cloud vehicle add warning:', cloudErr);
+          }
         }
         const newVeh = { id: newVehId, ...payload, createdAt: new Date().toISOString() };
         if (vehTable) await vehTable.put(newVeh);
+        saveLocalRecord('vehicles', newVeh);
         notifyDataMutation('vehicles', 'add', newVeh);
       }
       onSaved?.();
@@ -2002,6 +1594,7 @@ function VehicleModal({ basePath, uid, isPro, vehicle, vehicles, onClose, onSave
       setSaving(false);
     }
   };
+
   return (
     <div style={S.overlay}>
       <div style={S.modal}>
@@ -2147,7 +1740,7 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
       const loadDexieItems = async () => {
         const table = getTable('items');
         if (table) {
-          const rows = await table.filter(i => i.uid === uid || i.userId === uid).toArray();
+          const rows = await table.filter(i => isMatchingTenant(i, uid)).toArray();
           setAllItems(rows || []);
         }
       };
@@ -2222,8 +1815,8 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
       const tripId = generateLocalId('trp');
       const tripData = {
         id: tripId,
-        uid,
-        userId: uid,
+        uid: uid || 'default_tenant',
+        userId: uid || 'default_tenant',
         tripDate: new Date(form.tripDate + 'T12:00:00').toISOString(),
         date: form.tripDate,
         vehicleId: form.vehicleId,
@@ -2240,18 +1833,23 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
         route: [form.fromLocation, form.toLocation].filter(Boolean).join(' ➔ '),
         fare,
         baseFare: fare,
+        useMeterKm: form.useMeter,
         meterUnits: form.useMeter ? R2(form.meterUnits) : 0,
         meterRate: form.useMeter ? R2(form.meterRate) : 0,
         meterKmTotal: meterTotal,
+        useMeterHours: form.useHours,
         meterHours: form.useHours ? R2(form.meterHours) : 0,
         hourlyRate: form.useHours ? R2(form.hourlyRate) : 0,
         meterHoursTotal: hoursTotal,
+        useMeterDays: form.useDays,
         meterDays: form.useDays ? R2(form.meterDays) : 0,
         dailyRate: form.useDays ? R2(form.dailyRate) : 0,
         meterDaysTotal: daysTotal,
+        useMeterMonths: form.useMonths,
         meterMonths: form.useMonths ? R2(form.meterMonths) : 0,
         monthlyRate: form.useMonths ? R2(form.monthlyRate) : 0,
         meterMonthsTotal: monthsTotal,
+        useDamage: form.useDamage,
         damageAmount: damageAmt,
         damageNote: form.useDamage ? form.damageNote.trim() : '',
         cargoItems: cargoItems.map((ci) => ({
@@ -2278,6 +1876,7 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
       // 1. Dexie Local DB Mutation (Instant Offline Guarantee)
       const tripsTable = getTable('vehicleTrips') || getTable('vehicleIncome');
       if (tripsTable) await tripsTable.put(tripData);
+      saveLocalRecord('vehicleTrips', tripData);
       notifyDataMutation('vehicleTrips', 'add', tripData);
 
       // Cargo stock reduction in Dexie
@@ -2299,6 +1898,7 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
                 updatedAt: new Date().toISOString(),
               };
               await itemsTable.put(updatedItem);
+              saveLocalRecord('items', updatedItem);
               notifyDataMutation('items', 'update', updatedItem);
             }
           }
@@ -2317,6 +1917,7 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
               updatedAt: new Date().toISOString(),
             };
             await custTable.put(updatedCust);
+            saveLocalRecord('customers', updatedCust);
             notifyDataMutation('customers', 'update', updatedCust);
           }
         }
@@ -2324,20 +1925,23 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
         if (txnTable) {
           const txnCredit = {
             id: generateLocalId('ctxn'),
-            uid, userId: uid, customerId: form.customerId, type: 'credit',
+            uid: uid || 'default_tenant', userId: uid || 'default_tenant', customerId: form.customerId, type: 'credit',
             amount: totalBill, date: form.tripDate, note: `${t.baseFare} (${vehicle?.vehicleNo || ''})`,
             source: 'vehicleTrip', tripId, createdAt: new Date().toISOString(), timestamp: Date.now()
           };
           await txnTable.put(txnCredit);
+          saveLocalRecord('customerTransactions', txnCredit);
           notifyDataMutation('customerTransactions', 'add', txnCredit);
+
           if (paid > 0) {
             const txnPay = {
               id: generateLocalId('ctxn_pay'),
-              uid, userId: uid, customerId: form.customerId, type: 'payment',
+              uid: uid || 'default_tenant', userId: uid || 'default_tenant', customerId: form.customerId, type: 'payment',
               amount: paid, date: form.tripDate, note: `${t.paidAmount} (${vehicle?.vehicleNo || ''})`,
               source: 'vehicleTrip', tripId, paymentMethod: form.paymentMethod, createdAt: new Date().toISOString(), timestamp: Date.now() + 100
             };
             await txnTable.put(txnPay);
+            saveLocalRecord('customerTransactions', txnPay);
             notifyDataMutation('customerTransactions', 'add', txnPay);
           }
         }
@@ -2349,19 +1953,20 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
         if (cashTable) {
           const cashTxn = {
             id: generateLocalId('ctxn_cash'),
-            uid, userId: uid, type: 'in', category: 'vehicleIncome', source: 'vehicleTrip',
+            uid: uid || 'default_tenant', userId: uid || 'default_tenant', type: 'in', category: 'vehicleIncome', source: 'vehicleTrip',
             description: `${t.title} - ${form.customerName || t.guestCustomer}`,
             amount: paid, paymentMethod: form.paymentMethod, customerId: form.customerId || null,
             customerName: form.customerName || t.guestCustomer, tripId, date: form.tripDate,
             createdAt: new Date().toISOString(), isAutomatic: true
           };
           await cashTable.put(cashTxn);
+          saveLocalRecord('cashTransactions', cashTxn);
           notifyDataMutation('cashTransactions', 'add', cashTxn);
         }
       }
 
       // 2. Cloud Sync if Pro User and Online
-      if (isPro && navigator.onLine) {
+      if (isPro && navigator.onLine && basePath) {
         try {
           const batch = writeBatch(db);
           const tripRef = doc(collection(db, `${basePath}/vehicleTrips`), tripId);
@@ -2447,7 +2052,7 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
       )}
 
       <div style={{ ...S.modal, maxWidth: 720 }}>
-        <div style={S.modalHdr('#667eea')}>
+        <div style={S.modalHdr('#2563eb')}>
           <h3 style={{ margin: 0, fontSize: 18 }}>🚛 {t.addTrip}</h3>
           <button onClick={onClose} style={{ background: 'rgba(255,255,255,0.2)', border: 'none', color: 'white', borderRadius: '50%', width: 32, height: 32, cursor: 'pointer', fontSize: 16 }}>✕</button>
         </div>
@@ -2474,10 +2079,10 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
               <span>⚙️ {t.extraCharges}</span><span style={{ fontSize: 11, background: '#e0e7ff', color: '#4338ca', padding: '2px 8px', borderRadius: 8 }}>{t.optional}</span>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <MeterRow icon="🛣️" label={t.meterKm} useKey="useMeter" unitsKey="meterUnits" rateKey="meterRate" unitsLabel={t.meterUnits} rateLabel={t.meterRate} unitSuffix="km" total={meterTotal} presets={[{ v: 5, l: '5km' }, { v: 10, l: '10km' }, { v: 25, l: '25km' }, { v: 50, l: '50km' }, { v: 100, l: '100km' }]} form={form} setForm={setForm} S={S} />
-              <MeterRow icon="⏱️" label={t.meterHours} useKey="useHours" unitsKey="meterHours" rateKey="hourlyRate" unitsLabel={t.hoursCount} rateLabel={t.hourlyRate} unitSuffix="hrs" total={hoursTotal} presets={[{ v: 1, l: '1hr' }, { v: 2, l: '2hrs' }, { v: 4, l: '4hrs' }, { v: 8, l: '8hrs' }]} form={form} setForm={setForm} S={S} />
-              <MeterRow icon="📅" label={t.meterDays} useKey="useDays" unitsKey="meterDays" rateKey="dailyRate" unitsLabel={t.daysCount} rateLabel={t.dailyRate} unitSuffix="days" total={daysTotal} presets={[{ v: 1, l: '1 day' }, { v: 2, l: '2 days' }, { v: 7, l: '1 wk' }, { v: 30, l: '1 mo' }]} form={form} setForm={setForm} S={S} />
-              <MeterRow icon="📆" label={t.meterMonths} useKey="useMonths" unitsKey="meterMonths" rateKey="monthlyRate" unitsLabel={t.monthsCount} rateLabel={t.monthlyRate} unitSuffix="months" total={monthsTotal} presets={[{ v: 1, l: '1 mo' }, { v: 3, l: '3 mos' }, { v: 6, l: '6 mos' }, { v: 12, l: '1 yr' }]} form={form} setForm={setForm} S={S} />
+              <MeterRow icon="🛣️" label={t.meterKm} useKey="useMeter" unitsKey="meterUnits" rateKey="meterRate" unitsLabel={t.meterUnits} rateLabel={t.meterRate} unitSuffix="km" total={meterTotal} presets={[{ v: 5, l: '5km' }, { v: 10, l: '10km' }, { v: 25, l: '25km' }, { v: 50, l: '50km' }, { v: 100, l: '100km' }]} form={form} setForm={setForm} />
+              <MeterRow icon="⏱️" label={t.meterHours} useKey="useHours" unitsKey="meterHours" rateKey="hourlyRate" unitsLabel={t.hoursCount} rateLabel={t.hourlyRate} unitSuffix="hrs" total={hoursTotal} presets={[{ v: 1, l: '1hr' }, { v: 2, l: '2hrs' }, { v: 4, l: '4hrs' }, { v: 8, l: '8hrs' }]} form={form} setForm={setForm} />
+              <MeterRow icon="📅" label={t.meterDays} useKey="useDays" unitsKey="meterDays" rateKey="dailyRate" unitsLabel={t.daysCount} rateLabel={t.dailyRate} unitSuffix="days" total={daysTotal} presets={[{ v: 1, l: '1 day' }, { v: 2, l: '2 days' }, { v: 7, l: '1 wk' }, { v: 30, l: '1 mo' }]} form={form} setForm={setForm} />
+              <MeterRow icon="📆" label={t.meterMonths} useKey="useMonths" unitsKey="meterMonths" rateKey="monthlyRate" unitsLabel={t.monthsCount} rateLabel={t.monthlyRate} unitSuffix="months" total={monthsTotal} presets={[{ v: 1, l: '1 mo' }, { v: 3, l: '3 mos' }, { v: 6, l: '6 mos' }, { v: 12, l: '1 yr' }]} form={form} setForm={setForm} />
 
               <div style={{ background: form.useDamage ? '#fff7ed' : '#f8fafc', borderRadius: 12, padding: 14, border: `2px solid ${form.useDamage ? '#fed7aa' : '#e2e8f0'}` }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: form.useDamage ? 12 : 0 }}>
@@ -2514,7 +2119,7 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
                 >
                   {stockControlEnabled ? t.stockOn : t.stockOff}
                 </button>
-                <button type="button" onClick={addCargoItem} style={S.btn('#8b5cf6')}>+ {t.addGoods}</button>
+                <button type="button" onClick={addCargoItem} style={S.btn('#2563eb')}>+ {t.addGoods}</button>
               </div>
             </div>
 
@@ -2598,7 +2203,7 @@ function AddTripModal({ basePath, uid, isPro, vehicles, onClose, onSaved, t, lan
 
           <div style={{ display: 'flex', gap: 12 }}>
             <button onClick={onClose} style={{ ...S.btn('#f1f5f9', '#475569'), flex: 1 }}>{t.cancel}</button>
-            <button onClick={handleSave} disabled={saving || (isGuest && balanceDue > 0.01)} style={{ ...S.btn(isGuest && balanceDue > 0.01 ? '#94a3b8' : '#667eea'), flex: 2, cursor: (isGuest && balanceDue > 0.01) ? 'not-allowed' : 'pointer' }}>
+            <button onClick={handleSave} disabled={saving || (isGuest && balanceDue > 0.01)} style={{ ...S.btn(isGuest && balanceDue > 0.01 ? '#94a3b8' : '#2563eb'), flex: 2, cursor: (isGuest && balanceDue > 0.01) ? 'not-allowed' : 'pointer' }}>
               {saving ? t.saving : `💾 ${t.save}`}
             </button>
           </div>
@@ -2626,13 +2231,13 @@ function ReportsTab({ trips, vehicles, t, lang }) {
     });
   }, [trips, fromDate, toDate, filterVehicle]);
 
-  const totalBilled = filtered.reduce((s, x) => s + R2(x.totalBillAmount || 0), 0);
+  const totalBilled = filtered.reduce((s, x) => s + R2(x.totalBillAmount || x.amount || 0), 0);
   const totalReceived = filtered.reduce((s, x) => s + R2(x.paidAmount || 0), 0);
   const totalDue = filtered.reduce((s, x) => s + R2(x.balanceDue || 0), 0);
 
   const statCards = [
     { label: t.totalTrips, value: filtered.length, icon: '🚛', color: '#3b82f6' },
-    { label: t.totalBilled, value: formatCurrency(totalBilled), icon: '📋', color: '#8b5cf6' },
+    { label: t.totalBilled, value: formatCurrency(totalBilled), icon: '📋', color: '#2563eb' },
     { label: t.totalReceived, value: formatCurrency(totalReceived), icon: '💰', color: '#10b981' },
     { label: t.totalDue, value: formatCurrency(totalDue), icon: '⚠️', color: '#dc2626' },
   ];
@@ -2640,13 +2245,13 @@ function ReportsTab({ trips, vehicles, t, lang }) {
   return (
     <div>
       <div style={{ ...S.card, marginBottom: 20 }}>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 14 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 14 }}>
           <div><label style={S.label}>{t.from}</label><input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} style={S.input} /></div>
           <div><label style={S.label}>{t.to}</label><input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} style={S.input} /></div>
           <div><label style={S.label}>{t.vehicle}</label><select value={filterVehicle} onChange={(e) => setFilterVehicle(e.target.value)} style={S.input}><option value="">{t.allVehicles}</option>{vehicles.map((v) => <option key={v.id} value={v.id}>{v.vehicleNo}</option>)}</select></div>
         </div>
       </div>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 16, marginBottom: 24 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16, marginBottom: 24 }}>
         {statCards.map((sc, i) => (<div key={i} style={{ ...S.card, padding: 20, marginBottom: 0, textAlign: 'center', borderTop: `4px solid ${sc.color}` }}><div style={{ fontSize: 30, marginBottom: 8 }}>{sc.icon}</div><div style={{ fontSize: 13, color: '#64748b', marginBottom: 4 }}>{sc.label}</div><div style={{ fontSize: 18, fontWeight: 900, color: sc.color }}>{sc.value}</div></div>))}
       </div>
       <div style={S.card}>
@@ -2657,7 +2262,7 @@ function ReportsTab({ trips, vehicles, t, lang }) {
               {filtered.length === 0 ? (<tr><td colSpan={7} style={{ ...S.td, textAlign: 'center', color: '#94a3b8', padding: 40 }}>{t.noData}</td></tr>) : (
                 filtered.map((tr) => {
                   const due = R2(tr.balanceDue || 0);
-                  return (<tr key={tr.id}><td style={S.td}>{formatDate(tr.tripDate, lang)}</td><td style={S.td}><span style={S.badge('#e0e7ff', '#4338ca')}>{tr.vehicleName || '-'}</span></td><td style={S.td}>{tr.customerName || t.guestCustomer}</td><td style={{ ...S.td, fontSize: 12, color: '#64748b' }}>{[tr.fromLocation, tr.toLocation].filter(Boolean).join(' → ') || '-'}</td><td style={{ ...S.td, fontWeight: 700 }}>{formatCurrency(tr.totalBillAmount)}</td><td style={{ ...S.td, fontWeight: 700, color: '#16a34a' }}>{formatCurrency(tr.paidAmount)}</td><td style={S.td}>{due > 0.01 ? <span style={S.badge('#fef2f2', '#dc2626')}>Rs.{due.toLocaleString()}</span> : <span style={S.badge('#f0fdf4', '#16a34a')}>✅</span>}</td></tr>);
+                  return (<tr key={tr.id}><td style={S.td}>{formatDate(tr.tripDate, lang)}</td><td style={S.td}><span style={S.badge('#e0e7ff', '#4338ca')}>{tr.vehicleName || tr.vehicleNo || '-'}</span></td><td style={S.td}>{tr.customerName || t.guestCustomer}</td><td style={{ ...S.td, fontSize: 12, color: '#64748b' }}>{[tr.fromLocation, tr.toLocation].filter(Boolean).join(' → ') || '-'}</td><td style={{ ...S.td, fontWeight: 700 }}>{formatCurrency(tr.totalBillAmount || tr.amount)}</td><td style={{ ...S.td, fontWeight: 700, color: '#16a34a' }}>{formatCurrency(tr.paidAmount)}</td><td style={S.td}>{due > 0.01 ? <span style={S.badge('#fef2f2', '#dc2626')}>Rs.{due.toLocaleString()}</span> : <span style={S.badge('#f0fdf4', '#16a34a')}>✅</span>}</td></tr>);
                 })
               )}
             </tbody>
@@ -2703,47 +2308,54 @@ export default function VehicleIncomeManager({ user: propUser, userProfile: prop
   const [payFilter, setPayFilter] = useState('all');
 
   const isPro = useMemo(() => checkIsProUser(user, userProfile, planStatus), [user, userProfile, planStatus]);
-  const basePath = useMemo(() => (user ? `users/${user.uid}` : null), [user]);
+  const basePath = useMemo(() => (user?.uid ? `users/${user.uid}` : null), [user]);
 
   // Dual-Tier Data Sync: Free -> Dexie only, Pro -> Firestore Sync
   useEffect(() => {
-    if (!user?.uid) {
-      setVehicles([]);
-      setTrips([]);
-      return;
-    }
+    const uid = user?.uid || 'default_tenant';
 
-    if (!isPro) {
-      // 🟢 FREE TIER: 0% FIREBASE QUOTA (Only IndexedDB + Hard Disk JSON)
-      const loadDexieData = async () => {
-        const vTable = getTable('vehicles');
-        if (vTable) {
-          const vList = await vTable.filter(v => v.uid === user.uid || v.userId === user.uid).toArray();
-          setVehicles(vList || []);
+    const loadDexieData = async () => {
+      const vTable = getTable('vehicles');
+      let vList = [];
+      if (vTable) {
+        try {
+          const rows = await vTable.toArray();
+          vList = rows.filter(v => isMatchingTenant(v, uid));
+          if (!vList.length && rows.length) vList = rows;
+        } catch (e) {
+          console.warn('Dexie vehicles load error:', e);
         }
+      }
+      if (!vList.length) vList = getLocalRecords('vehicles', uid);
+      setVehicles(vList || []);
 
-        const tTable = getTable('vehicleTrips') || getTable('vehicleIncome');
-        if (tTable) {
-          const tList = await tTable.filter(tr => tr.uid === user.uid || tr.userId === user.uid).toArray();
-          tList.sort((a, b) => toMs(b.tripDate) - toMs(a.tripDate));
-          setTrips(tList || []);
+      const tTable = getTable('vehicleTrips') || getTable('vehicleIncome');
+      let tList = [];
+      if (tTable) {
+        try {
+          const rows = await tTable.toArray();
+          tList = rows.filter(tr => isMatchingTenant(tr, uid));
+          if (!tList.length && rows.length) tList = rows;
+        } catch (e) {
+          console.warn('Dexie vehicleTrips load error:', e);
         }
-      };
+      }
+      if (!tList.length) tList = getLocalRecords('vehicleTrips', uid);
+      tList.sort((a, b) => toMs(b.tripDate || b.createdAt) - toMs(a.tripDate || a.createdAt));
+      setTrips(tList || []);
+    };
 
-      loadDexieData();
+    loadDexieData();
 
-      const handleMutation = (e) => {
-        if (e.detail?.table === 'vehicles' || e.detail?.table === 'vehicleTrips' || e.detail?.table === 'vehicleIncome') {
-          loadDexieData();
-        }
-      };
+    const handleMutation = (e) => {
+      if (['vehicles', 'vehicleTrips', 'vehicleIncome'].includes(e.detail?.table)) {
+        loadDexieData();
+      }
+    };
 
-      window.addEventListener('dexie-data-mutated', handleMutation);
-      return () => window.removeEventListener('dexie-data-mutated', handleMutation);
-    } else {
-      // 🔵 PRO TIER & SUPER ADMIN: Firebase Cloud Sync
-      if (!basePath) return;
+    window.addEventListener('dexie-data-mutated', handleMutation);
 
+    if (isPro && user?.uid && basePath) {
       const unsubV = onSnapshot(
         collection(db, `${basePath}/vehicles`),
         (s) => {
@@ -2766,8 +2378,14 @@ export default function VehicleIncomeManager({ user: propUser, userProfile: prop
         (error) => console.warn("Firestore trips listener error:", error?.code)
       );
 
-      return () => { unsubV(); unsubT(); };
+      return () => {
+        window.removeEventListener('dexie-data-mutated', handleMutation);
+        unsubV();
+        unsubT();
+      };
     }
+
+    return () => window.removeEventListener('dexie-data-mutated', handleMutation);
   }, [basePath, user?.uid, isPro]);
 
   const filteredTrips = useMemo(() => {
@@ -2780,8 +2398,8 @@ export default function VehicleIncomeManager({ user: propUser, userProfile: prop
     });
     switch (sortBy) {
       case 'dateAsc': result.sort((a, b) => toMs(a.tripDate) - toMs(b.tripDate)); break;
-      case 'amountDesc': result.sort((a, b) => R2(b.totalBillAmount || 0) - R2(a.totalBillAmount || 0)); break;
-      case 'amountAsc': result.sort((a, b) => R2(a.totalBillAmount || 0) - R2(b.totalBillAmount || 0)); break;
+      case 'amountDesc': result.sort((a, b) => R2(b.totalBillAmount || b.amount || 0) - R2(a.totalBillAmount || a.amount || 0)); break;
+      case 'amountAsc': result.sort((a, b) => R2(a.totalBillAmount || a.amount || 0) - R2(b.totalBillAmount || b.amount || 0)); break;
       case 'nameAZ': result.sort((a, b) => (a.customerName || '').localeCompare(b.customerName || '')); break;
       case 'nameZA': result.sort((a, b) => (b.customerName || '').localeCompare(a.customerName || '')); break;
       default: result.sort((a, b) => toMs(b.tripDate) - toMs(a.tripDate)); break;
@@ -2790,6 +2408,27 @@ export default function VehicleIncomeManager({ user: propUser, userProfile: prop
   }, [trips, filterVehicle, searchQ, sortBy, payFilter]);
 
   const openOutputManager = useCallback((trip) => setOutputInvoice(buildTripInvoice(trip, vehicles, t)), [vehicles, t]);
+
+  const handleDeleteTrip = async (trId) => {
+    if (!confirm(t.confirmDelete + '\n' + t.actionCannotBeUndone)) return;
+    try {
+      const tripTable = getTable('vehicleTrips') || getTable('vehicleIncome');
+      if (tripTable) await tripTable.delete(trId);
+      deleteLocalRecord('vehicleTrips', trId);
+      notifyDataMutation('vehicleTrips', 'delete', { id: trId });
+
+      if (isPro && navigator.onLine && basePath) {
+        try {
+          await deleteDoc(doc(db, `${basePath}/vehicleTrips`, trId));
+        } catch (e) {
+          console.warn('Pro trip cloud delete warning:', e);
+        }
+      }
+      setTrips(p => p.filter(x => x.id !== trId));
+    } catch (e) {
+      alert('Delete error: ' + e.message);
+    }
+  };
 
   const tabs = [
     { key: 'income', icon: '💰', label: t.incomeTab || t.income },
@@ -2804,11 +2443,20 @@ export default function VehicleIncomeManager({ user: propUser, userProfile: prop
 
   return (
     <div style={S.container}>
-      {outputInvoice && (<InvoiceOutputManager invoice={outputInvoice} initialMode="whatsapp" onClose={() => setOutputInvoice(null)} />)}
-      {showAddTrip && basePath && (
+      {outputInvoice && (
+        <InvoiceOutputManager
+          invoice={outputInvoice}
+          isOpen={!!outputInvoice}
+          initialMode="whatsapp"
+          onClose={() => setOutputInvoice(null)}
+          lang={lang}
+        />
+      )}
+
+      {showAddTrip && (
         <AddTripModal
           basePath={basePath}
-          uid={user.uid}
+          uid={user?.uid || 'default_tenant'}
           isPro={isPro}
           vehicles={vehicles}
           onClose={() => setShowAddTrip(false)}
@@ -2818,10 +2466,10 @@ export default function VehicleIncomeManager({ user: propUser, userProfile: prop
         />
       )}
 
-      {showAddVehicle && basePath && (
+      {showAddVehicle && (
         <VehicleModal
           basePath={basePath}
-          uid={user.uid}
+          uid={user?.uid || 'default_tenant'}
           isPro={isPro}
           vehicle={editingVehicle}
           vehicles={vehicles}
@@ -2841,16 +2489,38 @@ export default function VehicleIncomeManager({ user: propUser, userProfile: prop
       </div>
 
       <div style={S.tabs}>
-        {tabs.map((tab) => (<button key={tab.key} onClick={() => setActiveTab(tab.key)} style={{ padding: '12px 24px', borderRadius: 12, border: 'none', cursor: 'pointer', fontWeight: 700, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8, background: activeTab === tab.key ? 'linear-gradient(135deg,#667eea,#764ba2)' : '#f8fafc', color: activeTab === tab.key ? 'white' : '#64748b', boxShadow: activeTab === tab.key ? '0 4px 12px rgba(102,126,234,0.3)' : 'none', transition: 'all 0.2s' }}><span>{tab.icon}</span><span>{tab.label}</span></button>))}
+        {tabs.map((tab) => (
+          <button
+            key={tab.key}
+            onClick={() => setActiveTab(tab.key)}
+            style={{
+              padding: '12px 24px', borderRadius: 12, border: 'none', cursor: 'pointer',
+              fontWeight: 700, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8,
+              background: activeTab === tab.key ? '#2563eb' : '#f8fafc',
+              color: activeTab === tab.key ? 'white' : '#64748b',
+              boxShadow: activeTab === tab.key ? '0 4px 12px rgba(37,99,235,0.3)' : 'none',
+              transition: 'all 0.2s'
+            }}
+          >
+            <span>{tab.icon}</span><span>{tab.label}</span>
+          </button>
+        ))}
       </div>
 
-      {activeTab === 'expenses' && <VehicleExpenseTab vehicles={vehicles} lang={lang} isPro={isPro} uid={user?.uid} />}
+      {activeTab === 'expenses' && (
+        <VehicleExpenseTab
+          vehicles={vehicles}
+          lang={lang}
+          isPro={isPro}
+          uid={user?.uid}
+        />
+      )}
 
       {activeTab === 'income' && (
         <div style={S.card}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20, flexWrap: 'wrap', gap: 12 }}>
             <h2 style={{ margin: 0, fontSize: 22, fontWeight: 800 }}>💰 {t.incomeTab || t.income}</h2>
-            <button onClick={() => setShowAddTrip(true)} style={S.btn('#667eea')}>+ {t.addTrip}</button>
+            <button onClick={() => setShowAddTrip(true)} style={S.btn('#2563eb')}>+ {t.addTrip}</button>
           </div>
           <div style={{ display: 'flex', gap: 10, marginBottom: 14, flexWrap: 'wrap', alignItems: 'center' }}>
             <div style={{ flex: 2, minWidth: 200 }}><input value={searchQ} onChange={(e) => setSearchQ(e.target.value)} placeholder={t.searchTrips} style={S.searchInput} /></div>
@@ -2883,19 +2553,19 @@ export default function VehicleIncomeManager({ user: propUser, userProfile: prop
                     return (
                       <tr key={tr.id} onMouseEnter={(e) => (e.currentTarget.style.background = '#f8fafc')} onMouseLeave={(e) => (e.currentTarget.style.background = 'white')}>
                         <td style={S.td}>{formatDate(tr.tripDate, lang)}</td>
-                        <td style={S.td}><span style={S.badge('#e0e7ff', '#4338ca')}>{tr.vehicleName || '-'}</span></td>
+                        <td style={S.td}><span style={S.badge('#e0e7ff', '#4338ca')}>{tr.vehicleName || tr.vehicleNo || '-'}</span></td>
                         <td style={S.td}>
                           <div style={{ fontWeight: 600 }}>{tr.customerName || t.guestCustomer}</div>
                           {tr.customerPhone && <div style={{ fontSize: 11, color: '#64748b' }}>{tr.customerPhone}</div>}
                           {(tr.fromLocation || tr.toLocation) && <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>{[tr.fromLocation, tr.toLocation].filter(Boolean).join(' → ')}</div>}
                         </td>
                         <td style={{ ...S.td, fontWeight: 700, color: '#2563eb' }}>
-                          {formatCurrency(tr.totalBillAmount)}
+                          {formatCurrency(tr.totalBillAmount || tr.amount)}
                           {hasExtra && (
                             <div style={{ fontSize: 10, marginTop: 3, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                               {R2(tr.meterKmTotal) > 0 && <span style={S.badge('#e0e7ff', '#4338ca')}>🛣️ {formatCurrency(tr.meterKmTotal)}</span>}
                               {R2(tr.meterHoursTotal) > 0 && <span style={S.badge('#fef3c7', '#92400e')}>⏱️ {formatCurrency(tr.meterHoursTotal)}</span>}
-                              {R2(tr.meterDaysTotal) > 0 && <span style={S.badge('#f0fdf4', '#166534')}>📅 {formatCurrency(tr.meterDaysTotal)}</span>}
+                              {R2(tr.meterDaysTotal) > 0 && <span style={S.badge('#f0fdf4', '#16a34a')}>📅 {formatCurrency(tr.meterDaysTotal)}</span>}
                               {R2(tr.meterMonthsTotal) > 0 && <span style={S.badge('#f5f3ff', '#6d28d9')}>📆 {formatCurrency(tr.meterMonthsTotal)}</span>}
                               {R2(tr.damageAmount) > 0 && <span style={S.badge('#fef2f2', '#dc2626')}>⚠️ {formatCurrency(tr.damageAmount)}</span>}
                             </div>
@@ -2903,7 +2573,12 @@ export default function VehicleIncomeManager({ user: propUser, userProfile: prop
                         </td>
                         <td style={{ ...S.td, fontWeight: 700, color: '#16a34a' }}>{formatCurrency(tr.paidAmount)}</td>
                         <td style={S.td}>{due > 0.01 ? <span style={S.badge('#fef2f2', '#dc2626')}>Rs.{due.toLocaleString()}</span> : <span style={S.badge('#f0fdf4', '#16a34a')}>✅ {t.fullyPaid}</span>}</td>
-                        <td style={S.td}><button onClick={() => openOutputManager(tr)} style={{ padding: '7px 14px', background: '#3b82f6', color: 'white', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>📤 {t.share}</button></td>
+                        <td style={S.td}>
+                          <div style={{ display: 'inline-flex', gap: 6 }}>
+                            <button onClick={() => openOutputManager(tr)} style={{ padding: '7px 12px', background: '#2563eb', color: 'white', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 12 }}>📤 {t.share}</button>
+                            <button onClick={() => handleDeleteTrip(tr.id)} style={{ padding: '7px 10px', background: '#fee2e2', color: '#dc2626', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 700, fontSize: 12 }}>🗑️</button>
+                          </div>
+                        </td>
                       </tr>
                     );
                   })
@@ -2946,12 +2621,12 @@ export default function VehicleIncomeManager({ user: propUser, userProfile: prop
 
                     <div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 12, paddingTop: 12, borderTop: '1px solid #e2e8f0', marginBottom: 12 }}>
-                        <div style={{ textAlign: 'center' }}><div style={{ fontSize: 11, color: '#94a3b8' }}>{t.tripCount}</div><div style={{ fontWeight: 800, color: '#3b82f6' }}>{vTrips.length}</div></div>
+                        <div style={{ textAlign: 'center' }}><div style={{ fontSize: 11, color: '#94a3b8' }}>{t.tripCount}</div><div style={{ fontWeight: 800, color: '#2563eb' }}>{vTrips.length}</div></div>
                         <div style={{ textAlign: 'center' }}><div style={{ fontSize: 11, color: '#94a3b8' }}>{t.income}</div><div style={{ fontWeight: 800, color: '#16a34a', fontSize: 13 }}>Rs.{vIncome.toLocaleString()}</div></div>
                       </div>
                       <button
                         onClick={() => { setEditingVehicle(v); setShowAddVehicle(true); }}
-                        style={{ ...S.btn('#3b82f6', 'white'), width: '100%', padding: '8px 12px', fontSize: 13, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+                        style={{ ...S.btn('#2563eb', 'white'), width: '100%', padding: '8px 12px', fontSize: 13, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
                       >
                         ✏️ {t.edit}
                       </button>

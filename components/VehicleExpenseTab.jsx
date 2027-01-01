@@ -418,16 +418,16 @@ const TRANSLATIONS = {
    EXPENSE TYPE CONFIG
 ═══════════════════════════════════════ */
 const EXP_TYPES = {
-  fuel:      { label: 'ඩීසල් / Fuel',    labelEn: 'Fuel',      icon: '⛽', color: '#ea580c', bg: '#fff7ed', border: '#fdba74' },
-  tyre:      { label: 'ටයර් / Tyre',      labelEn: 'Tyre',      icon: '🛞', color: '#2563eb', bg: '#eff6ff', border: '#93c5fd' },
-  service:   { label: 'Service / Repair', labelEn: 'Service',   icon: '🔧', color: '#7c3aed', bg: '#faf5ff', border: '#c4b5fd' },
-  oil:       { label: 'Oil / Lubricant',  labelEn: 'Oil',       icon: '🛢️', color: '#0891b2', bg: '#ecfeff', border: '#a5f3fc' },
-  battery:   { label: 'Battery',          labelEn: 'Battery',   icon: '🔋', color: '#059669', bg: '#ecfdf5', border: '#6ee7b7' },
-  insurance: { label: 'Insurance',        labelEn: 'Insurance', icon: '📋', color: '#0284c7', bg: '#f0f9ff', border: '#bae6fd' },
-  licence:   { label: 'Licence / Revenue',labelEn: 'Licence',   icon: '📄', color: '#65a30d', bg: '#f7fee7', border: '#d9f99d' },
-  washing:   { label: 'Washing',          labelEn: 'Washing',   icon: '🚿', color: '#0284c7', bg: '#f0f9ff', border: '#bae6fd' },
-  parking:   { label: 'Parking / Toll',   labelEn: 'Parking',   icon: '🅿️', color: '#9333ea', bg: '#fdf4ff', border: '#e9d5ff' },
-  other:     { label: 'වෙනත් / Other',   labelEn: 'Other',     icon: '📌', color: '#475569', bg: '#f8fafc', border: '#cbd5e1' },
+  fuel:      { label: 'ඩීසල් / Fuel',    labelEn: 'Fuel',       icon: '⛽', color: '#ea580c', bg: '#fff7ed', border: '#fdba74' },
+  tyre:      { label: 'ටයර් / Tyre',      labelEn: 'Tyre',       icon: '🛞', color: '#2563eb', bg: '#eff6ff', border: '#93c5fd' },
+  service:   { label: 'Service / Repair', labelEn: 'Service',    icon: '🔧', color: '#7c3aed', bg: '#faf5ff', border: '#c4b5fd' },
+  oil:       { label: 'Oil / Lubricant',  labelEn: 'Oil',        icon: '🛢️', color: '#0891b2', bg: '#ecfeff', border: '#a5f3fc' },
+  battery:   { label: 'Battery',          labelEn: 'Battery',    icon: '🔋', color: '#059669', bg: '#ecfdf5', border: '#6ee7b7' },
+  insurance: { label: 'Insurance',        labelEn: 'Insurance',  icon: '📋', color: '#0284c7', bg: '#f0f9ff', border: '#bae6fd' },
+  licence:   { label: 'Licence / Revenue',labelEn: 'Licence',    icon: '📄', color: '#65a30d', bg: '#f7fee7', border: '#d9f99d' },
+  washing:   { label: 'Washing',          labelEn: 'Washing',    icon: '🚿', color: '#0284c7', bg: '#f0f9ff', border: '#bae6fd' },
+  parking:   { label: 'Parking / Toll',   labelEn: 'Parking',    icon: '🅿️', color: '#9333ea', bg: '#fdf4ff', border: '#e9d5ff' },
+  other:     { label: 'වෙනත් / Other',   labelEn: 'Other',      icon: '📌', color: '#475569', bg: '#f8fafc', border: '#cbd5e1' },
 };
 
 const getExpMeta = (k, lang = 'si') => {
@@ -453,11 +453,11 @@ const fuelCalc = (f) => {
 };
 
 const tyreCalc = (f) => {
-  const iKm        = toNum(f.installedKm);
-  const cKm        = toNum(f.currentKm);
-  const kmUsed     = Math.max(0, cKm - iKm);
-  const daysUsed   = diffDaysFrom(f.installedDate);
-  const expectedKm = toNum(f.expectedLifeKm);
+  const iKm         = toNum(f.installedKm);
+  const cKm         = toNum(f.currentKm);
+  const kmUsed      = Math.max(0, cKm - iKm);
+  const daysUsed    = diffDaysFrom(f.installedDate);
+  const expectedKm  = toNum(f.expectedLifeKm);
   const remainingKm = expectedKm > 0 ? expectedKm - kmUsed : 0;
   return { iKm, cKm, kmUsed, daysUsed, expectedKm, remainingKm };
 };
@@ -544,7 +544,7 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
             <div style={{ fontSize: 10, color: '#94a3b8' }}>{selectedItem.itemCode}{selectedItem.brandName ? ` • ${selectedItem.brandName}` : ''}</div>
           </div>
         </div>
-        <button onClick={() => { onSelect(null); setSearch(''); }} style={{ width: 28, height: 28, borderRadius: '50%', border: '1px solid #fecaca', background: '#fef2f2', color: '#dc2626', cursor: 'pointer', fontWeight: 700, fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✕</button>
+        <button type="button" onClick={() => { onSelect(null); setSearch(''); }} style={{ width: 28, height: 28, borderRadius: '50%', border: '1px solid #fecaca', background: '#fef2f2', color: '#dc2626', cursor: 'pointer', fontWeight: 700, fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✕</button>
       </div>
     );
   }
@@ -560,7 +560,7 @@ const ItemSearchDropdown = ({ inventoryItems, value, onSelect, onNameChange, cur
           style={ST.inpSm}
         />
         {!open && (
-          <button onClick={() => { setOpen(true); setTimeout(() => inputRef.current?.focus(), 50); }} style={{ position: 'absolute', right: 10, top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 12 }}>▼</button>
+          <button type="button" onClick={() => { setOpen(true); setTimeout(() => inputRef.current?.focus(), 50); }} style={{ position: 'absolute', right: 10, top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 12 }}>▼</button>
         )}
       </div>
       {open && (
@@ -2189,12 +2189,12 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
         </div>
       )}
 
-      {/* RECEIPT VIEWER LIGHTBOX */}
+      {/* RECEIPT LIGHTBOX */}
       {viewReceipt && (
-        <div onClick={() => setViewReceipt(null)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.92)', zIndex: 10002, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
-          <div onClick={(e) => e.stopPropagation()} style={{ position: 'relative' }}>
-            <img src={viewReceipt} alt="Receipt" style={{ maxWidth: '92vw', maxHeight: '85vh', objectFit: 'contain', borderRadius: 12 }} />
-            <button type="button" onClick={() => setViewReceipt(null)} style={{ position: 'absolute', top: -14, right: -14, background: '#ef4444', color: 'white', border: '3px solid white', borderRadius: '50%', width: 38, height: 38, fontSize: 18, cursor: 'pointer', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✕</button>
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.75)', backdropFilter: 'blur(4px)', zIndex: 10002, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }} onClick={() => setViewReceipt(null)}>
+          <div style={{ maxWidth: '90vw', maxHeight: '90vh', position: 'relative' }} onClick={(e) => e.stopPropagation()}>
+            <img src={viewReceipt} alt="Receipt Preview" style={{ maxWidth: '100%', maxHeight: '85vh', borderRadius: 12, boxShadow: '0 20px 40px rgba(0,0,0,0.3)' }} />
+            <button type="button" onClick={() => setViewReceipt(null)} style={{ position: 'absolute', top: -14, right: -14, width: 32, height: 32, borderRadius: '50%', background: '#0f172a', color: '#fff', border: 'none', cursor: 'pointer', fontWeight: 700 }}>✕</button>
           </div>
         </div>
       )}
@@ -2203,14 +2203,14 @@ export default function VehicleExpenseTab({ vehicles: externalVehicles, lang: ex
 }
 
 /* ═══════════════════════════════════════
-   STYLES
+   STYLES (ST)
 ═══════════════════════════════════════ */
 const ST = {
-  inp:          { width: '100%', padding: 12, borderRadius: 10, border: '1px solid #e2e8f0', fontSize: 15, boxSizing: 'border-box', background: 'white', outline: 'none' },
-  inpSm:        { width: '100%', padding: 10, borderRadius: 8,  border: '1px solid #e2e8f0', fontSize: 14, boxSizing: 'border-box', outline: 'none' },
-  sel:          { padding: '9px 10px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 12, outline: 'none', background: '#fff', cursor: 'pointer', minWidth: 80 },
-  formLabel:    { display: 'block', fontSize: 14, fontWeight: 700, color: '#334155', marginBottom: 6 },
-  formLabelSm:  { display: 'block', fontSize: 12, fontWeight: 600, color: '#64748b', marginBottom: 3 },
-  card:         { background: 'white', borderRadius: 14, padding: 20, boxShadow: '0 1px 4px rgba(0,0,0,.06)', border: '1px solid #e2e8f0', marginBottom: 16 },
-  cardH:        { margin: '0 0 14px 0', fontSize: 16, fontWeight: 700, color: '#1e293b' },
+  sel: { padding: '9px 12px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 13, outline: 'none', background: 'white', color: '#1e293b', cursor: 'pointer' },
+  inp: { width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 14, outline: 'none', boxSizing: 'border-box' },
+  inpSm: { width: '100%', padding: '8px 10px', borderRadius: 8, border: '1px solid #d1d5db', fontSize: 13, outline: 'none', boxSizing: 'border-box' },
+  formLabel: { display: 'block', fontSize: 13, fontWeight: 700, color: '#334155', marginBottom: 6 },
+  formLabelSm: { display: 'block', fontSize: 11, fontWeight: 700, color: '#64748b', marginBottom: 4 },
+  card: { background: 'white', borderRadius: 14, border: '1px solid #e2e8f0', padding: 18 },
+  cardH: { margin: '0 0 14px', fontSize: 16, fontWeight: 700, color: '#1e293b' },
 };
