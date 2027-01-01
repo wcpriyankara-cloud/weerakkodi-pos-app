@@ -1,20 +1,20 @@
 'use client';
-
 // components/production/ProductionEntry.jsx
-// ✅ Dual-Tier Architecture: Free (0% Firebase Quota, Dexie + Hard Disk Master JSON) vs Pro (Firebase Cloud Sync)
+// ✅ Dual-Tier Architecture: Free (0% Firebase Quota, Dexie v17 + Synchronous LocalStorage Mirror) vs Pro (Firebase Cloud Sync)
 // ✅ Quota-Shield Circuit Breaker: Auto-fallbacks to 100% Dexie when Firebase Quota is Exhausted (code=resource-exhausted)
-// ✅ Multi-Tenant Isolation by cleanUid (Dexie + Firestore)
+// ✅ Instant F5 Hydration: Synchronous LocalStorage mirror hydration prevents data loss or blank screens on page refresh
+// ✅ Multi-Tenant Isolation by cleanUid with fallback for offline/local tenants
 // ✅ Local PC Hard Disk Storage & Auto-mirroring trigger via 'dexie-data-mutated' event
-// ✅ Isolated bill and voucher printing routed through BillModal & InvoiceOutputManager
+// ✅ Isolated bill and voucher printing routed through BillModal & InvoiceOutputManager (A4 & 80mm POS Thermal)
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   collection, getDocs, addDoc, doc, deleteDoc, updateDoc,
   Timestamp, increment, serverTimestamp, getDoc,
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth, firestore as db } from '@/firebaseConfig';
-import { db as localDb } from '@/lib/dexieDb';
+import { db as localDb, mirrorToLocalStorage, getMirror, removeMirror } from '@/lib/dexieDb';
 import { T } from './translations';
 import { S, responsiveStyles } from './styles';
 import {
@@ -107,24 +107,42 @@ const safeLS = {
 };
 
 /* ═══════════════════════════════════════
-   LOCAL PC HARD DISK BACKUP HELPER
+   TENANT MATCHER (Prevents F5 Data Loss)
+═══════════════════════════════════════ */
+const isMatchingTenant = (record, targetUid) => {
+  if (!record) return false;
+  const rUid = String(record.uid || record.userId || record.tenantId || '').trim();
+  // If record has no tenant tag, or active tenant is default/guest, or exact match
+  if (!rUid || rUid === 'default_tenant' || !targetUid || targetUid === 'default_tenant') return true;
+  return rUid === targetUid;
+};
+
+/* ═══════════════════════════════════════
+   LOCAL PC HARD DISK & CLOUD SYNC TRIGGER
 ═══════════════════════════════════════ */
 const saveEntryToHardDisk = async (entryData) => {
   try {
-    if (typeof window !== 'undefined' && window.electronAPI) {
+    if (typeof window !== 'undefined') {
       const entryIdStr = entryData.batchNumber || entryData.id || `PROD-${Date.now()}`;
       const fileName = `Production_${entryIdStr}_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
       const fileContent = JSON.stringify(entryData, null, 2);
-      if (typeof window.electronAPI.saveBackupFile === 'function') {
-        await window.electronAPI.saveBackupFile({
-          folder: 'Production',
-          filename: fileName,
-          content: fileContent,
-        });
-      } else if (typeof window.electronAPI.saveLocalJson === 'function') {
-        await window.electronAPI.saveLocalJson('Production', fileName, entryData);
-      } else if (typeof window.electronAPI.saveFile === 'function') {
-        await window.electronAPI.saveFile(`Production/${fileName}`, fileContent);
+
+      // Trigger background Drive Sync if listening
+      window.dispatchEvent(new CustomEvent('sync-master-json', { detail: { entryData } }));
+
+      // Electron Desktop API
+      if (window.electronAPI) {
+        if (typeof window.electronAPI.saveBackupFile === 'function') {
+          await window.electronAPI.saveBackupFile({
+            folder: 'Production',
+            filename: fileName,
+            content: fileContent,
+          });
+        } else if (typeof window.electronAPI.saveLocalJson === 'function') {
+          await window.electronAPI.saveLocalJson('Production', fileName, entryData);
+        } else if (typeof window.electronAPI.saveFile === 'function') {
+          await window.electronAPI.saveFile(`Production/${fileName}`, fileContent);
+        }
       }
     }
   } catch (err) {
@@ -147,13 +165,15 @@ export default function ProductionEntry({ lang = 'si' }) {
     const unsub = onAuthStateChanged(auth, async (currentUser) => {
       if (currentUser) {
         setUser(currentUser);
+        safeLS.set('last_active_uid', currentUser.uid);
         const email = (currentUser.email || '').toLowerCase().trim();
         if (email === 'wcpriyankara@gmail.com') {
           setUserProfile({ role: 'super_admin', isPro: true });
         } else {
           try {
-            // Check local Dexie first (0% Firebase quota)
-            const localProf = await localDb.userProfiles?.get(currentUser.uid).catch(() => null);
+            // Check local Dexie first (0% Firebase quota consumption)
+            const localProfTable = getDexieTable(localDb, 'userProfiles') || getDexieTable(localDb, 'users');
+            const localProf = await localProfTable?.get(currentUser.uid).catch(() => null);
             if (localProf) {
               setUserProfile(localProf);
             } else {
@@ -161,7 +181,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               if (uSnap.exists()) {
                 const pData = uSnap.data();
                 setUserProfile(pData);
-                await localDb.userProfiles?.put({ id: currentUser.uid, ...pData }).catch(() => {});
+                await localProfTable?.put({ id: currentUser.uid, ...pData }).catch(() => {});
               } else {
                 setUserProfile({ isPro: false });
               }
@@ -181,22 +201,57 @@ export default function ProductionEntry({ lang = 'si' }) {
     return () => unsub();
   }, []);
 
-  const cleanUid = useMemo(() => String(user?.uid || user?.userId || 'default_tenant').trim(), [user]);
+  const cleanUid = useMemo(() => {
+    const raw = user?.uid || user?.userId || safeLS.get('last_active_uid', 'default_tenant');
+    return String(raw).trim();
+  }, [user]);
 
-  // If Firebase quota is exhausted, auto-fallback to local Dexie engine
+  // If Firebase quota is exhausted or free tier, auto-fallback to local Dexie engine
   const isPro = useMemo(() => {
     if (quotaExceeded) return false;
     return checkIsProUser(user, userProfile);
   }, [user, userProfile, quotaExceeded]);
 
+  /* ── INSTANT HYDRATION STATE (Zero F5 Loss) ── */
+  const [entries, setEntries] = useState(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const mirrored = getMirror('productionEntries');
+        if (Array.isArray(mirrored) && mirrored.length > 0) return mirrored;
+        const alt = getMirror('productions');
+        if (Array.isArray(alt) && alt.length > 0) return alt;
+      } catch (e) {
+        console.warn('Initial mirror load error:', e);
+      }
+    }
+    return [];
+  });
+
+  const [loading, setLoading] = useState(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const mirrored = getMirror('productionEntries');
+        if (Array.isArray(mirrored) && mirrored.length > 0) return false;
+      } catch (e) {}
+    }
+    return true;
+  });
+
   /* ── FORM & APP STATE ── */
   const [businessType, setBusinessType] = useState(() => safeLS.get('prod_bizType', 'quarry'));
   const [showSelector, setShowSelector] = useState(() => !safeLS.get('prod_bizType'));
   const [mainTab, setMainTab] = useState('new');
-  const [entries, setEntries] = useState([]);
-  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [inventoryItems, setInventoryItems] = useState([]);
+  const [inventoryItems, setInventoryItems] = useState(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const mItems = getMirror('items');
+        if (Array.isArray(mItems) && mItems.length > 0) return mItems;
+      } catch (e) {}
+    }
+    return [];
+  });
+
   const [showBill, setShowBill] = useState(false);
   const [billData, setBillData] = useState(null);
   const [saveMsg, setSaveMsg] = useState('');
@@ -207,7 +262,6 @@ export default function ProductionEntry({ lang = 'si' }) {
   const [stockControlEnabled, setStockControlEnabled] = useState(() => safeLS.getJSON('prod_stock', true));
   const [showProfit, setShowProfit] = useState(() => safeLS.getJSON('prod_profit', false));
   const [viewportWidth, setViewportWidth] = useState(() => typeof window !== 'undefined' ? window.innerWidth : 1024);
-
   const isMobile = viewportWidth <= 768;
   const isSmallMobile = viewportWidth <= 480;
 
@@ -326,14 +380,13 @@ export default function ProductionEntry({ lang = 'si' }) {
   const loadCustomBizTypes = useCallback(async () => {
     if (!cleanUid) return;
     try {
-      const table = getDexieTable(localDb, 'customBusinessTypes');
+      const table = getDexieTable(localDb, 'customBusinessTypes') || getDexieTable(localDb, 'businessTypes');
       if (table) {
-        const docs = await table
-          .filter(d => String(d.uid || d.userId || '').trim() === cleanUid)
-          .toArray();
-        if (docs.length > 0) {
-          setCustomBusinesses(docs);
-          safeLS.set('prod_customBiz', JSON.stringify(docs));
+        const docs = await table.toArray();
+        const userDocs = docs.filter(d => isMatchingTenant(d, cleanUid));
+        if (userDocs.length > 0) {
+          setCustomBusinesses(userDocs);
+          safeLS.set('prod_customBiz', JSON.stringify(userDocs));
           return;
         }
       }
@@ -359,14 +412,13 @@ export default function ProductionEntry({ lang = 'si' }) {
   const loadCustomOutTypes = useCallback(async () => {
     if (!cleanUid) return;
     try {
-      const table = getDexieTable(localDb, 'customOutputTypes');
+      const table = getDexieTable(localDb, 'customOutputTypes') || getDexieTable(localDb, 'outputTypes');
       if (table) {
-        const docs = await table
-          .filter(d => String(d.uid || d.userId || '').trim() === cleanUid)
-          .toArray();
-        if (docs.length > 0) {
-          setCustomOutputTypes(docs);
-          safeLS.set('prod_customOutputTypes', JSON.stringify(docs));
+        const docs = await table.toArray();
+        const userDocs = docs.filter(d => isMatchingTenant(d, cleanUid));
+        if (userDocs.length > 0) {
+          setCustomOutputTypes(userDocs);
+          safeLS.set('prod_customOutputTypes', JSON.stringify(userDocs));
           return;
         }
       }
@@ -394,31 +446,47 @@ export default function ProductionEntry({ lang = 'si' }) {
     loadCustomOutTypes();
   }, [loadCustomBizTypes, loadCustomOutTypes]);
 
-  /* ── LOAD DATA (0% Quota Local First) ── */
+  /* ── LOAD DATA (0% Quota Local First with Synchronous Mirroring) ── */
   const loadEntries = useCallback(async () => {
     if (!cleanUid) return;
-    setLoading(true);
 
-    // Free Tier / Offline Mode: 100% Dexie IndexedDB
+    // Free Tier / Quota Exhaustion Mode: 100% Dexie IndexedDB
     if (!isPro || quotaExceeded) {
       try {
         const table = getDexieTable(localDb, 'productionEntries');
+        const altTable = getDexieTable(localDb, 'productions');
+        let localDocs = [];
+
         if (table) {
-          const localDocs = await table
-            .filter((e) => {
-              const u = String(e.uid || e.userId || '').trim();
-              return u === cleanUid;
-            })
-            .toArray();
-          localDocs.sort((a, b) => {
-            const da = a.createdAt?.toDate ? a.createdAt.toDate() : new Date(a.createdAt || a.date || 0);
-            const db_ = b.createdAt?.toDate ? b.createdAt.toDate() : new Date(b.createdAt || b.date || 0);
-            return db_ - da;
-          });
-          setEntries(localDocs);
-        } else {
-          setEntries([]);
+          const raw = await table.toArray();
+          localDocs = raw.filter(e => isMatchingTenant(e, cleanUid));
         }
+
+        if (localDocs.length === 0 && altTable) {
+          const rawAlt = await altTable.toArray();
+          localDocs = rawAlt.filter(e => isMatchingTenant(e, cleanUid));
+        }
+
+        // Check LocalStorage synchronous mirror if Dexie returned empty
+        if (localDocs.length === 0) {
+          const mirrored = getMirror('productionEntries') || getMirror('productions');
+          if (Array.isArray(mirrored) && mirrored.length > 0) {
+            localDocs = mirrored;
+          }
+        }
+
+        localDocs.sort((a, b) => {
+          const da = a.createdAt?.toDate ? a.createdAt.toDate() : new Date(a.createdAt || a.date || 0);
+          const db_ = b.createdAt?.toDate ? b.createdAt.toDate() : new Date(b.createdAt || b.date || 0);
+          return db_ - da;
+        });
+
+        setEntries(localDocs);
+        // Refresh local mirror
+        localDocs.forEach((d) => {
+          mirrorToLocalStorage('productionEntries', d);
+        });
+
         setHasOldData(false);
         setOldDataCount(0);
       } catch (err) {
@@ -432,19 +500,25 @@ export default function ProductionEntry({ lang = 'si' }) {
     // Pro Tier: Cloud sync with silent fallback to Dexie
     try {
       const r = await loadAllEntries(cleanUid, user?.email);
-      setEntries(r.entries || []);
+      const fetchedEntries = r.entries || [];
+      setEntries(fetchedEntries);
       setHasOldData(r.oldCount > 0);
       setOldDataCount(r.oldCount);
+
       const table = getDexieTable(localDb, 'productionEntries');
-      if (table && Array.isArray(r.entries) && r.entries.length > 0) {
+      if (table && Array.isArray(fetchedEntries) && fetchedEntries.length > 0) {
         await table.bulkPut(
-          r.entries.map((e) => ({
+          fetchedEntries.map((e) => ({
             ...e,
             synced: 1,
             _synced: true,
-            updatedAt: new Date().toISOString(),
+            updatedAt: e.updatedAt || new Date().toISOString(),
           }))
         ).catch(() => {});
+
+        fetchedEntries.forEach((e) => {
+          mirrorToLocalStorage('productionEntries', e);
+        });
       }
     } catch (e) {
       if (e?.code === 'resource-exhausted' || e?.message?.includes('Quota exceeded')) {
@@ -453,9 +527,8 @@ export default function ProductionEntry({ lang = 'si' }) {
       try {
         const table = getDexieTable(localDb, 'productionEntries');
         if (table) {
-          const localDocs = await table
-            .filter(e => String(e.uid || e.userId || '').trim() === cleanUid)
-            .toArray();
+          const raw = await table.toArray();
+          const localDocs = raw.filter(e => isMatchingTenant(e, cleanUid));
           setEntries(localDocs);
         }
       } catch {}
@@ -470,10 +543,10 @@ export default function ProductionEntry({ lang = 'si' }) {
       try {
         const table = getDexieTable(localDb, 'items') || getDexieTable(localDb, 'products');
         if (table) {
-          const localItems = await table
-            .filter(i => String(i.uid || i.userId || i.tenantId || '').trim() === cleanUid)
-            .toArray();
+          const allItems = await table.toArray();
+          const localItems = allItems.filter(i => isMatchingTenant(i, cleanUid));
           setInventoryItems(localItems);
+          localItems.forEach((it) => mirrorToLocalStorage('items', it));
         }
       } catch (err) {
         console.warn('Local items load warning:', err);
@@ -483,6 +556,9 @@ export default function ProductionEntry({ lang = 'si' }) {
     try {
       const items = await loadAllItems(cleanUid, user?.email);
       setInventoryItems(items || []);
+      if (Array.isArray(items)) {
+        items.forEach((it) => mirrorToLocalStorage('items', it));
+      }
     } catch (err) {
       if (err?.code === 'resource-exhausted' || err?.message?.includes('Quota exceeded')) {
         setQuotaExceeded(true);
@@ -490,9 +566,8 @@ export default function ProductionEntry({ lang = 'si' }) {
       try {
         const table = getDexieTable(localDb, 'items');
         if (table) {
-          const localItems = await table
-            .filter(i => String(i.uid || i.userId || i.tenantId || '').trim() === cleanUid)
-            .toArray();
+          const allItems = await table.toArray();
+          const localItems = allItems.filter(i => isMatchingTenant(i, cleanUid));
           setInventoryItems(localItems);
         }
       } catch {}
@@ -514,16 +589,16 @@ export default function ProductionEntry({ lang = 'si' }) {
   useEffect(() => {
     const handleMutated = (e) => {
       const table = e?.detail?.table;
-      if (!table || table === 'productionEntries') {
+      if (!table || table === 'productionEntries' || table === 'productions') {
         loadEntries();
       }
       if (!table || table === 'items' || table === 'products') {
         loadItems();
       }
-      if (!table || table === 'customBusinessTypes') {
+      if (!table || table === 'customBusinessTypes' || table === 'businessTypes') {
         loadCustomBizTypes();
       }
-      if (!table || table === 'customOutputTypes') {
+      if (!table || table === 'customOutputTypes' || table === 'outputTypes') {
         loadCustomOutTypes();
       }
     };
@@ -564,17 +639,21 @@ export default function ProductionEntry({ lang = 'si' }) {
       id: bizId,
       uid: cleanUid,
       userId: cleanUid,
+      tenantId: cleanUid,
       name: newBizName.trim(),
       nameSi: newBizName.trim(),
       nameEn: newBizNameEn.trim() || newBizName.trim(),
       icon: newBizIcon || '🏢',
       color: newBizColor || '#64748b',
       createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
     };
+
     try {
-      const table = getDexieTable(localDb, 'customBusinessTypes');
+      const table = getDexieTable(localDb, 'customBusinessTypes') || getDexieTable(localDb, 'businessTypes');
       if (table) {
         await table.put(newBizObj);
+        mirrorToLocalStorage('businessTypes', newBizObj);
         notifyDexieMutated('customBusinessTypes', { action: 'create', id: bizId, data: newBizObj });
       }
       const updated = [...customBusinesses, newBizObj];
@@ -591,6 +670,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           if (err?.code === 'resource-exhausted') setQuotaExceeded(true);
         }
       }
+
       setNewBizName(''); setNewBizNameEn('');
       setNewBizIcon('🏢'); setNewBizColor('#64748b');
       setShowAddBiz(false);
@@ -603,14 +683,16 @@ export default function ProductionEntry({ lang = 'si' }) {
   const handleDeleteBusiness = useCallback(async (bizId) => {
     if (!cleanUid || !window.confirm(t.deleteBiz)) return;
     try {
-      const table = getDexieTable(localDb, 'customBusinessTypes');
+      const table = getDexieTable(localDb, 'customBusinessTypes') || getDexieTable(localDb, 'businessTypes');
       if (table) {
         await table.delete(bizId);
+        removeMirror('businessTypes', bizId);
         notifyDexieMutated('customBusinessTypes', { action: 'delete', id: bizId });
       }
       const updated = customBusinesses.filter(b => b.id !== bizId);
       setCustomBusinesses(updated);
       safeLS.set('prod_customBiz', JSON.stringify(updated));
+
       if (isPro && !quotaExceeded) {
         try {
           const snap = await getDocs(collection(db, `users/${cleanUid}/customBusinessTypes`));
@@ -702,7 +784,7 @@ export default function ProductionEntry({ lang = 'si' }) {
   }, []);
 
   /* ═══════════════════════════════════════
-     ★ handleSave (0% Firebase Quota Dual-Tier)
+     ★ handleSave (0% Quota Dual-Tier Pipeline)
      ═══════════════════════════════════════ */
   const handleSave = useCallback(async (actionType = 'save') => {
     if (saving || !cleanUid) return;
@@ -769,12 +851,16 @@ export default function ProductionEntry({ lang = 'si' }) {
           totalAmount: quarryIncome,
         };
 
-        // 1. Dexie IndexedDB (0% Firebase Quota)
+        // 1. Synchronous LocalStorage Mirror (Instant F5 Persistence)
+        mirrorToLocalStorage('productionEntries', data);
+        mirrorToLocalStorage('productions', data);
+
+        // 2. Dexie IndexedDB (0% Firebase Quota)
         const table = getDexieTable(localDb, 'productionEntries');
-        if (table) {
-          await table.put({ ...data, synced: isPro ? 1 : 0 });
-          notifyDexieMutated('productionEntries', { action: 'create', id: localEntryId, data });
-        }
+        const altTable = getDexieTable(localDb, 'productions');
+        if (table) await table.put({ ...data, synced: isPro ? 1 : 0 });
+        if (altTable) await altTable.put({ ...data, synced: isPro ? 1 : 0 }).catch(() => {});
+        notifyDexieMutated('productionEntries', { action: 'create', id: localEntryId, data });
 
         if (quarryIncome > 0 && paidAmount > 0) {
           const ctxTable = getDexieTable(localDb, 'cashTransactions');
@@ -783,6 +869,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               id: `CTX_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
               uid: cleanUid,
               userId: cleanUid,
+              tenantId: cleanUid,
               type: 'income',
               amount: paidAmount,
               category: 'Production Quarry',
@@ -796,6 +883,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               synced: isPro ? 1 : 0,
             };
             await ctxTable.put(ctxRec);
+            mirrorToLocalStorage('cashTransactions', ctxRec);
             notifyDexieMutated('cashTransactions', { action: 'create', id: ctxRec.id, data: ctxRec });
           }
         }
@@ -806,11 +894,14 @@ export default function ProductionEntry({ lang = 'si' }) {
             const custTable = getDexieTable(localDb, 'customers');
             const cRec = await custTable?.get(cusId);
             if (cRec) {
-              await custTable.update(cusId, {
+              const updatedCust = {
+                ...cRec,
                 currentBalance: nn(cRec.currentBalance) + netChange,
                 updatedAt: nowIso,
-              });
-              notifyDexieMutated('customers', { action: 'update', id: cusId });
+              };
+              await custTable.put(updatedCust);
+              mirrorToLocalStorage('customers', updatedCust);
+              notifyDexieMutated('customers', { action: 'update', id: cusId, data: updatedCust });
             }
           }
         }
@@ -857,11 +948,16 @@ export default function ProductionEntry({ lang = 'si' }) {
           totalAmount: inc,
         };
 
+        // 1. Synchronous LocalStorage Mirror
+        mirrorToLocalStorage('productionEntries', data);
+        mirrorToLocalStorage('productions', data);
+
+        // 2. Dexie IndexedDB
         const table = getDexieTable(localDb, 'productionEntries');
-        if (table) {
-          await table.put({ ...data, synced: isPro ? 1 : 0 });
-          notifyDexieMutated('productionEntries', { action: 'create', id: localEntryId, data });
-        }
+        const altTable = getDexieTable(localDb, 'productions');
+        if (table) await table.put({ ...data, synced: isPro ? 1 : 0 });
+        if (altTable) await altTable.put({ ...data, synced: isPro ? 1 : 0 }).catch(() => {});
+        notifyDexieMutated('productionEntries', { action: 'create', id: localEntryId, data });
 
         if (inc > 0 && paidAmount > 0) {
           const ctxTable = getDexieTable(localDb, 'cashTransactions');
@@ -870,6 +966,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               id: `CTX_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
               uid: cleanUid,
               userId: cleanUid,
+              tenantId: cleanUid,
               type: 'income',
               amount: paidAmount,
               category: 'Production Crop Harvest',
@@ -883,6 +980,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               synced: isPro ? 1 : 0,
             };
             await ctxTable.put(ctxRec);
+            mirrorToLocalStorage('cashTransactions', ctxRec);
             notifyDexieMutated('cashTransactions', { action: 'create', id: ctxRec.id, data: ctxRec });
           }
         }
@@ -893,11 +991,14 @@ export default function ProductionEntry({ lang = 'si' }) {
             const custTable = getDexieTable(localDb, 'customers');
             const cRec = await custTable?.get(cusId);
             if (cRec) {
-              await custTable.update(cusId, {
+              const updatedCust = {
+                ...cRec,
                 currentBalance: nn(cRec.currentBalance) + netChange,
                 updatedAt: nowIso,
-              });
-              notifyDexieMutated('customers', { action: 'update', id: cusId });
+              };
+              await custTable.put(updatedCust);
+              mirrorToLocalStorage('customers', updatedCust);
+              notifyDexieMutated('customers', { action: 'update', id: cusId, data: updatedCust });
             }
           }
         }
@@ -927,9 +1028,8 @@ export default function ProductionEntry({ lang = 'si' }) {
           }
         }
 
-      /* SERVICE / INDUSTRIAL PRODUCTS */
+      /* SERVICE / INDUSTRIAL PRODUCTION */
       } else {
-        const existingBalance = nn(custData?.currentBalance);
         const data = {
           ...base,
           serviceItems: svcItems,
@@ -940,7 +1040,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           totalCost: partsCostTotal,
         };
 
-        // Stock deduction for used parts in Dexie
+        // Stock deduction for used parts in Dexie & LocalStorage
         if (stockControlEnabled && Array.isArray(parts) && parts.length > 0) {
           const itemsTable = getDexieTable(localDb, 'items') || getDexieTable(localDb, 'products');
           for (const p of parts) {
@@ -950,14 +1050,20 @@ export default function ProductionEntry({ lang = 'si' }) {
                 if (itemRec) {
                   const curStock = getDocStock(itemRec);
                   const newStock = Math.max(0, curStock - nn(p.qty));
-                  await itemsTable.update(p.itemId, {
+                  const updatedItem = {
+                    ...itemRec,
                     stock: newStock,
                     stockQty: newStock,
                     quantity: newStock,
                     currentStock: newStock,
-                    'stocks.Main_Store': newStock,
+                    stocks: {
+                      ...(itemRec.stocks || {}),
+                      Main_Store: newStock,
+                    },
                     updatedAt: nowIso,
-                  });
+                  };
+                  await itemsTable.put(updatedItem);
+                  mirrorToLocalStorage('items', updatedItem);
                 }
               }
             }
@@ -965,21 +1071,29 @@ export default function ProductionEntry({ lang = 'si' }) {
           notifyDexieMutated('items', { action: 'update', count: parts.length });
         }
 
+        // 1. Synchronous LocalStorage Mirror
+        mirrorToLocalStorage('productionEntries', data);
+        mirrorToLocalStorage('productions', data);
+
+        // 2. Dexie IndexedDB
         const table = getDexieTable(localDb, 'productionEntries');
-        if (table) {
-          await table.put({ ...data, synced: isPro ? 1 : 0 });
-          notifyDexieMutated('productionEntries', { action: 'create', id: localEntryId, data });
-        }
+        const altTable = getDexieTable(localDb, 'productions');
+        if (table) await table.put({ ...data, synced: isPro ? 1 : 0 });
+        if (altTable) await altTable.put({ ...data, synced: isPro ? 1 : 0 }).catch(() => {});
+        notifyDexieMutated('productionEntries', { action: 'create', id: localEntryId, data });
 
         if (cusId && grandTotal > 0) {
           const custTable = getDexieTable(localDb, 'customers');
           const cRec = await custTable?.get(cusId);
           if (cRec) {
-            await custTable.update(cusId, {
+            const updatedCust = {
+              ...cRec,
               currentBalance: nn(cRec.currentBalance) + grandTotal - paidAmount,
               updatedAt: nowIso,
-            });
-            notifyDexieMutated('customers', { action: 'update', id: cusId });
+            };
+            await custTable.put(updatedCust);
+            mirrorToLocalStorage('customers', updatedCust);
+            notifyDexieMutated('customers', { action: 'update', id: cusId, data: updatedCust });
           }
         }
 
@@ -990,6 +1104,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               id: `CTX_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
               uid: cleanUid,
               userId: cleanUid,
+              tenantId: cleanUid,
               type: 'income',
               amount: paidAmount,
               category: `Production ${bizName}`,
@@ -1003,6 +1118,7 @@ export default function ProductionEntry({ lang = 'si' }) {
               synced: isPro ? 1 : 0,
             };
             await ctxTable.put(ctxRec);
+            mirrorToLocalStorage('cashTransactions', ctxRec);
             notifyDexieMutated('cashTransactions', { action: 'create', id: ctxRec.id, data: ctxRec });
           }
         }
@@ -1102,12 +1218,11 @@ export default function ProductionEntry({ lang = 'si' }) {
     grandTotal, bizIcon, invSettings, lang, showSaved, resetForm, loadEntries
   ]);
 
-  /* ── handleExpense (0% Firebase Quota Dual-Tier) ── */
+  /* ── handleExpense (0% Firebase Quota Dual-Tier Pipeline) ── */
   const handleExpense = useCallback(async () => {
     const valid = expenseItems
       .filter((e) => expLineAmount(e) > 0)
       .map((e) => ({ ...e, amount: expLineAmount(e) }));
-
     if (!valid.length) { alert(t.noExpenses); return; }
     if (!cleanUid) return;
     setSaving(true);
@@ -1139,6 +1254,11 @@ export default function ProductionEntry({ lang = 'si' }) {
         totalIncome: 0,
       };
 
+      // 1. Mirror to LocalStorage immediately
+      mirrorToLocalStorage('productionEntries', expenseData);
+      mirrorToLocalStorage('expenses', expenseData);
+
+      // 2. Dexie IndexedDB
       const table = getDexieTable(localDb, 'productionEntries');
       if (table) {
         await table.put({ ...expenseData, synced: isPro ? 1 : 0 });
@@ -1151,6 +1271,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           id: `CTX_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
           uid: cleanUid,
           userId: cleanUid,
+          tenantId: cleanUid,
           type: 'expense',
           amount: tc,
           category: 'Production Expense',
@@ -1163,6 +1284,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           synced: isPro ? 1 : 0,
         };
         await ctxTable.put(ctxRec);
+        mirrorToLocalStorage('cashTransactions', ctxRec);
         notifyDexieMutated('cashTransactions', { action: 'create', id: ctxRec.id, data: ctxRec });
       }
 
@@ -1211,20 +1333,26 @@ export default function ProductionEntry({ lang = 'si' }) {
       const bd = nn(entry?.balanceDue ?? Math.max(0, nn(entry?.grandTotal) - nn(entry?.totalPaid)));
 
       const table = getDexieTable(localDb, 'productionEntries');
-      if (table) {
-        await table.delete(id);
-        notifyDexieMutated('productionEntries', { action: 'delete', id });
-      }
+      const altTable = getDexieTable(localDb, 'productions');
+      if (table) await table.delete(id);
+      if (altTable) await altTable.delete(id).catch(() => {});
+
+      removeMirror('productionEntries', id);
+      removeMirror('productions', id);
+      notifyDexieMutated('productionEntries', { action: 'delete', id });
 
       if (entry && entry.customerId && !entry.isStandaloneExpense && bd > 0) {
         const custTable = getDexieTable(localDb, 'customers');
         const cRec = await custTable?.get(entry.customerId);
         if (cRec) {
-          await custTable.update(entry.customerId, {
+          const updatedCust = {
+            ...cRec,
             currentBalance: Math.max(0, nn(cRec.currentBalance) - bd),
             updatedAt: new Date().toISOString(),
-          });
-          notifyDexieMutated('customers', { action: 'update', id: entry.customerId });
+          };
+          await custTable.put(updatedCust);
+          mirrorToLocalStorage('customers', updatedCust);
+          notifyDexieMutated('customers', { action: 'update', id: entry.customerId, data: updatedCust });
         }
       }
 
@@ -1386,7 +1514,6 @@ export default function ProductionEntry({ lang = 'si' }) {
               {t.fullPay}
             </button>
           </div>
-
           {!isCredit && effectiveTotal > 0 && (
             <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
               {[
@@ -1552,7 +1679,6 @@ export default function ProductionEntry({ lang = 'si' }) {
         <p style={{ textAlign: 'center', color: '#64748b', marginBottom: 30, fontSize: 14 }}>
           {lang === 'si' ? 'ව්‍යාපාර වර්ගය තෝරන්න' : 'Choose type'}
         </p>
-
         <div style={{ display: 'grid', gridTemplateColumns: `repeat(auto-fit,minmax(${isSmallMobile ? '120px' : '155px'},1fr))`, gap: isSmallMobile ? 10 : 14, marginBottom: 24 }}>
           {Object.values(allBusinessTypes).map((b) => {
             const isC = b.id.startsWith('custom_');
@@ -1616,7 +1742,6 @@ export default function ProductionEntry({ lang = 'si' }) {
               </div>
             );
           })}
-
           <button
             onClick={() => setShowAddBiz(true)}
             style={{
@@ -1792,7 +1917,7 @@ export default function ProductionEntry({ lang = 'si' }) {
           fontWeight: 700
         }}>
           <span>
-            🛡️ <strong>Cloud Sync Paused (Quota Exceeded):</strong> Operating seamlessly on <strong>100% Offline Local Engine</strong> with Dexie & Local Hard Disk Backup. Zero data loss.
+            🛡️ <strong>Cloud Sync Paused (Quota Protection Active):</strong> Operating seamlessly on <strong>100% Offline Local Engine</strong> with Dexie & Local Hard Disk Backup. Zero data loss.
           </span>
           <span style={{ fontSize: 11, background: '#fee2e2', padding: '4px 8px', borderRadius: 8 }}>
             Auto-Protected
@@ -2004,7 +2129,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                             style={{ ...S.inp, fontWeight: 700, textAlign: 'center' }}
                           />
                         </FL>
-
                         <FL label={t.unit}>
                           <input
                             value={o.unit}
@@ -2013,7 +2137,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                             style={{ ...S.inp, textAlign: 'center' }}
                           />
                         </FL>
-
                         <FL label={`${t.unitPrice} (Rs)`}>
                           <div style={{ position: 'relative' }}>
                             <span style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', color: '#64748b', fontSize: 12, fontWeight: 700, pointerEvents: 'none' }}>Rs.</span>
@@ -2038,7 +2161,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                             />
                           </div>
                         </FL>
-
                         <div style={{ background: lineTotal > 0 ? '#f0fdf4' : '#f8fafc', padding: '10px 12px', borderRadius: 10, border: `1px solid ${lineTotal > 0 ? '#86efac' : '#e2e8f0'}`, textAlign: 'center', minHeight: 46, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
                           <div style={{ fontSize: 10, color: '#64748b', fontWeight: 600 }}>{t.lineTotal}</div>
                           <div style={{ fontWeight: 900, fontSize: lineTotal > 0 ? 16 : 14, color: lineTotal > 0 ? '#16a34a' : '#94a3b8' }}>
@@ -2146,6 +2268,7 @@ export default function ProductionEntry({ lang = 'si' }) {
                         Rs.{fmt(nn(h.qty) * nn(h.pricePerUnit))}
                       </div>
                     )}
+
                     {harvests.length > 1 && (
                       <button onClick={() => setHarvests((p) => p.filter((_, j) => j !== i))} style={S.delBtn}>✕</button>
                     )}
@@ -2207,7 +2330,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                             <span style={{ fontSize: isSmallMobile ? 22 : 26 }}>📦</span>
                           )}
                         </div>
-
                         <div style={{ flex: 1 }}>
                           <ItemPicker
                             value={p.name}
@@ -2217,7 +2339,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                             placeholder="Search raw material or part..."
                           />
                         </div>
-
                         <button onClick={() => removePart(i)} style={S.delBtn}>✕</button>
                       </div>
 
@@ -2313,7 +2434,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                   >
                     {EXPENSE_CATS.map((c) => <option key={c} value={c}>{t[c] || c}</option>)}
                   </select>
-
                   <div style={{ flex: 2, minWidth: 150 }}>
                     <ItemPicker
                       value={exp.itemName}
@@ -2340,7 +2460,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                       style={{ ...S.inp, textAlign: 'center', fontWeight: 700 }}
                     />
                   </FL>
-
                   <FL label={`💰 ${t.expenseUnitPrice}`}>
                     <input
                       type="number"
@@ -2350,7 +2469,6 @@ export default function ProductionEntry({ lang = 'si' }) {
                       style={{ ...S.inp, textAlign: 'right', fontWeight: 700 }}
                     />
                   </FL>
-
                   <div style={{ background: hasQty ? '#f0fdf4' : '#f8fafc', padding: 10, borderRadius: 10, border: `1px solid ${hasQty ? '#86efac' : '#e2e8f0'}` }}>
                     <div style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>{t.expenseAmount}</div>
                     {hasQty ? (
@@ -2427,13 +2545,27 @@ export default function ProductionEntry({ lang = 'si' }) {
               </div>
             </div>
           </div>
-          <HistoryTab entries={todayEntries} onDelete={handleDelete} t={t} lang={lang} invSettings={invSettings} />
+          <HistoryTab
+            entries={todayEntries}
+            onDelete={handleDelete}
+            onViewBill={(bill) => { setBillData(bill); setShowBill(true); }}
+            t={t}
+            lang={lang}
+            invSettings={invSettings}
+          />
         </div>
       )}
 
       {/* ═══ TAB: HISTORY ═══ */}
       {mainTab === 'history' && (
-        <HistoryTab entries={bizEntries} onDelete={handleDelete} t={t} lang={lang} invSettings={invSettings} />
+        <HistoryTab
+          entries={bizEntries}
+          onDelete={handleDelete}
+          onViewBill={(bill) => { setBillData(bill); setShowBill(true); }}
+          t={t}
+          lang={lang}
+          invSettings={invSettings}
+        />
       )}
     </div>
   );
